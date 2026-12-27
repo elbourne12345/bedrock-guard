@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sort"
 	"time"
 
 	awseventstream "github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
@@ -228,38 +227,7 @@ func decodeTap(r io.Reader, assembleTurn bool) StreamSummary {
 	}
 
 	if assembleTurn && len(blocks) > 0 {
-		idxs := make([]int, 0, len(blocks))
-		for idx := range blocks {
-			idxs = append(idxs, idx)
-		}
-		sort.Ints(idxs)
-		content := make([]map[string]any, 0, len(idxs))
-		for _, idx := range idxs {
-			b := blocks[idx]
-			if b.toolName != "" {
-				var parsedInput any = map[string]any{}
-				if b.toolInput.Len() > 0 {
-					_ = json.Unmarshal(b.toolInput.Bytes(), &parsedInput)
-				}
-				content = append(content, map[string]any{
-					"toolUse": map[string]any{
-						"toolUseId": b.toolUseID,
-						"name":      b.toolName,
-						"input":     parsedInput,
-					},
-				})
-			} else if b.hasText {
-				content = append(content, map[string]any{
-					"text": b.text.String(),
-				})
-			}
-		}
-		sum.AssembledOutput = map[string]any{
-			"message": map[string]any{
-				"role":    "assistant",
-				"content": content,
-			},
-		}
+		sum.AssembledOutput = buildAssembledOutput(blocks)
 	}
 	return sum
 }

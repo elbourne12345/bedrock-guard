@@ -19,4 +19,7 @@ USER 65532:65532
 EXPOSE 8080
 ENV BG_LISTEN="0.0.0.0:8080"
 
+HEALTHCHECK --interval=15s --timeout=3s --start-period=2s --retries=3 \
+    CMD ["/bedrock-guard", "healthcheck"]
+
 ENTRYPOINT ["/bedrock-guard"]

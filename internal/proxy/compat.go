@@ -17,6 +17,7 @@ type anthropicRequest struct {
 	Temperature   *float64        `json:"temperature,omitempty"`
 	TopP          *float64        `json:"top_p,omitempty"`
 	StopSequences []string        `json:"stop_sequences,omitempty"`
+	Thinking      json.RawMessage `json:"thinking,omitempty"`
 	Stream        bool            `json:"stream,omitempty"`
 }
 
@@ -41,7 +42,7 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 	}
 	out := make(map[string]any)
 
-	// System can be a string or an array of {type:"text", text:"..."} blocks.
+	// System can be a string or an array of {type:"text", text:"..."} blocks (including cache_control).
 	if len(req.System) > 0 && string(req.System) != "null" {
 		var sysStr string
 		if json.Unmarshal(req.System, &sysStr) == nil {
@@ -55,6 +56,9 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 				for _, b := range blocks {
 					if txt, ok := b["text"].(string); ok {
 						convSys = append(convSys, map[string]any{"text": txt})
+						if b["cache_control"] != nil {
+							convSys = append(convSys, map[string]any{"cachePoint": map[string]any{"type": "default"}})
+						}
 					}
 				}
 				if len(convSys) > 0 {
@@ -118,6 +122,9 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 					},
 				})
 			}
+			if p["cache_control"] != nil {
+				cBlocks = append(cBlocks, map[string]any{"cachePoint": map[string]any{"type": "default"}})
+			}
 		}
 		if len(cBlocks) > 0 {
 			convMsgs = append(convMsgs, map[string]any{
@@ -145,9 +152,19 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 	}
 	out["inferenceConfig"] = infCfg
 
+	if len(req.Thinking) > 0 && string(req.Thinking) != "null" {
+		var th any
+		if json.Unmarshal(req.Thinking, &th) == nil {
+			out["additionalModelRequestFields"] = map[string]any{"thinking": th}
+		}
+	}
+
 	if len(req.Tools) > 0 {
 		var tools []map[string]any
 		for _, t := range req.Tools {
+			if t.Name == "" {
+				continue
+			}
 			var schema any
 			_ = json.Unmarshal(t.InputSchema, &schema)
 			if schema == nil {
@@ -161,7 +178,9 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 				},
 			})
 		}
-		out["toolConfig"] = map[string]any{"tools": tools}
+		if len(tools) > 0 {
+			out["toolConfig"] = map[string]any{"tools": tools}
+		}
 	}
 
 	b, err := json.Marshal(out)
@@ -205,9 +224,7 @@ func translateConverseToAnthropic(modelID string, converseResp []byte) ([]byte, 
 	}
 
 	stopReason := cr.StopReason
-	if stopReason == "max_tokens" || stopReason == "end_turn" || stopReason == "tool_use" || stopReason == "stop_sequence" {
-		// Direct match between Bedrock Converse and Anthropic Messages
-	} else if stopReason == "" {
+	if stopReason == "" {
 		stopReason = "end_turn"
 	}
 
@@ -229,19 +246,65 @@ func translateConverseToAnthropic(modelID string, converseResp []byte) ([]byte, 
 	return json.Marshal(resp)
 }
 
-// OpenAI Chat Completions (/v1/chat/completions) -> Bedrock Converse translator
+// OpenAI Chat Completions (/v1/chat/completions) -> Bedrock Converse translator (with tool_calls support)
 type openAIRequest struct {
-	Model       string      `json:"model"`
-	Messages    []openAIMsg `json:"messages"`
-	MaxTokens   int         `json:"max_tokens,omitempty"`
-	MaxCompToks int         `json:"max_completion_tokens,omitempty"`
-	Temperature *float64    `json:"temperature,omitempty"`
-	Stream      bool        `json:"stream,omitempty"`
+	Model       string       `json:"model"`
+	Messages    []openAIMsg  `json:"messages"`
+	Tools       []openAITool `json:"tools,omitempty"`
+	MaxTokens   int          `json:"max_tokens,omitempty"`
+	MaxCompToks int          `json:"max_completion_tokens,omitempty"`
+	Temperature *float64     `json:"temperature,omitempty"`
+	TopP        *float64     `json:"top_p,omitempty"`
+	Stream      bool         `json:"stream,omitempty"`
 }
 
 type openAIMsg struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string           `json:"role"`
+	Content    json.RawMessage  `json:"content,omitempty"`
+	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+}
+
+type openAIToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type openAITool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description,omitempty"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
+}
+
+func extractOpenAIText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var sb strings.Builder
+		for _, p := range parts {
+			if p.Type == "text" || p.Text != "" {
+				sb.WriteString(p.Text)
+			}
+		}
+		return sb.String()
+	}
+	return ""
 }
 
 func translateOpenAIToConverse(raw []byte) (modelID string, converseBody []byte, isStream bool, err error) {
@@ -254,25 +317,68 @@ func translateOpenAIToConverse(raw []byte) (modelID string, converseBody []byte,
 	}
 	var sysBlocks []map[string]any
 	var convMsgs []map[string]any
+
 	for _, m := range req.Messages {
+		text := extractOpenAIText(m.Content)
 		if m.Role == "system" || m.Role == "developer" {
-			if strings.TrimSpace(m.Content) != "" {
-				sysBlocks = append(sysBlocks, map[string]any{"text": m.Content})
+			if strings.TrimSpace(text) != "" {
+				sysBlocks = append(sysBlocks, map[string]any{"text": text})
 			}
 			continue
 		}
-		role := m.Role
-		if role != "assistant" {
-			role = "user"
+		if m.Role == "tool" {
+			trBlock := map[string]any{
+				"toolResult": map[string]any{
+					"toolUseId": m.ToolCallID,
+					"content":   []map[string]any{{"text": text}},
+					"status":    "success",
+				},
+			}
+			// Coalesce consecutive tool results into a single user message per Bedrock Converse rules.
+			if len(convMsgs) > 0 && convMsgs[len(convMsgs)-1]["role"] == "user" {
+				prevBlocks, _ := convMsgs[len(convMsgs)-1]["content"].([]map[string]any)
+				if len(prevBlocks) > 0 && prevBlocks[0]["toolResult"] != nil {
+					convMsgs[len(convMsgs)-1]["content"] = append(prevBlocks, trBlock)
+					continue
+				}
+			}
+			convMsgs = append(convMsgs, map[string]any{
+				"role":    "user",
+				"content": []map[string]any{trBlock},
+			})
+			continue
 		}
-		convMsgs = append(convMsgs, map[string]any{
-			"role":    role,
-			"content": []map[string]any{{"text": m.Content}},
-		})
+
+		role := "user"
+		if m.Role == "assistant" {
+			role = "assistant"
+		}
+		var blocks []map[string]any
+		if text != "" {
+			blocks = append(blocks, map[string]any{"text": text})
+		}
+		for _, tc := range m.ToolCalls {
+			var parsedArgs any = map[string]any{}
+			if tc.Function.Arguments != "" {
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &parsedArgs)
+			}
+			blocks = append(blocks, map[string]any{
+				"toolUse": map[string]any{
+					"toolUseId": tc.ID,
+					"name":      tc.Function.Name,
+					"input":     parsedArgs,
+				},
+			})
+		}
+		if len(blocks) > 0 {
+			convMsgs = append(convMsgs, map[string]any{
+				"role":    role,
+				"content": blocks,
+			})
+		}
 	}
-	out := map[string]any{
-		"messages": convMsgs,
-	}
+
+	out := map[string]any{"messages": convMsgs}
 	if len(sysBlocks) > 0 {
 		out["system"] = sysBlocks
 	}
@@ -287,7 +393,34 @@ func translateOpenAIToConverse(raw []byte) (modelID string, converseBody []byte,
 	if req.Temperature != nil {
 		infCfg["temperature"] = *req.Temperature
 	}
+	if req.TopP != nil {
+		infCfg["topP"] = *req.TopP
+	}
 	out["inferenceConfig"] = infCfg
+
+	if len(req.Tools) > 0 {
+		var tools []map[string]any
+		for _, t := range req.Tools {
+			if t.Function.Name == "" {
+				continue
+			}
+			var schema any
+			_ = json.Unmarshal(t.Function.Parameters, &schema)
+			if schema == nil {
+				schema = map[string]any{"type": "object"}
+			}
+			tools = append(tools, map[string]any{
+				"toolSpec": map[string]any{
+					"name":        t.Function.Name,
+					"description": t.Function.Description,
+					"inputSchema": map[string]any{"json": schema},
+				},
+			})
+		}
+		if len(tools) > 0 {
+			out["toolConfig"] = map[string]any{"tools": tools}
+		}
+	}
 
 	b, err := json.Marshal(out)
 	return req.Model, b, req.Stream, err
@@ -297,9 +430,7 @@ func translateConverseToOpenAI(modelID string, converseResp []byte) ([]byte, err
 	var cr struct {
 		Output struct {
 			Message struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
+				Content []map[string]any `json:"content"`
 			} `json:"message"`
 		} `json:"output"`
 		StopReason string `json:"stopReason"`
@@ -312,13 +443,43 @@ func translateConverseToOpenAI(modelID string, converseResp []byte) ([]byte, err
 		return nil, err
 	}
 	var text strings.Builder
+	var toolCalls []map[string]any
 	for _, c := range cr.Output.Message.Content {
-		text.WriteString(c.Text)
+		if txt, ok := c["text"].(string); ok {
+			text.WriteString(txt)
+		} else if tu, ok := c["toolUse"].(map[string]any); ok {
+			argsBytes, _ := json.Marshal(tu["input"])
+			toolCalls = append(toolCalls, map[string]any{
+				"id":   tu["toolUseId"],
+				"type": "function",
+				"function": map[string]any{
+					"name":      tu["name"],
+					"arguments": string(argsBytes),
+				},
+			})
+		}
 	}
 	finish := "stop"
-	if cr.StopReason == "max_tokens" {
+	switch cr.StopReason {
+	case "max_tokens":
 		finish = "length"
+	case "tool_use":
+		finish = "tool_calls"
 	}
+	msgObj := map[string]any{
+		"role": "assistant",
+	}
+	if len(toolCalls) > 0 {
+		if text.Len() > 0 {
+			msgObj["content"] = text.String()
+		} else {
+			msgObj["content"] = nil
+		}
+		msgObj["tool_calls"] = toolCalls
+	} else {
+		msgObj["content"] = text.String()
+	}
+
 	resp := map[string]any{
 		"id":      fmt.Sprintf("chatcmpl-bg-%d", time.Now().UnixNano()),
 		"object":  "chat.completion",
@@ -326,11 +487,8 @@ func translateConverseToOpenAI(modelID string, converseResp []byte) ([]byte, err
 		"model":   modelID,
 		"choices": []map[string]any{
 			{
-				"index": 0,
-				"message": map[string]any{
-					"role":    "assistant",
-					"content": text.String(),
-				},
+				"index":         0,
+				"message":       msgObj,
 				"finish_reason": finish,
 			},
 		},

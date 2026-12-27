@@ -49,6 +49,7 @@ type ScopeConfig struct {
 type Config struct {
 	Listen                 string                        `yaml:"listen"`
 	PrimaryRegion          string                        `yaml:"primary_region"`
+	UpstreamMode           string                        `yaml:"upstream_mode"` // "bedrock" (default) or "stub" (offline CI/self-test)
 	AutoCacheMinChars      int                           `yaml:"auto_cache_min_chars"`
 	ReserveMaxOutputTokens int64                         `yaml:"reserve_max_output_tokens"`
 	CaptureJSONLPath       string                        `yaml:"capture_jsonl_path"`
@@ -65,6 +66,7 @@ func DefaultConfig() Config {
 	return Config{
 		Listen:                 "127.0.0.1:8080",
 		PrimaryRegion:          primary,
+		UpstreamMode:           "bedrock",
 		AutoCacheMinChars:      4096,
 		ReserveMaxOutputTokens: 4096,
 		CaptureScrubPII:        true,
@@ -85,7 +87,7 @@ func DefaultConfig() Config {
 		Scopes: map[string]ScopeConfig{
 			"default": {
 				Ring:       "default",
-				HourlyUSD:  0, // 0 = unlimited unless set via YAML or BG_BUDGET_*
+				HourlyUSD:  0,
 				DailyUSD:   0,
 				SessionUSD: 0,
 				LoopBreaker: LoopBreakerConfig{
@@ -232,6 +234,16 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("BG_DYNAMODB_TABLE"); v != "" {
 		cfg.State.Table = v
 	}
+	if v := os.Getenv("BG_UPSTREAM_MODE"); v != "" {
+		cfg.UpstreamMode = v
+	}
+	if v := os.Getenv("BG_ALLOW_UNSIGNED_INGRESS"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid BG_ALLOW_UNSIGNED_INGRESS %q", v)
+		}
+		cfg.AllowUnsignedIngress = b
+	}
 	return nil
 }
 
@@ -270,6 +282,12 @@ func ParseFailoverTargets(spec string) ([]TargetConfig, error) {
 func (cfg *Config) normalizeAndValidate() error {
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8080"
+	}
+	if cfg.UpstreamMode == "" {
+		cfg.UpstreamMode = "bedrock"
+	}
+	if cfg.UpstreamMode != "bedrock" && cfg.UpstreamMode != "stub" {
+		return fmt.Errorf("unsupported upstream_mode %q (must be 'bedrock' or 'stub')", cfg.UpstreamMode)
 	}
 	if cfg.ReserveMaxOutputTokens <= 0 {
 		cfg.ReserveMaxOutputTokens = 4096

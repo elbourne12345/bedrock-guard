@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/elbourne12345/bedrock-guard/internal/capture"
@@ -24,11 +28,126 @@ import (
 const version = "1.0.0"
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "--version", "-version":
+			fmt.Printf("bedrock-guard v%s\n", version)
+			return
+		case "healthcheck":
+			os.Exit(runHealthcheck(os.Args[2:]))
+		case "validate":
+			os.Exit(runValidate(os.Args[2:]))
+		case "catalog":
+			os.Exit(runCatalog(os.Args[2:]))
+		case "serve":
+			runServe(os.Args[2:])
+			return
+		}
+	}
+	runServe(os.Args[1:])
+}
+
+func runHealthcheck(args []string) int {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	targetURL := fs.String("url", "", "Override healthz URL (defaults to local BG_LISTEN /healthz)")
+	timeout := fs.Duration("timeout", 2*time.Second, "HTTP probe timeout")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	probeURL := *targetURL
+	if probeURL == "" {
+		listen := os.Getenv("BG_LISTEN")
+		if listen == "" {
+			listen = "127.0.0.1:8080"
+		}
+		_, port, err := net.SplitHostPort(listen)
+		if err != nil || port == "" {
+			port = "8080"
+		}
+		probeURL = "http://127.0.0.1:" + port + "/healthz"
+	}
+
+	client := &http.Client{Timeout: *timeout}
+	resp, err := client.Get(probeURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthcheck unhealthy status: %d\n", resp.StatusCode)
+		return 1
+	}
+	return 0
+}
+
+func runValidate(args []string) int {
+	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
+	configPath := fs.String("config", "", "Path to YAML config file")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "INVALID CONFIG: %v\n", err)
+		return 1
+	}
+	cat, err := catalog.Default()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "CATALOG ERROR: %v\n", err)
+		return 1
+	}
+	if len(cfg.PricingOverrides) > 0 {
+		if err := cat.WithOverrides(cfg.PricingOverrides); err != nil {
+			fmt.Fprintf(os.Stderr, "INVALID PRICING OVERRIDES: %v\n", err)
+			return 1
+		}
+	}
+	fmt.Printf("OK: configuration valid (listen=%s, rings=%d, scopes=%d, state=%s)\n",
+		cfg.Listen, len(cfg.ResidencyRings), len(cfg.Scopes), cfg.State.Backend)
+	return 0
+}
+
+func runCatalog(args []string) int {
+	fs := flag.NewFlagSet("catalog", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Output embedded catalog as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	cat, err := catalog.Default()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed loading catalog: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(cat)
+		return 0
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(tw, "MODEL ID\tSTATUS\tEOL DATE\tINPUT $/1M\tOUTPUT $/1M\tCACHE\n")
+	for _, m := range cat.Models {
+		eol := "-"
+		if m.Lifecycle.EOLDate != nil && *m.Lifecycle.EOLDate != "" {
+			eol = *m.Lifecycle.EOLDate
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t$%s\t$%s\t%t\n",
+			m.ModelID, strings.ToUpper(m.Lifecycle.Status), eol,
+			m.Pricing.USDPerMillionInput, m.Pricing.USDPerMillionOutput, m.SupportsPromptCaching)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func runServe(args []string) {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var configPath string
 	var showVersion bool
-	flag.StringVar(&configPath, "config", "", "Optional path to bedrock-guard YAML config (defaults to BG_CONFIG_PATH or env-only)")
-	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
-	flag.Parse()
+	fs.StringVar(&configPath, "config", "", "Optional path to bedrock-guard YAML config (defaults to BG_CONFIG_PATH or env-only)")
+	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
+	_ = fs.Parse(args)
 
 	if showVersion {
 		fmt.Printf("bedrock-guard v%s\n", version)
@@ -80,6 +199,29 @@ func main() {
 
 	srvHandler := proxy.NewServer(cfg, cat, rtr, ldg, loopguard.New(nil), capSink)
 
+	// SIGHUP live configuration reload without dropping active streaming connections
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighupCh:
+				nextCfg, rErr := config.Load(configPath)
+				if rErr != nil {
+					logger.Error("SIGHUP config reload rejected (keeping active config)", "error", rErr)
+					continue
+				}
+				if len(nextCfg.PricingOverrides) > 0 {
+					_ = cat.WithOverrides(nextCfg.PricingOverrides)
+				}
+				srvHandler.ReloadConfig(nextCfg)
+				logger.Info("SIGHUP configuration reloaded cleanly", "scopes", len(nextCfg.Scopes), "rings", len(nextCfg.ResidencyRings))
+			}
+		}
+	}()
+
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srvHandler,
@@ -92,6 +234,7 @@ func main() {
 			"version", version,
 			"listen", cfg.Listen,
 			"primary_region", cfg.PrimaryRegion,
+			"upstream_mode", cfg.UpstreamMode,
 			"state_backend", cfg.State.Backend,
 			"auto_cache_min_chars", cfg.AutoCacheMinChars,
 		)

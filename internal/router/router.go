@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,7 +68,6 @@ func (ts *targetState) recordRetryableFailure(status int, cooldown time.Duration
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.consecErrors++
-	// Trip immediately on 429 ThrottlingException or 529 ModelNotReady, or after 2 consecutive 5xx/timeouts.
 	if status == http.StatusTooManyRequests || status == 529 || ts.consecErrors >= 2 {
 		ts.openUntil = now.Add(cooldown)
 	}
@@ -81,12 +81,13 @@ type ringState struct {
 }
 
 type DispatchInput struct {
-	RingName        string
-	ModelID         string
-	OperationPath   string // e.g. "converse", "converse-stream", "invoke", "invoke-with-response-stream"
-	ForwardHeaders  http.Header
-	UpstreamBearer  string // Optional upstream Bedrock API key if configured instead of SigV4
-	BuildBodyForID  func(rewrittenModelID string) ([]byte, error)
+	RingName       string
+	ModelID        string
+	OperationPath  string // "converse", "converse-stream", "invoke", "invoke-with-response-stream"
+	RawQuery       string // Preserved query string for SigV4 canonical query signing
+	ForwardHeaders http.Header
+	UpstreamBearer string
+	BuildBodyForID func(rewrittenModelID string) ([]byte, error)
 }
 
 type DispatchResult struct {
@@ -98,6 +99,7 @@ type DispatchResult struct {
 }
 
 type Router struct {
+	ringsMu      sync.RWMutex
 	rings        map[string]*ringState
 	creds        aws.CredentialsProvider
 	signer       *v4.Signer
@@ -117,7 +119,6 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*Router, error) 
 	if creds == nil {
 		awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(cfg.PrimaryRegion))
 		if err != nil {
-			// Fall back to anonymous/placeholder credentials if running locally with custom test endpoints.
 			creds = credentials.NewStaticCredentialsProvider("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "")
 		} else {
 			creds = awsCfg.Credentials
@@ -144,8 +145,31 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*Router, error) 
 		nowFn = time.Now
 	}
 
-	rings := make(map[string]*ringState, len(cfg.ResidencyRings))
-	for name, rc := range cfg.ResidencyRings {
+	r := &Router{
+		creds:      creds,
+		signer:     v4.NewSigner(),
+		httpClient: &http.Client{Transport: transport},
+		nowFn:      nowFn,
+	}
+	r.ReloadRings(cfg.ResidencyRings)
+	return r, nil
+}
+
+// ReloadRings updates residency rings atomically (on SIGHUP), preserving circuit-breaker state for matching targets.
+func (r *Router) ReloadRings(ringCfgs map[string]config.RingConfig) {
+	r.ringsMu.Lock()
+	defer r.ringsMu.Unlock()
+
+	oldByKey := make(map[string]*targetState)
+	for ringName, rs := range r.rings {
+		for _, ts := range rs.targets {
+			key := ringName + "|" + ts.cfg.Region + "|" + ts.cfg.ModelRewrite + "|" + ts.cfg.EndpointURL
+			oldByKey[key] = ts
+		}
+	}
+
+	next := make(map[string]*ringState, len(ringCfgs))
+	for name, rc := range ringCfgs {
 		rs := &ringState{
 			name:          name,
 			cooldownOn429: rc.CooldownOn429,
@@ -153,23 +177,23 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*Router, error) 
 			targets:       make([]*targetState, 0, len(rc.Targets)),
 		}
 		for _, tc := range rc.Targets {
-			rs.targets = append(rs.targets, &targetState{cfg: tc})
+			key := name + "|" + tc.Region + "|" + tc.ModelRewrite + "|" + tc.EndpointURL
+			if existing, ok := oldByKey[key]; ok {
+				rs.targets = append(rs.targets, existing)
+			} else {
+				rs.targets = append(rs.targets, &targetState{cfg: tc})
+			}
 		}
-		rings[name] = rs
+		next[name] = rs
 	}
-
-	return &Router{
-		rings:      rings,
-		creds:      creds,
-		signer:     v4.NewSigner(),
-		httpClient: &http.Client{Transport: transport},
-		nowFn:      nowFn,
-	}, nil
+	r.rings = next
 }
 
 // Dispatch executes pre-header residency-ring failover with per-target SigV4 re-signing and TTFT header deadlines.
 func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResult, error) {
+	r.ringsMu.RLock()
 	rs, ok := r.rings[in.RingName]
+	r.ringsMu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("unknown residency ring %q", in.RingName)
 	}
@@ -188,12 +212,11 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			return nil, err
 		}
 
-		reqURL, err := buildBedrockURL(ts.cfg.EndpointURL, ts.cfg.Region, rewrittenModel, in.OperationPath)
+		reqURL, err := buildBedrockURL(ts.cfg.EndpointURL, ts.cfg.Region, rewrittenModel, in.OperationPath, in.RawQuery)
 		if err != nil {
 			return nil, err
 		}
 
-		// Apply TTFT header timeout without killing long-lived streaming bodies after headers arrive!
 		headerTimer := time.NewTimer(rs.ttftTimeout)
 		attemptCtx, cancelAttempt := context.WithCancel(ctx)
 		var timedOut atomic.Bool
@@ -233,7 +256,6 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 
 		ts.totalReqs.Add(1)
 		resp, doErr := r.httpClient.Do(req)
-		// Disarm pre-header TTFT timer immediately once response headers arrive so streaming body is NOT canceled!
 		close(stopWatch)
 
 		if doErr != nil {
@@ -242,7 +264,6 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			if timedOut.Load() {
 				status = http.StatusGatewayTimeout
 			}
-			// Never fail over if the downstream caller itself canceled context!
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -260,7 +281,6 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			if lastResp != nil {
 				_ = lastResp.Body.Close()
 			}
-			// Drain small error body so HTTP/2 connection stays reusable, then close and fail over.
 			_, _ = io.CopyN(io.Discard, resp.Body, 8192)
 			_ = resp.Body.Close()
 			cancelAttempt()
@@ -274,7 +294,6 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			ts.recordSuccess()
 		}
 
-		// Wrap response Body so cancelAttempt() runs when response body is finally closed.
 		resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancelAttempt}
 		lastResp = resp
 		lastRegion = ts.cfg.Region
@@ -294,7 +313,6 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 func (r *Router) signBedrockRequest(ctx context.Context, req *http.Request, body []byte, region string, signTime time.Time) error {
 	credVal, err := r.creds.Retrieve(ctx)
 	if err != nil {
-		// Fall back to unsigned / placeholder creds if running against local mock endpoint without AWS creds.
 		if req.URL.Hostname() == "127.0.0.1" || req.URL.Hostname() == "localhost" {
 			credVal = aws.Credentials{AccessKeyID: "AKIALOCALTEST0000000", SecretAccessKey: "localtestsecret"}
 		} else {
@@ -307,7 +325,7 @@ func (r *Router) signBedrockRequest(ctx context.Context, req *http.Request, body
 	return r.signer.SignHTTP(ctx, credVal, req, payloadHash, "bedrock", region, signTime)
 }
 
-func buildBedrockURL(endpointOverride, region, modelID, opPath string) (*url.URL, error) {
+func buildBedrockURL(endpointOverride, region, modelID, opPath, rawQuery string) (*url.URL, error) {
 	base := strings.TrimRight(endpointOverride, "/")
 	if base == "" {
 		base = fmt.Sprintf("https://bedrock-runtime.%s.amazonaws.com", region)
@@ -321,13 +339,15 @@ func buildBedrockURL(endpointOverride, region, modelID, opPath string) (*url.URL
 	basePath := strings.TrimRight(u.Path, "/")
 	u.Path = basePath + "/model/" + modelID + "/" + opPath
 	u.RawPath = basePath + "/model/" + escapedModel + "/" + opPath
+	if rawQuery != "" {
+		u.RawQuery = rawQuery
+	}
 	return u, nil
 }
 
 func copyAllowedHeaders(dst, src http.Header) {
 	for k, vals := range src {
 		kl := strings.ToLower(k)
-		// Strip hop-by-hop, host, and incoming caller auth/sigv4 headers so fresh SigV4 signature is clean.
 		if kl == "authorization" || kl == "host" || kl == "content-length" ||
 			strings.HasPrefix(kl, "x-amz-") || strings.HasPrefix(kl, "x-bedrock-guard-") ||
 			kl == "connection" || kl == "transfer-encoding" {
@@ -343,20 +363,18 @@ func copyAllowedHeaders(dst, src http.Header) {
 
 func isRetryableStatus(code int) bool {
 	switch code {
-	case http.StatusTooManyRequests, // 429 ThrottlingException
-		http.StatusInternalServerError, // 500 InternalServerException
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
 		http.StatusBadGateway,
-		http.StatusServiceUnavailable, // 503 ServiceUnavailableException
+		http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout,
-		529: // ModelNotReadyException / Overloaded
+		529:
 		return true
 	default:
 		return false
 	}
 }
 
-// selectOrderedTargets places circuit-closed targets first in configured priority order,
-// followed by circuit-open targets sorted by earliest recovery time so requests still probe if all circuits tripped.
 func selectOrderedTargets(targets []*targetState, now time.Time) []*targetState {
 	healthy := make([]*targetState, 0, len(targets))
 	cooling := make([]*targetState, 0, len(targets))
@@ -370,7 +388,6 @@ func selectOrderedTargets(targets []*targetState, now time.Time) []*targetState 
 	if len(healthy) > 0 {
 		return append(healthy, cooling...)
 	}
-	// If every target is cooling down, pick the one closest to expiring first.
 	bestIdx := 0
 	for i := 1; i < len(cooling); i++ {
 		cooling[i].mu.Lock()
@@ -390,8 +407,16 @@ func selectOrderedTargets(targets []*targetState, now time.Time) []*targetState 
 
 func (r *Router) HealthSnapshot() []TargetHealth {
 	now := r.nowFn()
+	r.ringsMu.RLock()
+	ringNames := make([]string, 0, len(r.rings))
+	for k := range r.rings {
+		ringNames = append(ringNames, k)
+	}
+	sort.Strings(ringNames)
+
 	var out []TargetHealth
-	for ringName, rs := range r.rings {
+	for _, ringName := range ringNames {
+		rs := r.rings[ringName]
 		for _, ts := range rs.targets {
 			ts.mu.Lock()
 			openUntil := ts.openUntil
@@ -412,6 +437,7 @@ func (r *Router) HealthSnapshot() []TargetHealth {
 			out = append(out, th)
 		}
 	}
+	r.ringsMu.RUnlock()
 	return out
 }
 

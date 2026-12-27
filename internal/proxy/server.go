@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,7 +28,16 @@ import (
 
 const maxRequestBodyBytes = 25 * 1024 * 1024 // 25 MiB (supports inline PDFs/images)
 
+type streamFormat int
+
+const (
+	streamFormatBedrockBinary streamFormat = iota
+	streamFormatAnthropicSSE
+	streamFormatOpenAISSE
+)
+
 type Server struct {
+	cfgMu     sync.RWMutex
 	cfg       config.Config
 	cat       *catalog.Catalog
 	router    *router.Router
@@ -62,6 +73,21 @@ func NewServer(
 	return s
 }
 
+// ReloadConfig atomically swaps runtime configuration (budgets, scopes, rings, cache settings) on SIGHUP.
+func (s *Server) ReloadConfig(next config.Config) {
+	s.cfgMu.Lock()
+	s.cfg = next
+	s.cfgMu.Unlock()
+	s.router.ReloadRings(next.ResidencyRings)
+}
+
+func (s *Server) currentConfig() config.Config {
+	s.cfgMu.RLock()
+	cfg := s.cfg
+	s.cfgMu.RUnlock()
+	return cfg
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rawPath := r.URL.EscapedPath()
 	if rawPath == "" {
@@ -70,9 +96,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case rawPath == "/healthz" || rawPath == "/ping":
+		cfg := s.currentConfig()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":       "ok",
+			"upstreamMode": cfg.UpstreamMode,
+		})
 		return
 	case rawPath == "/status":
 		w.Header().Set("Content-Type", "application/json")
@@ -102,7 +132,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeBedrockError(w, http.StatusNotFound, "ResourceNotFoundException", "unsupported bedrock-runtime route: "+rawPath, 0)
 			return
 		}
-		s.handleBedrockInvoke(w, r, modelID, op)
+		s.handleBedrockInvoke(w, r, modelID, op, streamFormatBedrockBinary)
 		return
 	default:
 		writeBedrockError(w, http.StatusNotFound, "ResourceNotFoundException", "route not found: "+rawPath, 0)
@@ -118,7 +148,7 @@ func parseBedrockModelRoute(escapedPath string) (modelID string, op string, ok b
 				return "", "", false
 			}
 			unescaped, err := url.PathUnescape(encModel)
-			if err != nil || unescaped == "" {
+			if err != nil || unescaped == "" || strings.ContainsAny(unescaped, "\r\n\x00") {
 				return "", "", false
 			}
 			return unescaped, strings.TrimPrefix(suffix, "/"), true
@@ -127,28 +157,29 @@ func parseBedrockModelRoute(escapedPath string) (modelID string, op string, ok b
 	return "", "", false
 }
 
-func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, modelID, op string) {
+func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, modelID, op string, outFmt streamFormat) {
 	s.totalRequests.Add(1)
 	start := time.Now()
+	cfg := s.currentConfig()
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
-		writeBedrockError(w, http.StatusBadRequest, "ValidationException", "failed reading request body", 0)
+		writeProtocolError(w, outFmt, http.StatusBadRequest, "ValidationException", "failed reading request body", 0)
 		return
 	}
 	if len(rawBody) > maxRequestBodyBytes {
-		writeBedrockError(w, http.StatusRequestEntityTooLarge, "ValidationException", "request body exceeds 25 MiB limit", 0)
+		writeProtocolError(w, outFmt, http.StatusRequestEntityTooLarge, "ValidationException", "request body exceeds 25 MiB limit", 0)
 		return
 	}
 
-	scopeName, scopeCfg, explicitSession, authErr := s.resolveScopeAndSession(r, rawBody)
+	scopeName, scopeCfg, explicitSession, cleanBody, authErr := s.resolveScopeAndSanitize(cfg, r, rawBody)
 	if authErr != "" {
-		writeBedrockError(w, http.StatusForbidden, "AccessDeniedException", authErr, 0)
+		writeProtocolError(w, outFmt, http.StatusForbidden, "AccessDeniedException", authErr, 0)
 		return
 	}
 
 	if !isModelAllowed(modelID, scopeCfg.AllowedModels) {
-		writeBedrockError(w, http.StatusForbidden, "AccessDeniedException",
+		writeProtocolError(w, outFmt, http.StatusForbidden, "AccessDeniedException",
 			fmt.Sprintf("bedrock-guard: model %q is not in allowed_models for scope %q", modelID, scopeName), 0)
 		return
 	}
@@ -156,7 +187,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	isConverse := op == "converse" || op == "converse-stream"
 	isStream := op == "converse-stream" || op == "invoke-with-response-stream"
 
-	// 1. Lifecycle tracking & header
+	// 1. Lifecycle tracking & deprecation header
 	modelEntry, _ := s.cat.Lookup(modelID)
 	if modelEntry.Lifecycle.Status == "legacy" || modelEntry.Lifecycle.Status == "eol" {
 		s.recordLegacyHit(modelEntry.ModelID)
@@ -174,19 +205,19 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 		sessionID, viol = s.loopGuard.InspectConverse(
 			scopeName,
 			explicitSession,
-			rawBody,
+			cleanBody,
 			scopeCfg.LoopBreaker.MaxIdenticalToolCycles,
 			scopeCfg.LoopBreaker.MaxTurnsPer60s,
 		)
 		if viol != nil {
 			w.Header().Set("X-Bedrock-Guard-Block-Reason", "loop_breaker")
-			writeBedrockError(w, http.StatusTooManyRequests, "ThrottlingException", viol.Error(), 60)
+			writeProtocolError(w, outFmt, http.StatusTooManyRequests, "ThrottlingException", viol.Error(), 60)
 			return
 		}
 	}
 
 	// 3. Two-phase pre-flight micro-USD reservation
-	estUsage := s.estimatePreFlightUsage(rawBody, isConverse)
+	estUsage := s.estimatePreFlightUsage(cfg, cleanBody, isConverse)
 	reservedMicros := s.cat.CostMicros(modelID, estUsage)
 	ticket, rej := s.ledger.Reserve(r.Context(), ledger.ReserveRequest{
 		Scope:          scopeName,
@@ -200,41 +231,52 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	})
 	if rej != nil {
 		w.Header().Set("X-Bedrock-Guard-Block-Reason", "budget_exceeded")
-		writeBedrockError(w, http.StatusTooManyRequests, "ThrottlingException", rej.Error(), rej.RetryAfterSec)
+		writeProtocolError(w, outFmt, http.StatusTooManyRequests, "ThrottlingException", rej.Error(), rej.RetryAfterSec)
 		return
 	}
-	defer ticket.Rollback() // No-op if ticket.Commit() runs first.
+	defer ticket.Rollback()
 
-	// 4. Optional lossless cachePoint auto-injection + residency-ring failover dispatch
-	var injectedCount atomic.Int32
-	buildBody := func(targetModelID string) ([]byte, error) {
-		if !isConverse || s.cfg.AutoCacheMinChars <= 0 {
-			return rawBody, nil
+	// 4. Optional offline stub mode for zero-cost CI / AWS Marketplace validation
+	var dispRes *router.DispatchResult
+	if cfg.UpstreamMode == "stub" {
+		dispRes = buildStubUpstreamResponse(cfg.PrimaryRegion, modelID, op, estUsage)
+	} else {
+		var injectedCount atomic.Int32
+		buildBody := func(targetModelID string) ([]byte, error) {
+			if !isConverse {
+				return cleanBody, nil
+			}
+			sanitized := sanitizeConverseParameters(cleanBody)
+			if cfg.AutoCacheMinChars <= 0 {
+				return sanitized, nil
+			}
+			targetEntry, _ := s.cat.Lookup(targetModelID)
+			mutated, count := cacheinject.MaybeInject(sanitized, targetEntry.SupportsPromptCaching, cfg.AutoCacheMinChars)
+			injectedCount.Store(int32(count))
+			return mutated, nil
 		}
-		targetEntry, _ := s.cat.Lookup(targetModelID)
-		mutated, count := cacheinject.MaybeInject(rawBody, targetEntry.SupportsPromptCaching, s.cfg.AutoCacheMinChars)
-		injectedCount.Store(int32(count))
-		return mutated, nil
-	}
 
-	dispRes, dispErr := s.router.Dispatch(r.Context(), router.DispatchInput{
-		RingName:       scopeCfg.Ring,
-		ModelID:        modelID,
-		OperationPath:  op,
-		ForwardHeaders: r.Header,
-		BuildBodyForID: buildBody,
-	})
-	if dispErr != nil {
-		ticket.Rollback()
-		writeBedrockError(w, http.StatusServiceUnavailable, "ServiceUnavailableException", dispErr.Error(), 5)
-		return
+		var dispErr error
+		dispRes, dispErr = s.router.Dispatch(r.Context(), router.DispatchInput{
+			RingName:       scopeCfg.Ring,
+			ModelID:        modelID,
+			OperationPath:  op,
+			RawQuery:       r.URL.RawQuery,
+			ForwardHeaders: r.Header,
+			BuildBodyForID: buildBody,
+		})
+		if dispErr != nil {
+			ticket.Rollback()
+			writeProtocolError(w, outFmt, http.StatusServiceUnavailable, "ServiceUnavailableException", dispErr.Error(), 5)
+			return
+		}
+		if c := injectedCount.Load(); c > 0 {
+			s.cacheInjectedCount.Add(int64(c))
+			w.Header().Set("X-Bedrock-Guard-Cache-Injected", strconv.Itoa(int(c)))
+		}
 	}
 	defer dispRes.Response.Body.Close()
 
-	if c := injectedCount.Load(); c > 0 {
-		s.cacheInjectedCount.Add(int64(c))
-		w.Header().Set("X-Bedrock-Guard-Cache-Injected", strconv.Itoa(int(c)))
-	}
 	w.Header().Set("X-Bedrock-Guard-Region", dispRes.UsedRegion)
 	w.Header().Set("X-Bedrock-Guard-Model", dispRes.UsedModelID)
 	w.Header().Set("X-Bedrock-Guard-Scope", scopeName)
@@ -242,23 +284,49 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 		w.Header().Set("X-Bedrock-Guard-Failover", "true")
 	}
 
-	// Copy upstream Bedrock headers to client
-	copyUpstreamResponseHeaders(w.Header(), dispRes.Response.Header)
+	if outFmt == streamFormatBedrockBinary {
+		copyUpstreamResponseHeaders(w.Header(), dispRes.Response.Header)
+	}
 
-	// If upstream returned a non-2xx error, release pre-flight budget reservation and pass error straight through.
 	if dispRes.Response.StatusCode >= 400 {
 		ticket.Rollback()
-		w.WriteHeader(dispRes.Response.StatusCode)
-		_, _ = io.Copy(w, dispRes.Response.Body)
+		errBytes, _ := io.ReadAll(dispRes.Response.Body)
+		if outFmt == streamFormatBedrockBinary {
+			w.WriteHeader(dispRes.Response.StatusCode)
+			_, _ = w.Write(errBytes)
+			return
+		}
+		var bErr struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(errBytes, &bErr)
+		writeProtocolError(w, outFmt, dispRes.Response.StatusCode, "UpstreamError", defaultStr(bErr.Message, string(errBytes)), 0)
 		return
 	}
 
-	// 5A. Streaming response: zero-buffer binary EventStream pass-through + tap reconciler
+	// 5A. Streaming response (Binary EventStream OR real-time translated Anthropic/OpenAI SSE)
 	if isStream {
-		w.WriteHeader(dispRes.Response.StatusCode)
 		flusher, _ := w.(http.Flusher)
 		wantCapture := s.capture != nil && op == "converse-stream"
-		sum, _ := eventstream.StreamAndTap(w, flusher, dispRes.Response.Body, start, wantCapture)
+		var sum eventstream.StreamSummary
+
+		switch outFmt {
+		case streamFormatAnthropicSSE:
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			sum, _ = eventstream.StreamToAnthropicSSE(w, flusher, dispRes.Response.Body, modelID, start, wantCapture)
+		case streamFormatOpenAISSE:
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			sum, _ = eventstream.StreamToOpenAISSE(w, flusher, dispRes.Response.Body, modelID, start, wantCapture)
+		default:
+			w.WriteHeader(dispRes.Response.StatusCode)
+			sum, _ = eventstream.StreamAndTap(w, flusher, dispRes.Response.Body, start, wantCapture)
+		}
 
 		finalUsage := sum.Usage
 		if !sum.HasExactUsage {
@@ -284,20 +352,17 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 				"elapsedMs": sum.Elapsed.Milliseconds(),
 				"ttftMs":    sum.TTFT.Milliseconds(),
 			}
-			_ = s.capture.Record("ConverseStream", dispRes.UsedModelID, rawBody, turn)
+			_ = s.capture.Record("ConverseStream", dispRes.UsedModelID, cleanBody, turn)
 		}
 		return
 	}
 
-	// 5B. Non-streaming response: read JSON, extract exact usage, commit ledger, optionally capture JSONL
+	// 5B. Non-streaming response
 	respBytes, readErr := io.ReadAll(dispRes.Response.Body)
 	if readErr != nil {
-		// Conservative settlement on truncated upstream read
 		ticket.Commit(s.cat.CostMicros(dispRes.UsedModelID, catalog.Usage{InputTokens: estUsage.InputTokens}), 0)
 		return
 	}
-	w.WriteHeader(dispRes.Response.StatusCode)
-	_, _ = w.Write(respBytes)
 
 	finalUsage := extractNonStreamUsage(op, dispRes.Response.Header, respBytes, estUsage)
 	actualMicros := s.cat.CostMicros(dispRes.UsedModelID, finalUsage)
@@ -314,127 +379,81 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 				}
 			}
 			turn["elapsedMs"] = time.Since(start).Milliseconds()
-			_ = s.capture.Record("Converse", dispRes.UsedModelID, rawBody, turn)
+			_ = s.capture.Record("Converse", dispRes.UsedModelID, cleanBody, turn)
 		}
+	}
+
+	switch outFmt {
+	case streamFormatAnthropicSSE:
+		anthBytes, err := translateConverseToAnthropic(modelID, respBytes)
+		if err != nil {
+			writeProtocolError(w, outFmt, http.StatusInternalServerError, "InternalError", "failed translating response", 0)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(anthBytes)
+	case streamFormatOpenAISSE:
+		oaiBytes, err := translateConverseToOpenAI(modelID, respBytes)
+		if err != nil {
+			writeProtocolError(w, outFmt, http.StatusInternalServerError, "InternalError", "failed translating response", 0)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(oaiBytes)
+	default:
+		w.WriteHeader(dispRes.Response.StatusCode)
+		_, _ = w.Write(respBytes)
 	}
 }
 
 func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes))
-	if err != nil {
-		http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"failed reading body"}}`, http.StatusBadRequest)
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil || len(raw) > maxRequestBodyBytes {
+		writeProtocolError(w, streamFormatAnthropicSSE, http.StatusBadRequest, "ValidationException", "invalid or oversized request body", 0)
 		return
 	}
 	modelID, convBody, isStream, err := translateAnthropicToConverse(raw)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"type":"error","error":{"type":"invalid_request_error","message":%q}}`, err.Error()), http.StatusBadRequest)
+		writeProtocolError(w, streamFormatAnthropicSSE, http.StatusBadRequest, "ValidationException", err.Error(), 0)
 		return
 	}
+	op := "converse"
 	if isStream {
-		http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"use native Bedrock ConverseStream or stream:false on /v1/messages"}}`, http.StatusBadRequest)
-		return
+		op = "converse-stream"
 	}
-
-	rec := &bufferedResponseWriter{hdr: make(http.Header)}
 	cloneReq := r.Clone(r.Context())
-	cloneReq.Body = io.NopCloser(strings.NewReader(string(convBody)))
+	cloneReq.Body = io.NopCloser(bytes.NewReader(convBody))
 	cloneReq.ContentLength = int64(len(convBody))
-	s.handleBedrockInvoke(rec, cloneReq, modelID, "converse")
-
-	for k, vals := range rec.hdr {
-		if strings.HasPrefix(strings.ToLower(k), "x-bedrock-guard-") || strings.ToLower(k) == "retry-after" {
-			for _, v := range vals {
-				w.Header().Add(k, v)
-			}
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	if rec.status >= 400 {
-		errType := "api_error"
-		if rec.status == http.StatusTooManyRequests {
-			errType = "rate_limit_error"
-		}
-		var bErr struct {
-			Message string `json:"message"`
-		}
-		_ = json.Unmarshal(rec.body, &bErr)
-		w.WriteHeader(rec.status)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"type": "error",
-			"error": map[string]any{
-				"type":    errType,
-				"message": defaultStr(bErr.Message, string(rec.body)),
-			},
-		})
-		return
-	}
-	anthBytes, err := translateConverseToAnthropic(modelID, rec.body)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(anthBytes)
+	s.handleBedrockInvoke(w, cloneReq, modelID, op, streamFormatAnthropicSSE)
 }
 
 func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes))
-	if err != nil {
-		http.Error(w, `{"error":{"message":"failed reading body"}}`, http.StatusBadRequest)
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil || len(raw) > maxRequestBodyBytes {
+		writeProtocolError(w, streamFormatOpenAISSE, http.StatusBadRequest, "ValidationException", "invalid or oversized request body", 0)
 		return
 	}
 	modelID, convBody, isStream, err := translateOpenAIToConverse(raw)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":{"message":%q}}`, err.Error()), http.StatusBadRequest)
+		writeProtocolError(w, streamFormatOpenAISSE, http.StatusBadRequest, "ValidationException", err.Error(), 0)
 		return
 	}
+	op := "converse"
 	if isStream {
-		http.Error(w, `{"error":{"message":"use stream:false on /v1/chat/completions or native Bedrock ConverseStream"}}`, http.StatusBadRequest)
-		return
+		op = "converse-stream"
 	}
-
-	rec := &bufferedResponseWriter{hdr: make(http.Header)}
 	cloneReq := r.Clone(r.Context())
-	cloneReq.Body = io.NopCloser(strings.NewReader(string(convBody)))
+	cloneReq.Body = io.NopCloser(bytes.NewReader(convBody))
 	cloneReq.ContentLength = int64(len(convBody))
-	s.handleBedrockInvoke(rec, cloneReq, modelID, "converse")
-
-	for k, vals := range rec.hdr {
-		if strings.HasPrefix(strings.ToLower(k), "x-bedrock-guard-") || strings.ToLower(k) == "retry-after" {
-			for _, v := range vals {
-				w.Header().Add(k, v)
-			}
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	if rec.status >= 400 {
-		var bErr struct {
-			Message string `json:"message"`
-		}
-		_ = json.Unmarshal(rec.body, &bErr)
-		w.WriteHeader(rec.status)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"error": map[string]any{
-				"message": defaultStr(bErr.Message, string(rec.body)),
-				"type":    "throttling_error",
-			},
-		})
-		return
-	}
-	oaiBytes, err := translateConverseToOpenAI(modelID, rec.body)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(oaiBytes)
+	s.handleBedrockInvoke(w, cloneReq, modelID, op, streamFormatOpenAISSE)
 }
 
-func (s *Server) resolveScopeAndSession(r *http.Request, rawBody []byte) (string, config.ScopeConfig, string, string) {
+func (s *Server) resolveScopeAndSanitize(cfg config.Config, r *http.Request, rawBody []byte) (string, config.ScopeConfig, string, []byte, string) {
 	sessionID := strings.TrimSpace(r.Header.Get("X-Bedrock-Session-Id"))
 	explicitScope := strings.TrimSpace(r.Header.Get("X-Bedrock-Scope"))
 
-	// Extract optional bearer token from Authorization or x-api-key
 	bearer := ""
 	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
@@ -443,53 +462,164 @@ func (s *Server) resolveScopeAndSession(r *http.Request, rawBody []byte) (string
 		bearer = apiKey
 	}
 
-	// Probe requestMetadata inside Converse payload if present
-	var metaProbe struct {
-		RequestMetadata map[string]string `json:"requestMetadata"`
-	}
-	if len(rawBody) > 0 && json.Unmarshal(rawBody, &metaProbe) == nil && len(metaProbe.RequestMetadata) > 0 {
-		if sessionID == "" {
-			sessionID = metaProbe.RequestMetadata["session_id"]
-		}
-		if explicitScope == "" {
-			explicitScope = metaProbe.RequestMetadata["scope"]
+	cleanBody := rawBody
+	var top map[string]json.RawMessage
+	if len(rawBody) > 0 && bytes.Contains(rawBody, []byte(`"requestMetadata"`)) && json.Unmarshal(rawBody, &top) == nil {
+		var meta map[string]string
+		if json.Unmarshal(top["requestMetadata"], &meta) == nil && len(meta) > 0 {
+			if sessionID == "" {
+				sessionID = meta["session_id"]
+			}
+			if explicitScope == "" {
+				explicitScope = meta["scope"]
+			}
+			// Strip internal x_bg_* metadata keys so Bedrock's 16-key limit is never polluted
+			mutatedMeta := false
+			for k := range meta {
+				if strings.HasPrefix(k, "x_bg_") {
+					if sessionID == "" && k == "x_bg_session_id" {
+						sessionID = meta[k]
+					}
+					if explicitScope == "" && k == "x_bg_scope" {
+						explicitScope = meta[k]
+					}
+					delete(meta, k)
+					mutatedMeta = true
+				}
+			}
+			if mutatedMeta {
+				if len(meta) == 0 {
+					delete(top, "requestMetadata")
+				} else if mb, mErr := json.Marshal(meta); mErr == nil {
+					top["requestMetadata"] = mb
+				}
+				if cb, cErr := json.Marshal(top); cErr == nil {
+					cleanBody = cb
+				}
+			}
 		}
 	}
 
 	if bearer != "" {
-		for name, sc := range s.cfg.Scopes {
-			if sc.MatchToken != "" && sc.MatchToken == bearer {
-				return name, sc, sessionID, ""
+		for name, sc := range cfg.Scopes {
+			if constantTimeEqual(sc.MatchToken, bearer) {
+				return name, sc, sessionID, cleanBody, ""
 			}
 		}
-		if !s.cfg.AllowUnsignedIngress {
-			return "", config.ScopeConfig{}, "", "bedrock-guard: unrecognized virtual bearer token"
+		if !cfg.AllowUnsignedIngress {
+			return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: unrecognized virtual bearer token"
 		}
 	}
 
 	if explicitScope != "" {
-		if sc, ok := s.cfg.Scopes[explicitScope]; ok {
-			if sc.MatchToken != "" && sc.MatchToken != bearer && !s.cfg.AllowUnsignedIngress {
-				return "", config.ScopeConfig{}, "", "bedrock-guard: valid token required for scope " + explicitScope
+		if sc, ok := cfg.Scopes[explicitScope]; ok {
+			if sc.MatchToken != "" && !constantTimeEqual(sc.MatchToken, bearer) && !cfg.AllowUnsignedIngress {
+				return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: valid token required for scope " + explicitScope
 			}
-			return explicitScope, sc, sessionID, ""
+			return explicitScope, sc, sessionID, cleanBody, ""
 		}
 	}
 
-	if !s.cfg.AllowUnsignedIngress {
-		return "", config.ScopeConfig{}, "", "bedrock-guard: missing virtual bearer token"
+	if !cfg.AllowUnsignedIngress {
+		return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: missing virtual bearer token"
 	}
-	defScope := s.cfg.Scopes["default"]
-	return "default", defScope, sessionID, ""
+	defScope := cfg.Scopes["default"]
+	return "default", defScope, sessionID, cleanBody, ""
 }
 
-func (s *Server) estimatePreFlightUsage(rawBody []byte, isConverse bool) catalog.Usage {
-	// Conservative ~3.5 UTF-8 bytes per token estimate.
+func constantTimeEqual(expected, given string) bool {
+	if expected == "" || given == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(given)) == 1
+}
+
+// sanitizeConverseParameters prevents Bedrock HTTP 400 errors when extended thinking is enabled alongside temperature/topP.
+func sanitizeConverseParameters(rawBody []byte) []byte {
+	if !bytes.Contains(rawBody, []byte(`"thinking"`)) {
+		return rawBody
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(rawBody, &top) != nil {
+		return rawBody
+	}
+	var addl struct {
+		Thinking *struct {
+			Type string `json:"type"`
+		} `json:"thinking"`
+	}
+	if json.Unmarshal(top["additionalModelRequestFields"], &addl) != nil || addl.Thinking == nil || addl.Thinking.Type != "enabled" {
+		return rawBody
+	}
+	infRaw, hasInf := top["inferenceConfig"]
+	if !hasInf {
+		return rawBody
+	}
+	var infMap map[string]json.RawMessage
+	if json.Unmarshal(infRaw, &infMap) != nil {
+		return rawBody
+	}
+	_, hasTemp := infMap["temperature"]
+	_, hasTopP := infMap["topP"]
+	if !hasTemp && !hasTopP {
+		return rawBody
+	}
+	delete(infMap, "temperature")
+	delete(infMap, "topP")
+	if updInf, err := json.Marshal(infMap); err == nil {
+		top["inferenceConfig"] = updInf
+		if updBody, err := json.Marshal(top); err == nil {
+			return updBody
+		}
+	}
+	return rawBody
+}
+
+func buildStubUpstreamResponse(region, modelID, op string, est catalog.Usage) *router.DispatchResult {
+	hdr := make(http.Header)
+	var bodyBuf bytes.Buffer
+	if op == "converse-stream" || op == "invoke-with-response-stream" {
+		hdr.Set("Content-Type", "application/vnd.amazon.eventstream")
+		_ = eventstream.EncodeEvent(&bodyBuf, "messageStart", map[string]any{"role": "assistant"})
+		_ = eventstream.EncodeEvent(&bodyBuf, "contentBlockDelta", map[string]any{
+			"contentBlockIndex": 0,
+			"delta":             map[string]any{"text": `{"stub":true,"status":"ok"}`},
+		})
+		_ = eventstream.EncodeEvent(&bodyBuf, "messageStop", map[string]any{"stopReason": "end_turn"})
+		_ = eventstream.EncodeEvent(&bodyBuf, "metadata", map[string]any{
+			"usage": map[string]any{"inputTokens": est.InputTokens, "outputTokens": 12},
+		})
+	} else {
+		hdr.Set("Content-Type", "application/json")
+		_ = json.NewEncoder(&bodyBuf).Encode(map[string]any{
+			"output": map[string]any{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": []map[string]any{{"text": `{"stub":true,"status":"ok"}`}},
+				},
+			},
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": est.InputTokens, "outputTokens": 12},
+		})
+	}
+	return &router.DispatchResult{
+		Response: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     hdr,
+			Body:       io.NopCloser(bytes.NewReader(bodyBuf.Bytes())),
+		},
+		UsedRegion:  region,
+		UsedModelID: modelID,
+		Attempts:    1,
+	}
+}
+
+func (s *Server) estimatePreFlightUsage(cfg config.Config, rawBody []byte, isConverse bool) catalog.Usage {
 	estInput := int64((len(rawBody) + 3) / 3)
 	if estInput < 1 {
 		estInput = 1
 	}
-	maxOut := s.cfg.ReserveMaxOutputTokens
+	maxOut := cfg.ReserveMaxOutputTokens
 	if isConverse {
 		var probe struct {
 			InferenceConfig *struct {
@@ -517,13 +647,11 @@ func extractNonStreamUsage(op string, hdr http.Header, body []byte, fallback cat
 			return *probe.Usage
 		}
 	}
-	// InvokeModel reports exact token counts via X-Amzn-Bedrock-Input-Token-Count / Output-Token-Count headers.
 	inHdr, _ := strconv.ParseInt(hdr.Get("X-Amzn-Bedrock-Input-Token-Count"), 10, 64)
 	outHdr, _ := strconv.ParseInt(hdr.Get("X-Amzn-Bedrock-Output-Token-Count"), 10, 64)
 	if inHdr > 0 || outHdr > 0 {
 		return catalog.Usage{InputTokens: inHdr, OutputTokens: outHdr}
 	}
-	// Or inside Anthropic Messages JSON body on InvokeModel:
 	var anthProbe struct {
 		Usage *struct {
 			InputTokens  int64 `json:"input_tokens"`
@@ -561,7 +689,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter) {
 	fmt.Fprintf(&sb, "# TYPE bedrock_guard_cache_points_injected_total counter\n")
 	fmt.Fprintf(&sb, "bedrock_guard_cache_points_injected_total %d\n", s.cacheInjectedCount.Load())
 
-	for _, b := range s.BudgetSnapshot() {
+	budgets := s.BudgetSnapshot()
+	sort.Slice(budgets, func(i, j int) bool { return budgets[i].Scope < budgets[j].Scope })
+	for _, b := range budgets {
 		fmt.Fprintf(&sb, "bedrock_guard_spend_usd_total{scope=%q} %.6f\n", b.Scope, b.TotalSpentUSD)
 		fmt.Fprintf(&sb, "bedrock_guard_hourly_spend_usd{scope=%q} %.6f\n", b.Scope, b.HourlySpentUSD)
 		fmt.Fprintf(&sb, "bedrock_guard_daily_spend_usd{scope=%q} %.6f\n", b.Scope, b.DailySpentUSD)
@@ -624,6 +754,52 @@ func (s *Server) LegacyUsageSnapshot() []mcpstatus.LegacyUsageEntry {
 	return out
 }
 
+func writeProtocolError(w http.ResponseWriter, outFmt streamFormat, status int, errType, message string, retryAfterSec int) {
+	switch outFmt {
+	case streamFormatAnthropicSSE:
+		w.Header().Set("Content-Type", "application/json")
+		if retryAfterSec > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+		}
+		aType := "api_error"
+		if status == http.StatusTooManyRequests {
+			aType = "rate_limit_error"
+		} else if status == http.StatusBadRequest {
+			aType = "invalid_request_error"
+		} else if status == http.StatusForbidden {
+			aType = "permission_error"
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    aType,
+				"message": message,
+			},
+		})
+	case streamFormatOpenAISSE:
+		w.Header().Set("Content-Type", "application/json")
+		if retryAfterSec > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+		}
+		oType := "server_error"
+		if status == http.StatusTooManyRequests {
+			oType = "rate_limit_error"
+		} else if status == http.StatusBadRequest {
+			oType = "invalid_request_error"
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"message": message,
+				"type":    oType,
+			},
+		})
+	default:
+		writeBedrockError(w, status, errType, message, retryAfterSec)
+	}
+}
+
 func writeBedrockError(w http.ResponseWriter, status int, errType, message string, retryAfterSec int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Amzn-Errortype", errType)
@@ -658,31 +834,15 @@ func isModelAllowed(modelID string, allowlist []string) bool {
 		if a == "*" || a == modelID || catalog.NormalizeModelID(a) == norm {
 			return true
 		}
-		if strings.HasSuffix(a, "*") && strings.HasPrefix(norm, strings.TrimSuffix(catalog.NormalizeModelID(a), "*")) {
-			return true
+		if strings.HasSuffix(a, "*") {
+			rawPrefix := strings.TrimSuffix(a, "*")
+			normPrefix := strings.TrimSuffix(catalog.NormalizeModelID(a), "*")
+			if strings.HasPrefix(modelID, rawPrefix) || (normPrefix != "" && strings.HasPrefix(norm, normPrefix)) {
+				return true
+			}
 		}
 	}
 	return false
-}
-
-type bufferedResponseWriter struct {
-	hdr    http.Header
-	status int
-	body   []byte
-}
-
-func (b *bufferedResponseWriter) Header() http.Header { return b.hdr }
-func (b *bufferedResponseWriter) WriteHeader(code int) {
-	if b.status == 0 {
-		b.status = code
-	}
-}
-func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
-	if b.status == 0 {
-		b.status = http.StatusOK
-	}
-	b.body = append(b.body, p...)
-	return len(p), nil
 }
 
 func defaultStr(v, fallback string) string {

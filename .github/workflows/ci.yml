@@ -10,14 +10,41 @@ permissions:
   contents: read
 
 jobs:
-  test-and-build:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.x"
-      - name: Run race-detector unit & integration tests
-        run: go test -race -v ./...
-      - name: Build static distroless binary
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bedrock-guard ./cmd/bedrock-guard
+
+      - name: Vet and run race-detector test suite
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Run fuzz smoke tests
+        run: |
+          go test -fuzz=FuzzEventStreamDecodersNeverPanic -fuzztime=3s ./internal/eventstream
+
+      - name: Build static binary and validate example config & catalog
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bedrock-guard ./cmd/bedrock-guard
+          ./bedrock-guard version
+          ./bedrock-guard catalog | head -n 10
+          BG_KEY_SUPPORT=ci-test-token ./bedrock-guard validate -config examples/config.yaml
+
+      - name: Build distroless Docker image and verify container healthcheck & stub inference
+        run: |
+          docker build -t bedrock-guard:ci .
+          docker run -d --name bg-ci -p 18080:8080 -e BG_UPSTREAM_MODE=stub bedrock-guard:ci
+          sleep 2
+          docker exec bg-ci /bedrock-guard healthcheck
+          curl -fsS http://127.0.0.1:18080/healthz
+          curl -fsS -X POST http://127.0.0.1:18080/v1/messages \
+            -H "Content-Type: application/json" \
+            -d '{"model":"anthropic.claude-sonnet-4-20250514-v1:0","max_tokens":64,"messages":[{"role":"user","content":"ping"}]}'
+          curl -fsS -X POST http://127.0.0.1:18080/mcp \
+            -H "Content-Type: application/json" \
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+          docker rm -f bg-ci

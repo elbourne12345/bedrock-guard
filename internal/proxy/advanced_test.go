@@ -1,0 +1,232 @@
+package proxy_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/elbourne12345/bedrock-guard/internal/catalog"
+	"github.com/elbourne12345/bedrock-guard/internal/config"
+	"github.com/elbourne12345/bedrock-guard/internal/eventstream"
+	"github.com/elbourne12345/bedrock-guard/internal/ledger"
+	"github.com/elbourne12345/bedrock-guard/internal/loopguard"
+	"github.com/elbourne12345/bedrock-guard/internal/proxy"
+	"github.com/elbourne12345/bedrock-guard/internal/router"
+)
+
+func TestTTFTHeaderTimeoutFailoverDoesNotKillLongRunningStream(t *testing.T) {
+	// Primary stalls for 250ms before sending headers (> 60ms TTFTTimeout)
+	stalledPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(250 * time.Millisecond):
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+			return
+		}
+	}))
+	defer stalledPrimary.Close()
+
+	// Secondary responds with headers in 5ms, then streams chunks over 140ms (> 60ms TTFTTimeout!)
+	slowStreamSecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		_ = eventstream.EncodeEvent(w, "messageStart", map[string]any{"role": "assistant"})
+		for _, word := range []string{"alpha ", "beta ", "gamma"} {
+			time.Sleep(45 * time.Millisecond)
+			_ = eventstream.EncodeEvent(w, "contentBlockDelta", map[string]any{
+				"contentBlockIndex": 0,
+				"delta":             map[string]any{"text": word},
+			})
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+		}
+		_ = eventstream.EncodeEvent(w, "messageStop", map[string]any{"stopReason": "end_turn"})
+		_ = eventstream.EncodeEvent(w, "metadata", map[string]any{
+			"usage": map[string]any{"inputTokens": 200, "outputTokens": 30},
+		})
+	}))
+	defer slowStreamSecondary.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.ResidencyRings["default"] = config.RingConfig{
+		CooldownOn429: 15 * time.Second,
+		TTFTTimeout:   60 * time.Millisecond,
+		Targets: []config.TargetConfig{
+			{Region: "eu-west-2", ModelRewrite: "keep", EndpointURL: stalledPrimary.URL},
+			{Region: "eu-central-1", ModelRewrite: "prefix:eu", EndpointURL: slowStreamSecondary.URL},
+		},
+	}
+
+	gw := buildTestProxy(t, cfg)
+	defer gw.Close()
+
+	// Request via streaming Anthropic /v1/messages (stream: true)
+	anthStreamReq := `{
+		"model":"anthropic.claude-sonnet-4-20250514-v1:0",
+		"max_tokens":256,
+		"stream":true,
+		"messages":[{"role":"user","content":"Stream across failover"}]
+	}`
+	resp, err := http.Post(gw.URL+"/v1/messages", "application/json", strings.NewReader(anthStreamReq))
+	if err != nil {
+		t.Fatalf("streaming /v1/messages failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200 OK, got %d: %s", resp.StatusCode, string(raw))
+	}
+	if resp.Header.Get("X-Bedrock-Guard-Region") != "eu-central-1" || resp.Header.Get("X-Bedrock-Guard-Failover") != "true" {
+		t.Fatalf("expected TTFT failover to eu-central-1, got region=%q failover=%q",
+			resp.Header.Get("X-Bedrock-Guard-Region"), resp.Header.Get("X-Bedrock-Guard-Failover"))
+	}
+	sseBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading SSE body failed: %v", err)
+	}
+	sse := string(sseBytes)
+	for _, want := range []string{`"alpha "`, `"beta "`, `"gamma"`, "event: message_stop"} {
+		if !strings.Contains(sse, want) {
+			t.Fatalf("expected %s in full survived stream, got:\n%s", want, sse)
+		}
+	}
+
+	// Also verify streaming OpenAI /v1/chat/completions (stream: true)
+	oaiStreamReq := `{
+		"model":"anthropic.claude-sonnet-4-20250514-v1:0",
+		"stream":true,
+		"messages":[{"role":"user","content":"OpenAI stream"}]
+	}`
+	oaiResp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(oaiStreamReq))
+	if err != nil {
+		t.Fatalf("streaming /v1/chat/completions failed: %v", err)
+	}
+	defer oaiResp.Body.Close()
+	oaiSSE, _ := io.ReadAll(oaiResp.Body)
+	if !bytes.Contains(oaiSSE, []byte("data: [DONE]")) || !bytes.Contains(oaiSSE, []byte(`"gamma"`)) {
+		t.Fatalf("unexpected OpenAI SSE output:\n%s", string(oaiSSE))
+	}
+}
+
+func TestStrictBearerAuthARNPathsThinkingSanitizerAndHotReload(t *testing.T) {
+	var lastUpstreamBody []byte
+	var lastUpstreamQuery string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastUpstreamQuery = r.URL.RawQuery
+		lastUpstreamBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"output":{"message":{"role":"assistant","content":[{"text":"secured"}]}},
+			"stopReason":"end_turn",
+			"usage":{"inputTokens":50,"outputTokens":10}
+		}`))
+	}))
+	defer upstream.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.AllowUnsignedIngress = false
+	cfg.ResidencyRings["default"] = config.RingConfig{
+		CooldownOn429: 5 * time.Second,
+		TTFTTimeout:   5 * time.Second,
+		Targets:       []config.TargetConfig{{Region: "eu-west-2", ModelRewrite: "keep", EndpointURL: upstream.URL}},
+	}
+	cfg.Scopes = map[string]config.ScopeConfig{
+		"default": {Ring: "default"},
+		"checkout-svc": {
+			Ring:          "default",
+			MatchToken:    "bgk_live_checkout_token_999",
+			AllowedModels: []string{"anthropic.claude-sonnet-*", "arn:aws:bedrock:*"},
+			HourlyUSD:     5.00,
+		},
+	}
+
+	cat, _ := catalog.Default()
+	rtr, _ := router.New(context.Background(), cfg, router.Options{
+		CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATEST", "secret", ""),
+	})
+	ldg := ledger.NewMemory(cfg, nil)
+	defer ldg.Close()
+	srvObj := proxy.NewServer(cfg, cat, rtr, ldg, loopguard.New(nil), nil)
+	gw := httptest.NewServer(srvObj)
+	defer gw.Close()
+
+	// 1. Unsigned request must fail with 403 AccessDeniedException
+	unauthResp, _ := http.Post(gw.URL+"/model/anthropic.claude-sonnet-4-20250514-v1:0/converse", "application/json",
+		strings.NewReader(`{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`))
+	if unauthResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when unsigned ingress disabled, got %d", unauthResp.StatusCode)
+	}
+	_ = unauthResp.Body.Close()
+
+	// 2. Disallowed model with valid token must fail with 403
+	disallowedReq, _ := http.NewRequest(http.MethodPost, gw.URL+"/model/mistral.mistral-large-2407-v1:0/converse",
+		strings.NewReader(`{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`))
+	disallowedReq.Header.Set("Authorization", "Bearer bgk_live_checkout_token_999")
+	disallowedResp, _ := http.DefaultClient.Do(disallowedReq)
+	if disallowedResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed model, got %d", disallowedResp.StatusCode)
+	}
+	_ = disallowedResp.Body.Close()
+
+	// 3. URL-encoded Application Inference Profile ARN + query string + thinking/temperature conflict + x_bg_* metadata stripping
+	arnID := "arn:aws:bedrock:eu-west-2:123456789012:application-inference-profile/prof123"
+	escapedARN := url.PathEscape(arnID)
+	payload := `{
+		"messages":[{"role":"user","content":[{"text":"hi"}]}],
+		"inferenceConfig":{"maxTokens":2048,"temperature":0.7,"topP":0.9},
+		"additionalModelRequestFields":{"thinking":{"type":"enabled","budget_tokens":1024}},
+		"requestMetadata":{"x_bg_session_id":"sess-abc","customer_tag":"keep-me"}
+	}`
+	validReq, _ := http.NewRequest(http.MethodPost, gw.URL+"/model/"+escapedARN+"/converse?trace=1", strings.NewReader(payload))
+	validReq.Header.Set("Authorization", "Bearer bgk_live_checkout_token_999")
+	validResp, err := http.DefaultClient.Do(validReq)
+	if err != nil {
+		t.Fatalf("ARN request failed: %v", err)
+	}
+	defer validResp.Body.Close()
+	if validResp.StatusCode != http.StatusOK || validResp.Header.Get("X-Bedrock-Guard-Scope") != "checkout-svc" {
+		t.Fatalf("expected 200 OK in scope checkout-svc, got %d (%s)", validResp.StatusCode, validResp.Header.Get("X-Bedrock-Guard-Scope"))
+	}
+	if lastUpstreamQuery != "trace=1" {
+		t.Fatalf("expected query string preserved for SigV4, got %q", lastUpstreamQuery)
+	}
+	// Verify temperature & topP were stripped when thinking.type == "enabled", and x_bg_session_id was stripped while customer_tag stayed
+	if bytes.Contains(lastUpstreamBody, []byte(`"temperature"`)) || bytes.Contains(lastUpstreamBody, []byte(`"x_bg_session_id"`)) {
+		t.Fatalf("expected temperature and x_bg_* stripped from upstream body: %s", string(lastUpstreamBody))
+	}
+	if !bytes.Contains(lastUpstreamBody, []byte(`"customer_tag":"keep-me"`)) {
+		t.Fatalf("expected customer_tag preserved in requestMetadata: %s", string(lastUpstreamBody))
+	}
+
+	// 4. Hot-reload into offline stub mode with unsigned ingress allowed
+	nextCfg := cfg
+	nextCfg.AllowUnsignedIngress = true
+	nextCfg.UpstreamMode = "stub"
+	srvObj.ReloadConfig(nextCfg)
+
+	stubResp, err := http.Post(gw.URL+"/model/anthropic.claude-sonnet-4-20250514-v1:0/converse", "application/json",
+		strings.NewReader(`{"messages":[{"role":"user","content":[{"text":"offline stub check"}]}]}`))
+	if err != nil {
+		t.Fatalf("stub mode call failed: %v", err)
+	}
+	defer stubResp.Body.Close()
+	var stubJSON map[string]any
+	_ = json.NewDecoder(stubResp.Body).Decode(&stubJSON)
+	if stubResp.StatusCode != http.StatusOK || stubJSON["stopReason"] != "end_turn" {
+		t.Fatalf("expected stub mode 200 OK end_turn, got %d: %+v", stubResp.StatusCode, stubJSON)
+	}
+}

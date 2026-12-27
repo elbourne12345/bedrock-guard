@@ -170,6 +170,15 @@ Resources:
           PortMappings:
             - ContainerPort: 8080
               Protocol: tcp
+          HealthCheck:
+            Command:
+              - "CMD"
+              - "/bedrock-guard"
+              - "healthcheck"
+            Interval: 15
+            Timeout: 3
+            Retries: 3
+            StartPeriod: 5
           Environment:
             - Name: BG_LISTEN
               Value: "0.0.0.0:8080"
