@@ -29,11 +29,11 @@ type Lifecycle struct {
 }
 
 type PricingRaw struct {
-	Tier                        string `json:"tier"`
-	USDPerMillionInput          string `json:"usdPerMillionInput"`
-	USDPerMillionOutput         string `json:"usdPerMillionOutput"`
-	USDPerMillionCacheReadInput string `json:"usdPerMillionCacheReadInput,omitempty"`
-	USDPerMillionCacheWrite     string `json:"usdPerMillionCacheWriteInput,omitempty"`
+	Tier                        string `json:"tier" yaml:"tier"`
+	USDPerMillionInput          string `json:"usdPerMillionInput" yaml:"usd_per_million_input"`
+	USDPerMillionOutput         string `json:"usdPerMillionOutput" yaml:"usd_per_million_output"`
+	USDPerMillionCacheReadInput string `json:"usdPerMillionCacheReadInput,omitempty" yaml:"usd_per_million_cache_read_input,omitempty"`
+	USDPerMillionCacheWrite     string `json:"usdPerMillionCacheWriteInput,omitempty" yaml:"usd_per_million_cache_write_input,omitempty"`
 }
 
 // RateMicros stores integer micro-USD (1e-6 USD) per 1,000,000 tokens.
@@ -145,6 +145,9 @@ func parseUSDToMicros(val string) (int64, error) {
 }
 
 func parsePricing(p PricingRaw) (RateMicros, error) {
+	if strings.TrimSpace(p.USDPerMillionInput) == "" || strings.TrimSpace(p.USDPerMillionOutput) == "" {
+		return RateMicros{}, fmt.Errorf("usd_per_million_input and usd_per_million_output are required")
+	}
 	in, err := parseUSDToMicros(p.USDPerMillionInput)
 	if err != nil {
 		return RateMicros{}, err
