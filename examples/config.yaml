@@ -1,0 +1,44 @@
+listen: "0.0.0.0:8080"
+primary_region: "eu-west-2"
+auto_cache_min_chars: 4096
+reserve_max_output_tokens: 4096
+allow_unsigned_ingress: true
+
+state:
+  backend: "memory" # Use "dynamodb" with table: "bedrock-guard-ledger" for multi-replica gateways
+  flush_interval_ms: 250
+
+residency_rings:
+  uk_eu_strict:
+    targets:
+      - region: "eu-west-2"
+        model_rewrite: "keep"
+      - region: "eu-central-1"
+        model_rewrite: "prefix:eu"
+      - region: "eu-west-1"
+        model_rewrite: "prefix:eu"
+    cooldown_on_429: "30s"
+    ttft_timeout: "12s"
+
+scopes:
+  default:
+    ring: "uk_eu_strict"
+    hourly_usd: 25.00
+    daily_usd: 250.00
+    session_usd: 2.50
+    loop_breaker:
+      max_identical_tool_cycles: 4
+      max_turns_per_60s: 25
+
+  team-support-agent:
+    ring: "uk_eu_strict"
+    match_token_env: "BG_KEY_SUPPORT"
+    hourly_usd: 10.00
+    daily_usd: 80.00
+    allowed_models:
+      - "anthropic.claude-sonnet-*"
+      - "anthropic.claude-haiku-*"
+      - "amazon.nova-*"
+    loop_breaker:
+      max_identical_tool_cycles: 3
+      max_turns_per_60s: 20

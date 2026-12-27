@@ -1,0 +1,432 @@
+{
+  "catalogVersion": "1",
+  "snapshotDate": "2026-12-27",
+  "staleAfterDays": 120,
+  "currency": "USD",
+  "sourceUrl": "https://aws.amazon.com/bedrock/pricing/",
+  "models": [
+    {
+      "modelId": "anthropic.claude-3-sonnet-20240229-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude 3 Sonnet",
+      "profilePrefixes": ["us", "eu"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "eol",
+        "deprecationDate": "2025-01-21",
+        "eolDate": "2025-07-21",
+        "recommendedReplacements": [
+          "anthropic.claude-sonnet-4-20250514-v1:0",
+          "anthropic.claude-sonnet-4-6-20260601-v1:0"
+        ]
+      },
+      "pricing": {
+        "tier": "standard-uncached",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-3-5-sonnet-20240620-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude 3.5 Sonnet (v1)",
+      "profilePrefixes": ["us", "eu", "apac"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "eol",
+        "deprecationDate": "2025-10-22",
+        "eolDate": "2026-06-30",
+        "recommendedReplacements": [
+          "anthropic.claude-sonnet-4-20250514-v1:0"
+        ]
+      },
+      "pricing": {
+        "tier": "standard-uncached",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "provider": "Anthropic",
+      "displayName": "Claude 3.5 Sonnet (v2)",
+      "profilePrefixes": ["us", "eu", "apac"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "legacy",
+        "deprecationDate": "2026-05-01",
+        "eolDate": "2027-03-01",
+        "recommendedReplacements": [
+          "anthropic.claude-sonnet-4-20250514-v1:0",
+          "anthropic.claude-sonnet-4-6-20260601-v1:0"
+        ]
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude 3.7 Sonnet",
+      "profilePrefixes": ["us", "eu", "apac"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-sonnet-4-20250514-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude Sonnet 4",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude Sonnet 4.5",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "legacy",
+        "deprecationDate": "2026-10-08",
+        "eolDate": "2027-04-08",
+        "recommendedReplacements": [
+          "anthropic.claude-sonnet-4-6-20260601-v1:0",
+          "anthropic.claude-sonnet-5-6-20261221-v1:0"
+        ]
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-sonnet-4-6-20260601-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude Sonnet 4.6",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-sonnet-5-6-20261221-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude Sonnet 5.6",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-opus-4-1-20250805-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude Opus 4.1",
+      "profilePrefixes": ["us", "eu", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "legacy",
+        "deprecationDate": "2026-07-08",
+        "eolDate": "2027-01-08",
+        "recommendedReplacements": [
+          "anthropic.claude-opus-5-6-20261221-v1:0"
+        ]
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "15.00",
+        "usdPerMillionOutput": "75.00",
+        "usdPerMillionCacheReadInput": "1.50",
+        "usdPerMillionCacheWriteInput": "18.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-opus-5-6-20261221-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude Opus 5.6",
+      "profilePrefixes": ["us", "eu", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "5.00",
+        "usdPerMillionOutput": "25.00",
+        "usdPerMillionCacheReadInput": "0.50",
+        "usdPerMillionCacheWriteInput": "6.25"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-3-5-haiku-20241022-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude 3.5 Haiku",
+      "profilePrefixes": ["us", "eu", "apac"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "0.80",
+        "usdPerMillionOutput": "4.00",
+        "usdPerMillionCacheReadInput": "0.08",
+        "usdPerMillionCacheWriteInput": "1.00"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-haiku-4-5-20251001-v1:0",
+      "provider": "Anthropic",
+      "displayName": "Claude Haiku 4.5",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "1.00",
+        "usdPerMillionOutput": "5.00",
+        "usdPerMillionCacheReadInput": "0.10",
+        "usdPerMillionCacheWriteInput": "1.25"
+      }
+    },
+    {
+      "modelId": "amazon.nova-micro-v1:0",
+      "provider": "Amazon",
+      "displayName": "Amazon Nova Micro",
+      "profilePrefixes": ["us", "eu", "apac"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "0.035",
+        "usdPerMillionOutput": "0.14",
+        "usdPerMillionCacheReadInput": "0.00875",
+        "usdPerMillionCacheWriteInput": "0.035"
+      }
+    },
+    {
+      "modelId": "amazon.nova-lite-v1:0",
+      "provider": "Amazon",
+      "displayName": "Amazon Nova Lite",
+      "profilePrefixes": ["us", "eu", "apac"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "0.06",
+        "usdPerMillionOutput": "0.24",
+        "usdPerMillionCacheReadInput": "0.015",
+        "usdPerMillionCacheWriteInput": "0.06"
+      }
+    },
+    {
+      "modelId": "amazon.nova-2-lite-v1:0",
+      "provider": "Amazon",
+      "displayName": "Amazon Nova 2 Lite",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "0.10",
+        "usdPerMillionOutput": "0.40",
+        "usdPerMillionCacheReadInput": "0.025",
+        "usdPerMillionCacheWriteInput": "0.10"
+      }
+    },
+    {
+      "modelId": "amazon.nova-pro-v1:0",
+      "provider": "Amazon",
+      "displayName": "Amazon Nova Pro",
+      "profilePrefixes": ["us", "eu", "apac"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "0.80",
+        "usdPerMillionOutput": "3.20",
+        "usdPerMillionCacheReadInput": "0.20",
+        "usdPerMillionCacheWriteInput": "0.80"
+      }
+    },
+    {
+      "modelId": "amazon.nova-premier-v1:0",
+      "provider": "Amazon",
+      "displayName": "Amazon Nova Premier",
+      "profilePrefixes": ["us", "eu"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "2.50",
+        "usdPerMillionOutput": "12.50",
+        "usdPerMillionCacheReadInput": "0.625",
+        "usdPerMillionCacheWriteInput": "2.50"
+      }
+    },
+    {
+      "modelId": "meta.llama3-3-70b-instruct-v1:0",
+      "provider": "Meta",
+      "displayName": "Llama 3.3 70B Instruct",
+      "profilePrefixes": ["us", "eu"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard-uncached",
+        "usdPerMillionInput": "0.72",
+        "usdPerMillionOutput": "0.72"
+      }
+    },
+    {
+      "modelId": "mistral.mistral-large-2407-v1:0",
+      "provider": "Mistral AI",
+      "displayName": "Mistral Large (24.07)",
+      "profilePrefixes": ["us", "eu"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard-uncached",
+        "usdPerMillionInput": "2.00",
+        "usdPerMillionOutput": "6.00"
+      }
+    }
+  ]
+}

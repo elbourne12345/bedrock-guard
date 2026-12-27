@@ -1,0 +1,223 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  bedrock-guard - 1-Click AWS Marketplace In-VPC Amazon Bedrock Quota-Failover,
+  Real-Time USD Budget Kill-Switch & Prompt-Cache Proxy (ECS Fargate + DynamoDB Ledger).
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC in which to deploy the internal Bedrock proxy.
+  PrivateSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two private subnets for the internal ALB and Fargate tasks.
+  AllowedCallerCidr:
+    Type: String
+    Default: "10.0.0.0/8"
+    Description: VPC CIDR allowed to reach the internal Bedrock proxy on port 8080.
+  ContainerImageUri:
+    Type: String
+    Default: "ghcr.io/elbourne12345/bedrock-guard:1.0.0"
+    Description: AWS Marketplace ECR image URI (or GHCR mirror).
+  PrimaryRegion:
+    Type: String
+    Default: "eu-west-2"
+  FailoverTargets:
+    Type: String
+    Default: "eu-west-2,eu:eu-central-1,eu:eu-west-1"
+    Description: Comma-separated residency-safe failover ring targets.
+  HourlyBudgetUsd:
+    Type: String
+    Default: "25.00"
+  DailyBudgetUsd:
+    Type: String
+    Default: "200.00"
+  DesiredCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 16
+
+Resources:
+  BudgetLedgerTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BedrockGuardLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeBedrockModelsAndProfiles
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - "arn:aws:bedrock:*::foundation-model/*"
+                  - !Sub "arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*"
+                  - !Sub "arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*"
+              - Sid: SharedBudgetLedgerSync
+                Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                  - dynamodb:GetItem
+                Resource: !GetAtt BudgetLedgerTable.Arn
+
+  ProxySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Internal VPC access to bedrock-guard proxy
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref AllowedCallerCidr
+
+  InternalALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internal
+      Type: application
+      Subnets: !Ref PrivateSubnets
+      SecurityGroups:
+        - !Ref ProxySecurityGroup
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 8080
+      Protocol: HTTP
+      TargetType: ip
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref InternalALB
+      Port: 8080
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: bedrock-guard
+      Cpu: "256"
+      Memory: "512"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: bedrock-guard
+          Image: !Ref ContainerImageUri
+          Essential: true
+          ReadonlyRootFilesystem: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          Environment:
+            - Name: BG_LISTEN
+              Value: "0.0.0.0:8080"
+            - Name: BG_PRIMARY_REGION
+              Value: !Ref PrimaryRegion
+            - Name: BG_FAILOVER_TARGETS
+              Value: !Ref FailoverTargets
+            - Name: BG_BUDGET_HOURLY_USD
+              Value: !Ref HourlyBudgetUsd
+            - Name: BG_BUDGET_DAILY_USD
+              Value: !Ref DailyBudgetUsd
+            - Name: BG_STATE_BACKEND
+              Value: "dynamodb"
+            - Name: BG_DYNAMODB_TABLE
+              Value: !Ref BudgetLedgerTable
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bedrock-guard
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: Listener
+    Properties:
+      Cluster: !Ref ECSCluster
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - !Ref ProxySecurityGroup
+          Subnets: !Ref PrivateSubnets
+      LoadBalancers:
+        - ContainerName: bedrock-guard
+          ContainerPort: 8080
+          TargetGroupArn: !Ref TargetGroup
+
+Outputs:
+  BedrockRuntimeEndpointUrl:
+    Description: Set this as AWS_ENDPOINT_URL_BEDROCK_RUNTIME on your application workloads
+    Value: !Sub "http://${InternalALB.DNSName}:8080"
+  McpOperationsEndpointUrl:
+    Description: Streamable HTTP MCP operations status endpoint for Bedrock AgentCore
+    Value: !Sub "http://${InternalALB.DNSName}:8080/mcp"
+  LedgerTableName:
+    Description: DynamoDB shared budget ledger table
+    Value: !Ref BudgetLedgerTable
