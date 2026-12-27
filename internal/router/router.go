@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -244,8 +245,12 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			req.Header.Set("Content-Type", "application/json")
 		}
 
-		if in.UpstreamBearer != "" {
-			req.Header.Set("Authorization", "Bearer "+in.UpstreamBearer)
+		bearer := in.UpstreamBearer
+		if bearer == "" {
+			bearer = strings.TrimSpace(os.Getenv("AWS_BEARER_TOKEN_BEDROCK"))
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
 		} else {
 			if err := r.signBedrockRequest(attemptCtx, req, bodyBytes, ts.cfg.Region, now); err != nil {
 				close(stopWatch)
