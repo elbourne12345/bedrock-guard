@@ -120,6 +120,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rawPath == "/mcp" || strings.HasPrefix(rawPath, "/mcp/"):
 		s.mcp.ServeHTTP(w, r)
 		return
+	case rawPath == "/v1/models" && r.Method == http.MethodGet:
+		s.handleListModels(w, r)
+		return
 	case rawPath == "/v1/messages" && r.Method == http.MethodPost:
 		s.handleAnthropicMessages(w, r)
 		return
@@ -448,6 +451,34 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	cloneReq.Body = io.NopCloser(bytes.NewReader(convBody))
 	cloneReq.ContentLength = int64(len(convBody))
 	s.handleBedrockInvoke(w, cloneReq, modelID, op, streamFormatOpenAISSE)
+}
+
+func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
+	cfg := s.currentConfig()
+	_, scopeCfg, _, _, authErr := s.resolveScopeAndSanitize(cfg, r, nil)
+	if authErr != "" {
+		writeProtocolError(w, streamFormatOpenAISSE, http.StatusForbidden, "AccessDeniedException", authErr, 0)
+		return
+	}
+	data := make([]map[string]any, 0, len(s.cat.Models))
+	for _, m := range s.cat.Models {
+		if !isModelAllowed(m.ModelID, scopeCfg.AllowedModels) {
+			continue
+		}
+		data = append(data, map[string]any{
+			"id":           m.ModelID,
+			"object":       "model",
+			"created":      1735689600,
+			"owned_by":     strings.ToLower(m.Provider),
+			"display_name": m.DisplayName,
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"object": "list",
+		"data":   data,
+	})
 }
 
 func (s *Server) resolveScopeAndSanitize(cfg config.Config, r *http.Request, rawBody []byte) (string, config.ScopeConfig, string, []byte, string) {

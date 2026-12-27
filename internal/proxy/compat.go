@@ -13,6 +13,7 @@ type anthropicRequest struct {
 	System        json.RawMessage `json:"system,omitempty"`
 	Messages      []anthropicMsg  `json:"messages"`
 	Tools         []anthropicTool `json:"tools,omitempty"`
+	ToolChoice    json.RawMessage `json:"tool_choice,omitempty"`
 	MaxTokens     int             `json:"max_tokens,omitempty"`
 	Temperature   *float64        `json:"temperature,omitempty"`
 	TopP          *float64        `json:"top_p,omitempty"`
@@ -106,6 +107,20 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 				switch cv := p["content"].(type) {
 				case string:
 					trContent = []map[string]any{{"text": cv}}
+				case []any:
+					for _, item := range cv {
+						if im, ok := item.(map[string]any); ok {
+							if txt, ok := im["text"].(string); ok {
+								trContent = append(trContent, map[string]any{"text": txt})
+								continue
+							}
+						}
+						b, _ := json.Marshal(item)
+						trContent = append(trContent, map[string]any{"text": string(b)})
+					}
+					if len(trContent) == 0 {
+						trContent = []map[string]any{{"text": ""}}
+					}
 				default:
 					b, _ := json.Marshal(cv)
 					trContent = []map[string]any{{"text": string(b)}}
@@ -160,31 +175,65 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 	}
 
 	if len(req.Tools) > 0 {
-		var tools []map[string]any
-		for _, t := range req.Tools {
-			if t.Name == "" {
-				continue
+		tcChoice, disableTools := parseAnthropicToolChoice(req.ToolChoice)
+		if !disableTools {
+			var tools []map[string]any
+			for _, t := range req.Tools {
+				if t.Name == "" {
+					continue
+				}
+				var schema any
+				_ = json.Unmarshal(t.InputSchema, &schema)
+				if schema == nil {
+					schema = map[string]any{"type": "object"}
+				}
+				tools = append(tools, map[string]any{
+					"toolSpec": map[string]any{
+						"name":        t.Name,
+						"description": t.Description,
+						"inputSchema": map[string]any{"json": schema},
+					},
+				})
 			}
-			var schema any
-			_ = json.Unmarshal(t.InputSchema, &schema)
-			if schema == nil {
-				schema = map[string]any{"type": "object"}
+			if len(tools) > 0 {
+				tCfg := map[string]any{"tools": tools}
+				if tcChoice != nil {
+					tCfg["toolChoice"] = tcChoice
+				}
+				out["toolConfig"] = tCfg
 			}
-			tools = append(tools, map[string]any{
-				"toolSpec": map[string]any{
-					"name":        t.Name,
-					"description": t.Description,
-					"inputSchema": map[string]any{"json": schema},
-				},
-			})
-		}
-		if len(tools) > 0 {
-			out["toolConfig"] = map[string]any{"tools": tools}
 		}
 	}
 
+	ensureHistoricalToolConfig(out, convMsgs)
 	b, err := json.Marshal(out)
 	return req.Model, b, req.Stream, err
+}
+
+func parseAnthropicToolChoice(raw json.RawMessage) (choice map[string]any, disableTools bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false
+	}
+	var obj struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil, false
+	}
+	switch obj.Type {
+	case "none":
+		return nil, true
+	case "auto":
+		return map[string]any{"auto": map[string]any{}}, false
+	case "any":
+		return map[string]any{"any": map[string]any{}}, false
+	case "tool":
+		if obj.Name != "" {
+			return map[string]any{"tool": map[string]any{"name": obj.Name}}, false
+		}
+	}
+	return nil, false
 }
 
 func translateConverseToAnthropic(modelID string, converseResp []byte) ([]byte, error) {
@@ -248,14 +297,15 @@ func translateConverseToAnthropic(modelID string, converseResp []byte) ([]byte, 
 
 // OpenAI Chat Completions (/v1/chat/completions) -> Bedrock Converse translator (with tool_calls support)
 type openAIRequest struct {
-	Model       string       `json:"model"`
-	Messages    []openAIMsg  `json:"messages"`
-	Tools       []openAITool `json:"tools,omitempty"`
-	MaxTokens   int          `json:"max_tokens,omitempty"`
-	MaxCompToks int          `json:"max_completion_tokens,omitempty"`
-	Temperature *float64     `json:"temperature,omitempty"`
-	TopP        *float64     `json:"top_p,omitempty"`
-	Stream      bool         `json:"stream,omitempty"`
+	Model       string          `json:"model"`
+	Messages    []openAIMsg     `json:"messages"`
+	Tools       []openAITool    `json:"tools,omitempty"`
+	ToolChoice  json.RawMessage `json:"tool_choice,omitempty"`
+	MaxTokens   int             `json:"max_tokens,omitempty"`
+	MaxCompToks int             `json:"max_completion_tokens,omitempty"`
+	Temperature *float64        `json:"temperature,omitempty"`
+	TopP        *float64        `json:"top_p,omitempty"`
+	Stream      bool            `json:"stream,omitempty"`
 }
 
 type openAIMsg struct {
@@ -399,31 +449,102 @@ func translateOpenAIToConverse(raw []byte) (modelID string, converseBody []byte,
 	out["inferenceConfig"] = infCfg
 
 	if len(req.Tools) > 0 {
-		var tools []map[string]any
-		for _, t := range req.Tools {
-			if t.Function.Name == "" {
-				continue
+		tcChoice, disableTools := parseOpenAIToolChoice(req.ToolChoice)
+		if !disableTools {
+			var tools []map[string]any
+			for _, t := range req.Tools {
+				if t.Function.Name == "" {
+					continue
+				}
+				var schema any
+				_ = json.Unmarshal(t.Function.Parameters, &schema)
+				if schema == nil {
+					schema = map[string]any{"type": "object"}
+				}
+				tools = append(tools, map[string]any{
+					"toolSpec": map[string]any{
+						"name":        t.Function.Name,
+						"description": t.Function.Description,
+						"inputSchema": map[string]any{"json": schema},
+					},
+				})
 			}
-			var schema any
-			_ = json.Unmarshal(t.Function.Parameters, &schema)
-			if schema == nil {
-				schema = map[string]any{"type": "object"}
+			if len(tools) > 0 {
+				tCfg := map[string]any{"tools": tools}
+				if tcChoice != nil {
+					tCfg["toolChoice"] = tcChoice
+				}
+				out["toolConfig"] = tCfg
 			}
-			tools = append(tools, map[string]any{
-				"toolSpec": map[string]any{
-					"name":        t.Function.Name,
-					"description": t.Function.Description,
-					"inputSchema": map[string]any{"json": schema},
-				},
-			})
-		}
-		if len(tools) > 0 {
-			out["toolConfig"] = map[string]any{"tools": tools}
 		}
 	}
 
+	ensureHistoricalToolConfig(out, convMsgs)
 	b, err := json.Marshal(out)
 	return req.Model, b, req.Stream, err
+}
+
+// ensureHistoricalToolConfig synthesizes minimal toolSpec stubs whenever a multi-turn OpenAI or Anthropic
+// conversation contains past toolUse blocks but the caller omitted tools[] on the follow-up summarization turn.
+// Without this, Bedrock Converse rejects the turn with HTTP 400 ("The toolConfig field must be defined").
+func ensureHistoricalToolConfig(out map[string]any, convMsgs []map[string]any) {
+	if out["toolConfig"] != nil {
+		return
+	}
+	seen := make(map[string]bool)
+	var stubs []map[string]any
+	for _, msg := range convMsgs {
+		blocks, _ := msg["content"].([]map[string]any)
+		for _, blk := range blocks {
+			tu, ok := blk["toolUse"].(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := tu["name"].(string)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			stubs = append(stubs, map[string]any{
+				"toolSpec": map[string]any{
+					"name":        name,
+					"description": "Historical conversation tool",
+					"inputSchema": map[string]any{"json": map[string]any{"type": "object"}},
+				},
+			})
+		}
+	}
+	if len(stubs) > 0 {
+		out["toolConfig"] = map[string]any{"tools": stubs}
+	}
+}
+
+func parseOpenAIToolChoice(raw json.RawMessage) (choice map[string]any, disableTools bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false
+	}
+	var strVal string
+	if json.Unmarshal(raw, &strVal) == nil {
+		switch strVal {
+		case "none":
+			return nil, true
+		case "auto":
+			return map[string]any{"auto": map[string]any{}}, false
+		case "required":
+			return map[string]any{"any": map[string]any{}}, false
+		}
+		return nil, false
+	}
+	var obj struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if json.Unmarshal(raw, &obj) == nil && obj.Type == "function" && obj.Function.Name != "" {
+		return map[string]any{"tool": map[string]any{"name": obj.Function.Name}}, false
+	}
+	return nil, false
 }
 
 func translateConverseToOpenAI(modelID string, converseResp []byte) ([]byte, error) {
