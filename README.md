@@ -56,3 +56,8 @@ export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
 - **Helm / Amazon EKS Add-on:** [`deploy/helm/bedrock-guard`](deploy/helm/bedrock-guard)
 - **Terraform Module (AWS Marketplace ECR default):** [`deploy/terraform/main.tf`](deploy/terraform/main.tf)
 - **Multi-Team Gateway Config:** [`examples/config.yaml`](examples/config.yaml)
+
+## Verification & Test Report
+
+See **[`TESTING.md`](TESTING.md)** for the full 6-layer verification report covering 100% Go package `-race` tests, binary EventStream fuzzing, `--read-only` distroless container checks, and the 16-scenario live multi-region AWS Bedrock + multi-replica DynamoDB test matrix across official `boto3`, `openai`, and `anthropic` SDKs.
+
