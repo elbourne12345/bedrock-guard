@@ -146,17 +146,54 @@ type Sink struct {
 }
 
 func NewSink(path string, scrubPII bool) (*Sink, error) {
+	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create capture dir: %w", err)
 	}
+	f, err := openSecureCaptureFile(path)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Close()
 	return &Sink{
 		path:     path,
 		scrubPII: scrubPII,
 		redactor: NewRedactor(),
 	}, nil
+}
+
+func openSecureCaptureFile(path string) (*os.File, error) {
+	if linfo, err := os.Lstat(path); err == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("capture path %q must be a regular file (symlinks and special files are refused)", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("capture path %q is not a regular file", path)
+	}
+	if finfo.Mode().Perm() != 0o600 {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("tighten capture file permissions on %q: %w", path, err)
+		}
+	}
+	return f, nil
 }
 
 func (s *Sink) Record(operation, modelID string, rawReq []byte, turn map[string]any) error {
@@ -210,7 +247,7 @@ func (s *Sink) Record(operation, modelID string, rawReq []byte, turn map[string]
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := openSecureCaptureFile(s.path)
 	if err != nil {
 		return err
 	}

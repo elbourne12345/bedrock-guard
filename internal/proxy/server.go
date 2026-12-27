@@ -293,7 +293,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 
 	if dispRes.Response.StatusCode >= 400 {
 		ticket.Rollback()
-		errBytes, _ := io.ReadAll(dispRes.Response.Body)
+		errBytes, _ := io.ReadAll(io.LimitReader(dispRes.Response.Body, 64*1024))
 		if outFmt == streamFormatBedrockBinary {
 			w.WriteHeader(dispRes.Response.StatusCode)
 			_, _ = w.Write(errBytes)
@@ -331,6 +331,11 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 			sum, _ = eventstream.StreamAndTap(w, flusher, dispRes.Response.Body, start, wantCapture)
 		}
 
+		if (sum.Interrupted || sum.ExceptionType != "") && !sum.HasExactUsage && sum.PayloadBytes == 0 {
+			ticket.Rollback()
+			return
+		}
+
 		finalUsage := sum.Usage
 		if !sum.HasExactUsage {
 			finalUsage = catalog.Usage{
@@ -342,7 +347,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 		savedMicros := s.cat.CacheSavingsMicros(dispRes.UsedModelID, finalUsage)
 		ticket.Commit(actualMicros, savedMicros)
 
-		if wantCapture && sum.AssembledOutput != nil {
+		if wantCapture && !sum.Interrupted && sum.ExceptionType == "" && sum.AssembledOutput != nil {
 			turn := map[string]any{
 				"output":     sum.AssembledOutput,
 				"stopReason": defaultStr(sum.StopReason, "end_turn"),
@@ -460,8 +465,9 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		writeProtocolError(w, streamFormatOpenAISSE, http.StatusForbidden, "AccessDeniedException", authErr, 0)
 		return
 	}
-	data := make([]map[string]any, 0, len(s.cat.Models))
-	for _, m := range s.cat.Models {
+	models := s.cat.ListModels()
+	data := make([]map[string]any, 0, len(models))
+	for _, m := range models {
 		if !isModelAllowed(m.ModelID, scopeCfg.AllowedModels) {
 			continue
 		}
@@ -531,30 +537,68 @@ func (s *Server) resolveScopeAndSanitize(cfg config.Config, r *http.Request, raw
 		}
 	}
 
+	// Deterministic constant-time credential scan across all configured scopes.
+	scopeNames := make([]string, 0, len(cfg.Scopes))
+	for name := range cfg.Scopes {
+		scopeNames = append(scopeNames, name)
+	}
+	sort.Strings(scopeNames)
+
+	matchedName := ""
+	var matchedScope config.ScopeConfig
 	if bearer != "" {
-		for name, sc := range cfg.Scopes {
-			if constantTimeEqual(sc.MatchToken, bearer) {
-				return name, sc, sessionID, cleanBody, ""
+		for _, name := range scopeNames {
+			sc := cfg.Scopes[name]
+			if constantTimeEqual(sc.MatchToken, bearer) && matchedName == "" {
+				matchedName = name
+				matchedScope = sc
 			}
 		}
-		if !cfg.AllowUnsignedIngress {
+	}
+
+	// Strict ingress mode: EVERY request must present a verified non-empty MatchToken credential,
+	// even if the caller explicitly selects a tokenless scope via X-Bedrock-Scope or requestMetadata.
+	if !cfg.AllowUnsignedIngress {
+		if bearer == "" {
+			return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: missing virtual bearer token"
+		}
+		if matchedName == "" {
 			return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: unrecognized virtual bearer token"
 		}
+		if explicitScope != "" && explicitScope != matchedName {
+			return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: credential is not authorized for scope " + explicitScope
+		}
+		return matchedName, matchedScope, sessionID, cleanBody, ""
+	}
+
+	// Permissive unsigned ingress mode (local dev / VPC-internal sidecars):
+	if matchedName != "" {
+		if explicitScope != "" && explicitScope != matchedName {
+			return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: credential is not authorized for scope " + explicitScope
+		}
+		return matchedName, matchedScope, sessionID, cleanBody, ""
 	}
 
 	if explicitScope != "" {
-		if sc, ok := cfg.Scopes[explicitScope]; ok {
-			if sc.MatchToken != "" && !constantTimeEqual(sc.MatchToken, bearer) && !cfg.AllowUnsignedIngress {
-				return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: valid token required for scope " + explicitScope
-			}
-			return explicitScope, sc, sessionID, cleanBody, ""
+		sc, ok := cfg.Scopes[explicitScope]
+		if !ok {
+			return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: unknown scope " + explicitScope
 		}
+		if sc.MatchToken != "" {
+			return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: valid token required for scope " + explicitScope
+		}
+		return explicitScope, sc, sessionID, cleanBody, ""
 	}
 
-	if !cfg.AllowUnsignedIngress {
-		return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: missing virtual bearer token"
+	defScope, ok := cfg.Scopes["default"]
+	if !ok {
+		for _, name := range scopeNames {
+			if cfg.Scopes[name].MatchToken == "" {
+				return name, cfg.Scopes[name], sessionID, cleanBody, ""
+			}
+		}
+		return "", config.ScopeConfig{}, "", cleanBody, "bedrock-guard: valid token required"
 	}
-	defScope := cfg.Scopes["default"]
 	return "default", defScope, sessionID, cleanBody, ""
 }
 

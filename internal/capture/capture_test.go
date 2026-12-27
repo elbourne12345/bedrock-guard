@@ -26,7 +26,8 @@ func TestConsistentPIIRedactionAndFilePermissions(t *testing.T) {
 		t.Fatalf("expected UK NINO and phone scrubbed: %s", t1)
 	}
 
-	outPath := filepath.Join(t.TempDir(), "sub", "trace.jsonl")
+	tmp := t.TempDir()
+	outPath := filepath.Join(tmp, "sub", "trace.jsonl")
 	sink, err := capture.NewSink(outPath, true)
 	if err != nil {
 		t.Fatalf("NewSink: %v", err)
@@ -51,5 +52,37 @@ func TestConsistentPIIRedactionAndFilePermissions(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "unknownDropped") {
 		t.Fatalf("expected non-Converse top-level fields filtered for compile-capture compatibility")
+	}
+
+	// Pre-existing permissive file (0644 / 0666) must be tightened to 0600 on NewSink and re-tightened on Record
+	preExisting := filepath.Join(tmp, "preexisting.jsonl")
+	if err := os.WriteFile(preExisting, []byte{}, 0o644); err != nil {
+		t.Fatalf("write preexisting: %v", err)
+	}
+	if err := os.Chmod(preExisting, 0o666); err != nil {
+		t.Fatalf("chmod 0666: %v", err)
+	}
+	sink2, err := capture.NewSink(preExisting, true)
+	if err != nil {
+		t.Fatalf("NewSink on pre-existing file: %v", err)
+	}
+	if st, _ := os.Stat(preExisting); st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected NewSink to tighten pre-existing 0666 file to 0600, got %o", st.Mode().Perm())
+	}
+	// Loosen permissions mid-run and ensure Record tightens them back to 0600
+	_ = os.Chmod(preExisting, 0o644)
+	if err := sink2.Record("Converse", "amazon.nova-micro-v1:0", []byte(`{"messages":[]}`), map[string]any{"stopReason": "end_turn"}); err != nil {
+		t.Fatalf("Record after loosen: %v", err)
+	}
+	if st, _ := os.Stat(preExisting); st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected Record to re-tighten 0644 file to 0600, got %o", st.Mode().Perm())
+	}
+
+	// Symlink capture target must be refused
+	symlinkPath := filepath.Join(tmp, "symlink.jsonl")
+	if err := os.Symlink(preExisting, symlinkPath); err == nil {
+		if _, symErr := capture.NewSink(symlinkPath, true); symErr == nil {
+			t.Fatalf("expected NewSink to refuse symlink capture target")
+		}
 	}
 }

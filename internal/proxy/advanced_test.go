@@ -323,3 +323,86 @@ func TestStrictBearerAuthARNPathsThinkingSanitizerAndHotReload(t *testing.T) {
 	}
 }
 
+func TestStrictIngressRejectsTokenlessScopeSelectionAcrossAllRoutes(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.AllowUnsignedIngress = false
+	cfg.UpstreamMode = "stub"
+	cfg.Scopes = map[string]config.ScopeConfig{
+		"default":   {Ring: "default"},                 // Tokenless default scope
+		"public-ro": {Ring: "default", HourlyUSD: 1.0}, // Tokenless named scope
+		"verified": {
+			Ring:          "default",
+			MatchToken:    "bgk_verified_secret_123",
+			AllowedModels: []string{"amazon.nova-*"},
+			HourlyUSD:     5.0,
+		},
+	}
+
+	cat, _ := catalog.Default()
+	rtr, _ := router.New(context.Background(), cfg, router.Options{
+		CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATEST", "secret", ""),
+	})
+	ldg := ledger.NewMemory(cfg, nil)
+	defer ldg.Close()
+	srv := proxy.NewServer(cfg, cat, rtr, ldg, loopguard.New(nil), nil)
+	gw := httptest.NewServer(srv)
+	defer gw.Close()
+
+	type routeAttempt struct {
+		name    string
+		method  string
+		path    string
+		body    string
+		headers map[string]string
+		want    int
+	}
+
+	attempts := []routeAttempt{
+		// 1. Model listing (/v1/models)
+		{name: "models_unsigned_tokenless_header", method: http.MethodGet, path: "/v1/models", headers: map[string]string{"X-Bedrock-Scope": "default"}, want: http.StatusForbidden},
+		{name: "models_bad_bearer_tokenless_header", method: http.MethodGet, path: "/v1/models", headers: map[string]string{"Authorization": "Bearer wrong", "X-Bedrock-Scope": "public-ro"}, want: http.StatusForbidden},
+		{name: "models_sigv4_header_not_virtual_token", method: http.MethodGet, path: "/v1/models", headers: map[string]string{"Authorization": "AWS4-HMAC-SHA256 Credential=AKIA.../aws4_request", "X-Bedrock-Scope": "default"}, want: http.StatusForbidden},
+		{name: "models_valid_token_wrong_scope_escalation", method: http.MethodGet, path: "/v1/models", headers: map[string]string{"Authorization": "Bearer bgk_verified_secret_123", "X-Bedrock-Scope": "public-ro"}, want: http.StatusForbidden},
+		{name: "models_valid_token_matching_scope", method: http.MethodGet, path: "/v1/models", headers: map[string]string{"Authorization": "Bearer bgk_verified_secret_123"}, want: http.StatusOK},
+
+		// 2. Native Bedrock Converse (/model/.../converse) via header and requestMetadata
+		{name: "converse_tokenless_header", method: http.MethodPost, path: "/model/amazon.nova-micro-v1:0/converse", body: `{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`, headers: map[string]string{"X-Bedrock-Scope": "public-ro"}, want: http.StatusForbidden},
+		{name: "converse_tokenless_requestMetadata_scope", method: http.MethodPost, path: "/model/amazon.nova-micro-v1:0/converse", body: `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"requestMetadata":{"scope":"default"}}`, want: http.StatusForbidden},
+		{name: "converse_tokenless_requestMetadata_x_bg_scope", method: http.MethodPost, path: "/model/amazon.nova-micro-v1:0/converse", body: `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"requestMetadata":{"x_bg_scope":"public-ro"}}`, want: http.StatusForbidden},
+		{name: "converse_valid_token_cross_scope_escalation", method: http.MethodPost, path: "/model/anthropic.claude-sonnet-4-5-20250929-v1:0/converse", body: `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"requestMetadata":{"x_bg_scope":"public-ro"}}`, headers: map[string]string{"Authorization": "Bearer bgk_verified_secret_123"}, want: http.StatusForbidden},
+		{name: "converse_valid_token_ok", method: http.MethodPost, path: "/model/amazon.nova-micro-v1:0/converse", body: `{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`, headers: map[string]string{"Authorization": "Bearer bgk_verified_secret_123"}, want: http.StatusOK},
+
+		// 3. OpenAI (/v1/chat/completions)
+		{name: "openai_tokenless_header", method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"amazon.nova-micro-v1:0","messages":[{"role":"user","content":"hi"}]}`, headers: map[string]string{"X-Bedrock-Scope": "default"}, want: http.StatusForbidden},
+		{name: "openai_bad_bearer_tokenless_scope", method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"amazon.nova-micro-v1:0","messages":[{"role":"user","content":"hi"}]}`, headers: map[string]string{"Authorization": "Bearer sk-invalid", "X-Bedrock-Scope": "public-ro"}, want: http.StatusForbidden},
+		{name: "openai_valid_token_ok", method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"amazon.nova-micro-v1:0","messages":[{"role":"user","content":"hi"}]}`, headers: map[string]string{"Authorization": "Bearer bgk_verified_secret_123"}, want: http.StatusOK},
+
+		// 4. Anthropic (/v1/messages)
+		{name: "anthropic_tokenless_header", method: http.MethodPost, path: "/v1/messages", body: `{"model":"amazon.nova-micro-v1:0","messages":[{"role":"user","content":"hi"}]}`, headers: map[string]string{"X-Bedrock-Scope": "public-ro"}, want: http.StatusForbidden},
+		{name: "anthropic_bad_x_api_key_tokenless_scope", method: http.MethodPost, path: "/v1/messages", body: `{"model":"amazon.nova-micro-v1:0","messages":[{"role":"user","content":"hi"}]}`, headers: map[string]string{"x-api-key": "wrong", "X-Bedrock-Scope": "default"}, want: http.StatusForbidden},
+		{name: "anthropic_valid_x_api_key_ok", method: http.MethodPost, path: "/v1/messages", body: `{"model":"amazon.nova-micro-v1:0","messages":[{"role":"user","content":"hi"}]}`, headers: map[string]string{"x-api-key": "bgk_verified_secret_123"}, want: http.StatusOK},
+	}
+
+	for _, tc := range attempts {
+		req, err := http.NewRequest(tc.method, gw.URL+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("%s: NewRequest: %v", tc.name, err)
+		}
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range tc.headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: Do: %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s: expected HTTP %d, got %d", tc.name, tc.want, resp.StatusCode)
+		}
+	}
+}
+
+

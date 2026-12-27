@@ -174,3 +174,69 @@ func TestSelectOrderedTargetsAllCoolingPicksEarliestExpiry(t *testing.T) {
 		t.Fatalf("expected earliest-expiring target us-west-2 first when all circuits open, got %s", ordered[0].cfg.Region)
 	}
 }
+
+func TestStalledFailoverBodyAbortsQuicklyAndFailsOver(t *testing.T) {
+	// Primary sends HTTP 503 headers immediately, flushes, and stalls indefinitely on the body.
+	stalledBodyPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"message":"partial`))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-time.After(5 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer stalledBodyPrimary.Close()
+
+	healthySecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer healthySecondary.Close()
+
+	cfg := config.Config{
+		PrimaryRegion: "eu-west-2",
+		ResidencyRings: map[string]config.RingConfig{
+			"eu": {
+				CooldownOn429: 30 * time.Second,
+				TTFTTimeout:   3 * time.Second,
+				Targets: []config.TargetConfig{
+					{Region: "eu-west-2", ModelRewrite: "keep", EndpointURL: stalledBodyPrimary.URL},
+					{Region: "eu-central-1", ModelRewrite: "prefix:eu", EndpointURL: healthySecondary.URL},
+				},
+			},
+		},
+	}
+
+	rtr, err := New(context.Background(), cfg, Options{
+		CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATEST", "secret", ""),
+	})
+	if err != nil {
+		t.Fatalf("router.New: %v", err)
+	}
+
+	t0 := time.Now()
+	res, err := rtr.Dispatch(context.Background(), DispatchInput{
+		RingName:       "eu",
+		ModelID:        "amazon.nova-micro-v1:0",
+		OperationPath:  "converse",
+		BuildBodyForID: func(id string) ([]byte, error) { return []byte(`{}`), nil },
+	})
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("Dispatch failed on stalled failover body: %v", err)
+	}
+	defer res.Response.Body.Close()
+
+	if !res.FailoverOccurred || res.UsedRegion != "eu-central-1" {
+		t.Fatalf("expected failover to eu-central-1, got %+v", res)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("expected stalled 503 body drain aborted in ~50ms (<500ms), took %v", elapsed)
+	}
+}
+

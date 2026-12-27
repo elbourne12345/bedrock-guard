@@ -123,12 +123,18 @@ func runCatalog(args []string) int {
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(cat)
+		_ = enc.Encode(map[string]any{
+			"catalogVersion": cat.CatalogVersion,
+			"snapshotDate":   cat.SnapshotDate,
+			"staleAfterDays": cat.StaleAfterDays,
+			"currency":       cat.Currency,
+			"models":         cat.ListModels(),
+		})
 		return 0
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintf(tw, "MODEL ID\tSTATUS\tEOL DATE\tINPUT $/1M\tOUTPUT $/1M\tCACHE\n")
-	for _, m := range cat.Models {
+	for _, m := range cat.ListModels() {
 		eol := "-"
 		if m.Lifecycle.EOLDate != nil && *m.Lifecycle.EOLDate != "" {
 			eol = *m.Lifecycle.EOLDate
@@ -168,11 +174,9 @@ func runServe(args []string) {
 		logger.Error("failed to load embedded model catalog", "error", err)
 		os.Exit(1)
 	}
-	if len(cfg.PricingOverrides) > 0 {
-		if err := cat.WithOverrides(cfg.PricingOverrides); err != nil {
-			logger.Error("invalid pricing_overrides", "error", err)
-			os.Exit(1)
-		}
+	if err := cat.WithOverrides(cfg.PricingOverrides); err != nil {
+		logger.Error("invalid pricing_overrides", "error", err)
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -213,8 +217,9 @@ func runServe(args []string) {
 					logger.Error("SIGHUP config reload rejected (keeping active config)", "error", rErr)
 					continue
 				}
-				if len(nextCfg.PricingOverrides) > 0 {
-					_ = cat.WithOverrides(nextCfg.PricingOverrides)
+				if pErr := cat.WithOverrides(nextCfg.PricingOverrides); pErr != nil {
+					logger.Error("SIGHUP pricing_overrides reload rejected (keeping active config)", "error", pErr)
+					continue
 				}
 				srvHandler.ReloadConfig(nextCfg)
 				logger.Info("SIGHUP configuration reloaded cleanly", "scopes", len(nextCfg.Scopes), "rings", len(nextCfg.ResidencyRings))

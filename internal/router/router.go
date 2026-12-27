@@ -286,7 +286,9 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			if lastResp != nil {
 				_ = lastResp.Body.Close()
 			}
-			_, _ = io.CopyN(io.Discard, resp.Body, 8192)
+			drainTimer := time.AfterFunc(50*time.Millisecond, cancelAttempt)
+			_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+			drainTimer.Stop()
 			_ = resp.Body.Close()
 			cancelAttempt()
 			r.failoverHits.Add(1)

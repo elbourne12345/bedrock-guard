@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 //go:embed catalog.json
@@ -57,14 +59,21 @@ type ModelEntry struct {
 	Rate                  RateMicros `json:"-"`
 }
 
+type catalogSnapshot struct {
+	models []ModelEntry
+	byID   map[string]ModelEntry
+}
+
 type Catalog struct {
-	CatalogVersion string                `json:"catalogVersion"`
-	SnapshotDate   string                `json:"snapshotDate"`
-	StaleAfterDays int                   `json:"staleAfterDays"`
-	Currency       string                `json:"currency"`
-	Models         []ModelEntry          `json:"models"`
-	byID           map[string]ModelEntry `json:"-"`
-	fallbackRate   RateMicros            `json:"-"`
+	CatalogVersion string                       `json:"catalogVersion"`
+	SnapshotDate   string                       `json:"snapshotDate"`
+	StaleAfterDays int                          `json:"staleAfterDays"`
+	Currency       string                       `json:"currency"`
+	Models         []ModelEntry                 `json:"models"`
+	baseModels     []ModelEntry                 `json:"-"`
+	baseByID       map[string]ModelEntry        `json:"-"`
+	snap           atomic.Pointer[catalogSnapshot] `json:"-"`
+	fallbackRate   RateMicros                   `json:"-"`
 }
 
 var knownGeoPrefixes = []string{"us.", "eu.", "apac.", "global.", "us-gov."}
@@ -79,13 +88,14 @@ func LoadBytes(raw []byte) (*Catalog, error) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, fmt.Errorf("parse catalog: %w", err)
 	}
-	c.byID = make(map[string]ModelEntry, len(c.Models))
+	c.baseByID = make(map[string]ModelEntry, len(c.Models))
 	c.fallbackRate = RateMicros{
 		InputMicrosPerM:      3_000_000,
 		OutputMicrosPerM:     15_000_000,
 		CacheReadMicrosPerM:  300_000,
 		CacheWriteMicrosPerM: 3_750_000,
 	}
+	c.baseModels = make([]ModelEntry, len(c.Models))
 	for i := range c.Models {
 		m := &c.Models[i]
 		rate, err := parsePricing(m.Pricing)
@@ -93,32 +103,122 @@ func LoadBytes(raw []byte) (*Catalog, error) {
 			return nil, fmt.Errorf("model %s pricing: %w", m.ModelID, err)
 		}
 		m.Rate = rate
-		c.byID[m.ModelID] = *m
+		c.baseModels[i] = *m
+		c.baseByID[m.ModelID] = *m
 	}
+	initModels := make([]ModelEntry, len(c.baseModels))
+	copy(initModels, c.baseModels)
+	initMap := make(map[string]ModelEntry, len(c.baseByID))
+	for k, v := range c.baseByID {
+		initMap[k] = v
+	}
+	c.snap.Store(&catalogSnapshot{
+		models: initModels,
+		byID:   initMap,
+	})
 	return &c, nil
 }
 
-// WithOverrides merges user-configured per-model USD/MTok overrides on top of the catalog.
-func (c *Catalog) WithOverrides(overrides map[string]PricingRaw) error {
+// ValidateOverrides checks a map of user-configured per-model USD/MTok overrides without mutating state.
+func ValidateOverrides(overrides map[string]PricingRaw) error {
 	for modelID, p := range overrides {
+		norm := NormalizeModelID(modelID)
+		if norm == "" {
+			return fmt.Errorf("override model ID %q cannot be empty", modelID)
+		}
+		if _, err := parsePricing(p); err != nil {
+			return fmt.Errorf("override %s: %w", modelID, err)
+		}
+	}
+	return nil
+}
+
+// WithOverrides atomically rebuilds the active catalog snapshot from the immutable embedded base
+// catalog plus the supplied overrides. Concurrent Lookups/ListModels are lock-free and race-free:
+// - Invalid overrides fail atomically without partially mutating active rates.
+// - Removed overrides (or an empty/nil map) cleanly revert back to base embedded catalog rates.
+func (c *Catalog) WithOverrides(overrides map[string]PricingRaw) error {
+	if c == nil {
+		return fmt.Errorf("nil catalog")
+	}
+	type parsedOverride struct {
+		norm string
+		raw  PricingRaw
+		rate RateMicros
+	}
+	parsed := make(map[string]parsedOverride, len(overrides))
+	for modelID, p := range overrides {
+		norm := NormalizeModelID(modelID)
+		if norm == "" {
+			return fmt.Errorf("override model ID %q cannot be empty", modelID)
+		}
 		rate, err := parsePricing(p)
 		if err != nil {
 			return fmt.Errorf("override %s: %w", modelID, err)
 		}
-		norm := NormalizeModelID(modelID)
-		entry, ok := c.byID[norm]
+		parsed[norm] = parsedOverride{norm: norm, raw: p, rate: rate}
+	}
+
+	nextByID := make(map[string]ModelEntry, len(c.baseByID)+len(parsed))
+	for k, v := range c.baseByID {
+		nextByID[k] = v
+	}
+	nextModels := make([]ModelEntry, len(c.baseModels))
+	copy(nextModels, c.baseModels)
+	modelIdx := make(map[string]int, len(nextModels))
+	for i, m := range nextModels {
+		modelIdx[m.ModelID] = i
+	}
+
+	customKeys := make([]string, 0)
+	for norm, ov := range parsed {
+		entry, ok := nextByID[norm]
 		if !ok {
 			entry = ModelEntry{
 				ModelID:               norm,
+				Provider:              "custom",
 				DisplayName:           norm,
-				SupportsPromptCaching: p.USDPerMillionCacheReadInput != "",
+				SupportsPromptCaching: strings.TrimSpace(ov.raw.USDPerMillionCacheReadInput) != "",
+				Lifecycle:             Lifecycle{Status: "active"},
 			}
+			customKeys = append(customKeys, norm)
+		} else if strings.TrimSpace(ov.raw.USDPerMillionCacheReadInput) != "" {
+			entry.SupportsPromptCaching = true
 		}
-		entry.Pricing = p
-		entry.Rate = rate
-		c.byID[norm] = entry
+		entry.Pricing = ov.raw
+		entry.Rate = ov.rate
+		nextByID[norm] = entry
+		if idx, exists := modelIdx[norm]; exists {
+			nextModels[idx] = entry
+		}
 	}
+
+	if len(customKeys) > 0 {
+		sort.Strings(customKeys)
+		for _, k := range customKeys {
+			nextModels = append(nextModels, nextByID[k])
+		}
+	}
+
+	c.snap.Store(&catalogSnapshot{
+		models: nextModels,
+		byID:   nextByID,
+	})
 	return nil
+}
+
+// ListModels returns a race-free copy of the currently active catalog models (including active overrides).
+func (c *Catalog) ListModels() []ModelEntry {
+	if c == nil {
+		return nil
+	}
+	snap := c.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	out := make([]ModelEntry, len(snap.models))
+	copy(out, snap.models)
+	return out
 }
 
 func parseUSDToMicros(val string) (int64, error) {
@@ -164,10 +264,10 @@ func parsePricing(p PricingRaw) (RateMicros, error) {
 	if err != nil {
 		return RateMicros{}, err
 	}
-	if cr == 0 {
+	if cr == 0 && strings.TrimSpace(p.USDPerMillionCacheReadInput) == "" {
 		cr = in
 	}
-	if cw == 0 {
+	if cw == 0 && strings.TrimSpace(p.USDPerMillionCacheWrite) == "" {
 		cw = in
 	}
 	return RateMicros{
@@ -197,18 +297,22 @@ func (c *Catalog) Lookup(modelID string) (ModelEntry, bool) {
 	if c == nil {
 		return ModelEntry{}, false
 	}
-	if entry, ok := c.byID[modelID]; ok {
+	snap := c.snap.Load()
+	if snap == nil {
+		return ModelEntry{}, false
+	}
+	if entry, ok := snap.byID[modelID]; ok {
 		return entry, true
 	}
 	norm := NormalizeModelID(modelID)
-	if entry, ok := c.byID[norm]; ok {
+	if entry, ok := snap.byID[norm]; ok {
 		return entry, true
 	}
-	// Prefix match without trailing version suffix if needed.
+	// Prefix match without trailing version suffix if needed (iterate deterministic snapshot slice).
 	if colonIdx := strings.Index(norm, ":"); colonIdx > 0 {
 		base := norm[:colonIdx]
-		for k, entry := range c.byID {
-			if strings.HasPrefix(k, base) {
+		for _, entry := range snap.models {
+			if strings.HasPrefix(entry.ModelID, base) {
 				return entry, true
 			}
 		}

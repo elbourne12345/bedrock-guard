@@ -1,7 +1,13 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -99,9 +105,11 @@ func DefaultConfig() Config {
 	}
 }
 
-// Load merges Defaults -> optional YAML file (BG_CONFIG_PATH or explicit path) -> BG_* environment variables.
+// Load merges Defaults -> optional YAML file (BG_CONFIG_PATH or explicit path) -> BG_* environment variables,
+// enforcing strict field, numeric, token, rewrite, URL, and pricing_overrides validation.
 func Load(path string) (Config, error) {
-	cfg := DefaultConfig()
+	defaults := DefaultConfig()
+	cfg := defaults
 	if path == "" {
 		path = os.Getenv("BG_CONFIG_PATH")
 	}
@@ -110,8 +118,22 @@ func Load(path string) (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("read config %s: %w", path, err)
 		}
-		if err := yaml.Unmarshal(raw, &cfg); err != nil {
-			return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+		if len(bytes.TrimSpace(raw)) > 0 {
+			// Clear default maps prior to decoding so custom YAML rings/scopes don't inherit phantom default entries.
+			cfg.ResidencyRings = nil
+			cfg.Scopes = nil
+
+			dec := yaml.NewDecoder(bytes.NewReader(raw))
+			dec.KnownFields(true)
+			if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+				return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+			}
+			if len(cfg.ResidencyRings) == 0 {
+				cfg.ResidencyRings = defaults.ResidencyRings
+			}
+			if len(cfg.Scopes) == 0 {
+				cfg.Scopes = defaults.Scopes
+			}
 		}
 	}
 	if err := applyEnvOverrides(&cfg); err != nil {
@@ -137,18 +159,18 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		ring := cfg.ResidencyRings["default"]
 		ring.Targets = targets
-		if ring.CooldownOn429 <= 0 {
+		if ring.CooldownOn429 == 0 {
 			ring.CooldownOn429 = 30 * time.Second
 		}
-		if ring.TTFTTimeout <= 0 {
+		if ring.TTFTTimeout == 0 {
 			ring.TTFTTimeout = 15 * time.Second
 		}
 		cfg.ResidencyRings["default"] = ring
 	}
 	if v := os.Getenv("BG_COOLDOWN_ON_429"); v != "" {
 		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid BG_COOLDOWN_ON_429: %w", err)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid BG_COOLDOWN_ON_429 %q", v)
 		}
 		ring := cfg.ResidencyRings["default"]
 		ring.CooldownOn429 = d
@@ -156,37 +178,44 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v := os.Getenv("BG_TTFT_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid BG_TTFT_TIMEOUT: %w", err)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid BG_TTFT_TIMEOUT %q", v)
 		}
 		ring := cfg.ResidencyRings["default"]
 		ring.TTFTTimeout = d
 		cfg.ResidencyRings["default"] = ring
 	}
-	defScope := cfg.Scopes["default"]
-	if defScope.Ring == "" {
-		defScope.Ring = "default"
+
+	defScope, hasDefScope := cfg.Scopes["default"]
+	mutatedDefScope := false
+
+	if v := os.Getenv("BG_INGRESS_TOKEN"); v != "" {
+		defScope.MatchToken = v
+		mutatedDefScope = true
 	}
 	if v := os.Getenv("BG_BUDGET_HOURLY_USD"); v != "" {
-		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f < 0 {
+		f, err := parseNonNegFiniteFloat(v)
+		if err != nil {
 			return fmt.Errorf("invalid BG_BUDGET_HOURLY_USD %q", v)
 		}
 		defScope.HourlyUSD = f
+		mutatedDefScope = true
 	}
 	if v := os.Getenv("BG_BUDGET_DAILY_USD"); v != "" {
-		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f < 0 {
+		f, err := parseNonNegFiniteFloat(v)
+		if err != nil {
 			return fmt.Errorf("invalid BG_BUDGET_DAILY_USD %q", v)
 		}
 		defScope.DailyUSD = f
+		mutatedDefScope = true
 	}
 	if v := os.Getenv("BG_BUDGET_SESSION_USD"); v != "" {
-		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f < 0 {
+		f, err := parseNonNegFiniteFloat(v)
+		if err != nil {
 			return fmt.Errorf("invalid BG_BUDGET_SESSION_USD %q", v)
 		}
 		defScope.SessionUSD = f
+		mutatedDefScope = true
 	}
 	if v := os.Getenv("BG_LOOP_MAX_CYCLES"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -194,6 +223,7 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid BG_LOOP_MAX_CYCLES %q", v)
 		}
 		defScope.LoopBreaker.MaxIdenticalToolCycles = n
+		mutatedDefScope = true
 	}
 	if v := os.Getenv("BG_LOOP_MAX_TURNS_PER_MIN"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -201,8 +231,11 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid BG_LOOP_MAX_TURNS_PER_MIN %q", v)
 		}
 		defScope.LoopBreaker.MaxTurnsPer60s = n
+		mutatedDefScope = true
 	}
-	cfg.Scopes["default"] = defScope
+	if hasDefScope || mutatedDefScope {
+		cfg.Scopes["default"] = defScope
+	}
 
 	if v := os.Getenv("BG_AUTO_CACHE_MIN_CHARS"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -283,62 +316,189 @@ func (cfg *Config) normalizeAndValidate() error {
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8080"
 	}
+	if _, portStr, err := net.SplitHostPort(cfg.Listen); err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", cfg.Listen, err)
+	} else if portNum, pErr := strconv.Atoi(portStr); pErr != nil || portNum < 1 || portNum > 65535 {
+		return fmt.Errorf("invalid listen port in %q", cfg.Listen)
+	}
+
+	cfg.PrimaryRegion = strings.TrimSpace(cfg.PrimaryRegion)
+	if cfg.PrimaryRegion == "" {
+		return fmt.Errorf("primary_region cannot be empty")
+	}
+
 	if cfg.UpstreamMode == "" {
 		cfg.UpstreamMode = "bedrock"
 	}
 	if cfg.UpstreamMode != "bedrock" && cfg.UpstreamMode != "stub" {
 		return fmt.Errorf("unsupported upstream_mode %q (must be 'bedrock' or 'stub')", cfg.UpstreamMode)
 	}
-	if cfg.ReserveMaxOutputTokens <= 0 {
+	if cfg.AutoCacheMinChars < 0 {
+		return fmt.Errorf("auto_cache_min_chars cannot be negative (%d)", cfg.AutoCacheMinChars)
+	}
+	if cfg.ReserveMaxOutputTokens < 0 {
+		return fmt.Errorf("reserve_max_output_tokens cannot be negative (%d)", cfg.ReserveMaxOutputTokens)
+	}
+	if cfg.ReserveMaxOutputTokens == 0 {
 		cfg.ReserveMaxOutputTokens = 4096
 	}
+
 	if len(cfg.ResidencyRings) == 0 {
 		return fmt.Errorf("at least one residency_ring is required")
 	}
 	for name, ring := range cfg.ResidencyRings {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("residency_ring name cannot be empty")
+		}
 		if len(ring.Targets) == 0 {
 			return fmt.Errorf("residency_ring %q has no targets", name)
 		}
-		if ring.CooldownOn429 <= 0 {
+		if ring.CooldownOn429 < 0 {
+			return fmt.Errorf("residency_ring %q cooldown_on_429 cannot be negative", name)
+		}
+		if ring.CooldownOn429 == 0 {
 			ring.CooldownOn429 = 30 * time.Second
 		}
-		if ring.TTFTTimeout <= 0 {
+		if ring.TTFTTimeout < 0 {
+			return fmt.Errorf("residency_ring %q ttft_timeout cannot be negative", name)
+		}
+		if ring.TTFTTimeout == 0 {
 			ring.TTFTTimeout = 15 * time.Second
+		}
+		for i, tc := range ring.Targets {
+			tc.Region = strings.TrimSpace(tc.Region)
+			if tc.Region == "" {
+				return fmt.Errorf("residency_ring %q target[%d] region cannot be empty", name, i)
+			}
+			tc.ModelRewrite = strings.TrimSpace(tc.ModelRewrite)
+			if err := validateModelRewrite(tc.ModelRewrite); err != nil {
+				return fmt.Errorf("residency_ring %q target[%d]: %w", name, i, err)
+			}
+			tc.EndpointURL = strings.TrimSpace(tc.EndpointURL)
+			if tc.EndpointURL != "" {
+				u, uErr := url.Parse(tc.EndpointURL)
+				if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					return fmt.Errorf("residency_ring %q target[%d] invalid endpoint_url %q", name, i, tc.EndpointURL)
+				}
+			}
+			ring.Targets[i] = tc
 		}
 		cfg.ResidencyRings[name] = ring
 	}
+
 	if len(cfg.Scopes) == 0 {
-		return fmt.Errorf("at least one scope ('default') is required")
+		return fmt.Errorf("at least one scope is required")
 	}
+	seenTokens := make(map[string]string)
+	hasConfiguredToken := false
 	for name, sc := range cfg.Scopes {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("scope name cannot be empty")
+		}
 		if sc.Ring == "" {
 			if _, ok := cfg.ResidencyRings["default"]; ok {
 				sc.Ring = "default"
-			} else {
+			} else if len(cfg.ResidencyRings) == 1 {
 				for rName := range cfg.ResidencyRings {
 					sc.Ring = rName
-					break
 				}
+			} else {
+				return fmt.Errorf("scope %q must specify a ring when multiple residency_rings are defined", name)
 			}
 		}
 		if _, ok := cfg.ResidencyRings[sc.Ring]; !ok {
 			return fmt.Errorf("scope %q references unknown ring %q", name, sc.Ring)
 		}
+		if err := validateNonNegFiniteUSD("hourly_usd", sc.HourlyUSD); err != nil {
+			return fmt.Errorf("scope %q: %w", name, err)
+		}
+		if err := validateNonNegFiniteUSD("daily_usd", sc.DailyUSD); err != nil {
+			return fmt.Errorf("scope %q: %w", name, err)
+		}
+		if err := validateNonNegFiniteUSD("session_usd", sc.SessionUSD); err != nil {
+			return fmt.Errorf("scope %q: %w", name, err)
+		}
+		if sc.LoopBreaker.MaxIdenticalToolCycles < 0 {
+			return fmt.Errorf("scope %q max_identical_tool_cycles cannot be negative", name)
+		}
+		if sc.LoopBreaker.MaxTurnsPer60s < 0 {
+			return fmt.Errorf("scope %q max_turns_per_60s cannot be negative", name)
+		}
 		if sc.MatchTokenEnv != "" && sc.MatchToken == "" {
-			sc.MatchToken = os.Getenv(sc.MatchTokenEnv)
+			envVal := strings.TrimSpace(os.Getenv(sc.MatchTokenEnv))
+			if envVal == "" {
+				return fmt.Errorf("scope %q match_token_env %q is not set or empty", name, sc.MatchTokenEnv)
+			}
+			sc.MatchToken = envVal
+		}
+		if sc.MatchToken != "" {
+			hasConfiguredToken = true
+			if prevScope, dup := seenTokens[sc.MatchToken]; dup {
+				return fmt.Errorf("duplicate match_token shared by scopes %q and %q", prevScope, name)
+			}
+			seenTokens[sc.MatchToken] = name
 		}
 		cfg.Scopes[name] = sc
 	}
+
+	if !cfg.AllowUnsignedIngress && !hasConfiguredToken {
+		return fmt.Errorf("allow_unsigned_ingress is false, but no scope has a match_token or BG_INGRESS_TOKEN configured")
+	}
+
 	if cfg.State.Backend == "" {
 		cfg.State.Backend = "memory"
 	}
 	if cfg.State.Backend != "memory" && cfg.State.Backend != "dynamodb" {
 		return fmt.Errorf("unsupported state.backend %q (must be 'memory' or 'dynamodb')", cfg.State.Backend)
 	}
-	if cfg.State.Backend == "dynamodb" && cfg.State.Table == "" {
+	if cfg.State.FlushIntervalMS < 0 {
+		return fmt.Errorf("state.flush_interval_ms cannot be negative (%d)", cfg.State.FlushIntervalMS)
+	}
+	if cfg.State.Backend == "dynamodb" && strings.TrimSpace(cfg.State.Table) == "" {
 		return fmt.Errorf("state.table is required when state.backend is 'dynamodb'")
 	}
+
+	if len(cfg.PricingOverrides) > 0 {
+		if err := catalog.ValidateOverrides(cfg.PricingOverrides); err != nil {
+			return fmt.Errorf("invalid pricing_overrides: %w", err)
+		}
+	}
 	return nil
+}
+
+func validateModelRewrite(rule string) error {
+	if rule == "" || rule == "keep" || rule == "strip_prefix" {
+		return nil
+	}
+	if strings.HasPrefix(rule, "prefix:") {
+		pfx := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(rule, "prefix:")), ".")
+		if pfx == "" {
+			return fmt.Errorf("invalid model_rewrite %q (prefix cannot be empty)", rule)
+		}
+		return nil
+	}
+	if strings.HasPrefix(rule, "model:") {
+		if strings.TrimSpace(strings.TrimPrefix(rule, "model:")) == "" {
+			return fmt.Errorf("invalid model_rewrite %q (target model cannot be empty)", rule)
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported model_rewrite %q", rule)
+}
+
+func validateNonNegFiniteUSD(field string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return fmt.Errorf("%s must be a finite non-negative number", field)
+	}
+	return nil
+}
+
+func parseNonNegFiniteFloat(s string) (float64, error) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0, fmt.Errorf("invalid non-negative float %q", s)
+	}
+	return f, nil
 }
 
 func envOr(k, def string) string {

@@ -3,6 +3,7 @@ package eventstream
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -76,9 +77,12 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 	}
 
 	var writeErr error
+	var decodeErr error
+	sawMessageStop := false
 	for {
 		msg, err := dec.Decode(src, payloadBuf)
 		if err != nil {
+			decodeErr = err
 			break
 		}
 		sum.PayloadBytes += int64(len(msg.Payload))
@@ -220,6 +224,7 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 				})
 			}
 		case "messageStop":
+			sawMessageStop = true
 			var ms struct {
 				StopReason string `json:"stopReason"`
 			}
@@ -239,48 +244,67 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 			}
 		}
 		if writeErr != nil {
+			sum.Interrupted = true
 			break
 		}
 	}
 
+	retErr := writeErr
 	if writeErr == nil && sum.ExceptionType == "" {
-		_ = ensureMsgStart()
-		// Close any blocks that didn't emit explicit contentBlockStop
-		openIdxs := make([]int, 0, len(startedBlocks))
-		for idx := range startedBlocks {
-			if !closedBlocks[idx] {
-				openIdxs = append(openIdxs, idx)
+		if !errors.Is(decodeErr, io.EOF) || !sawMessageStop {
+			sum.Interrupted = true
+			msg := "upstream bedrock stream interrupted before completion"
+			if decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
+				retErr = decodeErr
+			} else {
+				retErr = io.ErrUnexpectedEOF
 			}
-		}
-		sort.Ints(openIdxs)
-		for _, idx := range openIdxs {
-			_ = writeSSE("content_block_stop", map[string]any{
-				"type":  "content_block_stop",
-				"index": idx,
+			_ = writeSSE("error", map[string]any{
+				"type": "error",
+				"error": map[string]any{
+					"type":    "api_error",
+					"message": msg,
+				},
 			})
-		}
+		} else {
+			_ = ensureMsgStart()
+			// Close any blocks that didn't emit explicit contentBlockStop
+			openIdxs := make([]int, 0, len(startedBlocks))
+			for idx := range startedBlocks {
+				if !closedBlocks[idx] {
+					openIdxs = append(openIdxs, idx)
+				}
+			}
+			sort.Ints(openIdxs)
+			for _, idx := range openIdxs {
+				_ = writeSSE("content_block_stop", map[string]any{
+					"type":  "content_block_stop",
+					"index": idx,
+				})
+			}
 
-		stopReason := sum.StopReason
-		if stopReason == "" {
-			stopReason = "end_turn"
+			stopReason := sum.StopReason
+			if stopReason == "" {
+				stopReason = "end_turn"
+			}
+			_ = writeSSE("message_delta", map[string]any{
+				"type": "message_delta",
+				"delta": map[string]any{
+					"stop_reason":   stopReason,
+					"stop_sequence": nil,
+				},
+				"usage": map[string]any{
+					"input_tokens":                sum.Usage.InputTokens,
+					"output_tokens":               sum.Usage.OutputTokens,
+					"cache_read_input_tokens":     sum.Usage.CacheReadInputTokens,
+					"cache_creation_input_tokens": sum.Usage.CacheWriteInputTokens,
+				},
+			})
+			_ = writeSSE("message_stop", map[string]any{"type": "message_stop"})
 		}
-		_ = writeSSE("message_delta", map[string]any{
-			"type": "message_delta",
-			"delta": map[string]any{
-				"stop_reason":   stopReason,
-				"stop_sequence": nil,
-			},
-			"usage": map[string]any{
-				"input_tokens":                sum.Usage.InputTokens,
-				"output_tokens":               sum.Usage.OutputTokens,
-				"cache_read_input_tokens":     sum.Usage.CacheReadInputTokens,
-				"cache_creation_input_tokens": sum.Usage.CacheWriteInputTokens,
-			},
-		})
-		_ = writeSSE("message_stop", map[string]any{"type": "message_stop"})
 	}
 
-	if assembleTurn && len(blocks) > 0 {
+	if assembleTurn && !sum.Interrupted && sum.ExceptionType == "" && len(blocks) > 0 {
 		sum.AssembledOutput = buildAssembledOutput(blocks)
 	}
 	now := time.Now()
@@ -290,7 +314,7 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 	} else {
 		sum.TTFT = sum.Elapsed
 	}
-	return sum, writeErr
+	return sum, retErr
 }
 
 // StreamToOpenAISSE decodes binary AWS ConverseStream frames from src and writes real-time
@@ -354,9 +378,12 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 	}
 
 	var writeErr error
+	var decodeErr error
+	sawMessageStop := false
 	for {
 		msg, err := dec.Decode(src, payloadBuf)
 		if err != nil {
+			decodeErr = err
 			break
 		}
 		sum.PayloadBytes += int64(len(msg.Payload))
@@ -489,6 +516,7 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 				}
 			}
 		case "messageStop":
+			sawMessageStop = true
 			var ms struct {
 				StopReason string `json:"stopReason"`
 			}
@@ -508,44 +536,61 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 			}
 		}
 		if writeErr != nil {
+			sum.Interrupted = true
 			break
 		}
 	}
 
+	retErr := writeErr
 	if writeErr == nil && sum.ExceptionType == "" {
-		_ = ensureRoleChunk()
-		finish := "stop"
-		switch sum.StopReason {
-		case "max_tokens":
-			finish = "length"
-		case "tool_use":
-			finish = "tool_calls"
-		}
-		_ = writeChunk(map[string]any{
-			"id":      chatID,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   modelID,
-			"choices": []map[string]any{
-				{
-					"index":         0,
-					"delta":         map[string]any{},
-					"finish_reason": finish,
+		if !errors.Is(decodeErr, io.EOF) || !sawMessageStop {
+			sum.Interrupted = true
+			if decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
+				retErr = decodeErr
+			} else {
+				retErr = io.ErrUnexpectedEOF
+			}
+			_ = writeChunk(map[string]any{
+				"error": map[string]any{
+					"message": "upstream bedrock stream interrupted before completion",
+					"type":    "server_error",
 				},
-			},
-			"usage": map[string]any{
-				"prompt_tokens":     sum.Usage.InputTokens,
-				"completion_tokens": sum.Usage.OutputTokens,
-				"total_tokens":      sum.Usage.InputTokens + sum.Usage.OutputTokens,
-			},
-		})
-		_, _ = io.WriteString(dst, "data: [DONE]\n\n")
-		if flusher != nil {
-			flusher.Flush()
+			})
+		} else {
+			_ = ensureRoleChunk()
+			finish := "stop"
+			switch sum.StopReason {
+			case "max_tokens":
+				finish = "length"
+			case "tool_use":
+				finish = "tool_calls"
+			}
+			_ = writeChunk(map[string]any{
+				"id":      chatID,
+				"object":  "chat.completion.chunk",
+				"created": created,
+				"model":   modelID,
+				"choices": []map[string]any{
+					{
+						"index":         0,
+						"delta":         map[string]any{},
+						"finish_reason": finish,
+					},
+				},
+				"usage": map[string]any{
+					"prompt_tokens":     sum.Usage.InputTokens,
+					"completion_tokens": sum.Usage.OutputTokens,
+					"total_tokens":      sum.Usage.InputTokens + sum.Usage.OutputTokens,
+				},
+			})
+			_, _ = io.WriteString(dst, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
 		}
 	}
 
-	if assembleTurn && len(blocks) > 0 {
+	if assembleTurn && !sum.Interrupted && sum.ExceptionType == "" && len(blocks) > 0 {
 		sum.AssembledOutput = buildAssembledOutput(blocks)
 	}
 	now := time.Now()
@@ -555,7 +600,7 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 	} else {
 		sum.TTFT = sum.Elapsed
 	}
-	return sum, writeErr
+	return sum, retErr
 }
 
 func buildAssembledOutput(blocks map[int]*blockAcc) map[string]any {

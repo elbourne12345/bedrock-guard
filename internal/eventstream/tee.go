@@ -22,6 +22,7 @@ type StreamSummary struct {
 	Elapsed         time.Duration
 	PayloadBytes    int64
 	ExceptionType   string
+	Interrupted     bool
 	AssembledOutput map[string]any // Populated only when assembleTurn == true (for staging JSONL capture)
 }
 
@@ -88,6 +89,9 @@ func StreamAndTap(dst io.Writer, flusher http.Flusher, src io.Reader, start time
 	_ = pw.Close()
 
 	summary := <-doneCh
+	if copyErr != nil {
+		summary.Interrupted = true
+	}
 	now := time.Now()
 	summary.Elapsed = now.Sub(start)
 	if !firstByteAt.IsZero() {
@@ -127,6 +131,9 @@ func decodeTap(r io.Reader, assembleTurn bool) StreamSummary {
 	for {
 		msg, err := dec.Decode(r, payloadBuf)
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				sum.Interrupted = true
+			}
 			break
 		}
 		sum.PayloadBytes += int64(len(msg.Payload))

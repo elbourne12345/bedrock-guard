@@ -107,3 +107,39 @@ func FuzzEventStreamDecodersNeverPanic(f *testing.F) {
 		_, _ = eventstream.StreamToOpenAISSE(&dst, nil, bytes.NewReader(data), "m", time.Now(), true)
 	})
 }
+
+func TestInterruptedUpstreamStreamEmitsErrorNotDone(t *testing.T) {
+	// Stream that emits messageStart + partial text delta, then drops BEFORE messageStop (plus mid-frame truncation).
+	var partial bytes.Buffer
+	_ = eventstream.EncodeEvent(&partial, "messageStart", map[string]any{"role": "assistant"})
+	_ = eventstream.EncodeEvent(&partial, "contentBlockDelta", map[string]any{
+		"contentBlockIndex": 0,
+		"delta":             map[string]any{"text": "Half of an answer..."},
+	})
+	cleanPrematureEOF := partial.Bytes()
+	midFrameTruncated := append(append([]byte{}, cleanPrematureEOF...), 0x00, 0x00, 0x10)
+
+	for name, payload := range map[string][]byte{
+		"premature_eof_before_messageStop": cleanPrematureEOF,
+		"mid_frame_truncated_bytes":        midFrameTruncated,
+	} {
+		var anthOut bytes.Buffer
+		sumA, errA := eventstream.StreamToAnthropicSSE(&anthOut, nil, bytes.NewReader(payload), "claude-sonnet-4", time.Now(), true)
+		if errA == nil || !sumA.Interrupted || sumA.AssembledOutput != nil {
+			t.Fatalf("%s (Anthropic): expected error + Interrupted=true + nil AssembledOutput, got err=%v sum=%+v", name, errA, sumA)
+		}
+		if strings.Contains(anthOut.String(), "event: message_stop") || !strings.Contains(anthOut.String(), "event: error") {
+			t.Fatalf("%s (Anthropic): expected event: error without message_stop, got:\n%s", name, anthOut.String())
+		}
+
+		var oaiOut bytes.Buffer
+		sumO, errO := eventstream.StreamToOpenAISSE(&oaiOut, nil, bytes.NewReader(payload), "claude-sonnet-4", time.Now(), true)
+		if errO == nil || !sumO.Interrupted || sumO.AssembledOutput != nil {
+			t.Fatalf("%s (OpenAI): expected error + Interrupted=true + nil AssembledOutput, got err=%v sum=%+v", name, errO, sumO)
+		}
+		if strings.Contains(oaiOut.String(), "data: [DONE]") || strings.Contains(oaiOut.String(), `"finish_reason":"stop"`) || !strings.Contains(oaiOut.String(), `"error"`) {
+			t.Fatalf("%s (OpenAI): expected error chunk without finish_reason:stop or [DONE], got:\n%s", name, oaiOut.String())
+		}
+	}
+}
+
