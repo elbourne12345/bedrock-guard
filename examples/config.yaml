@@ -12,7 +12,7 @@ residency_rings:
   uk_eu_strict:
     targets:
       - region: "eu-west-2"
-        model_rewrite: "keep"
+        model_rewrite: "prefix:eu" # Use "prefix:global" for models only published under global.* in London (e.g. Nova 2 Lite)
       - region: "eu-central-1"
         model_rewrite: "prefix:eu"
       - region: "eu-west-1"
