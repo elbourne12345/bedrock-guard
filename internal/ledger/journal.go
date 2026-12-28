@@ -1,12 +1,14 @@
 package ledger
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -219,6 +221,256 @@ func verifyQuarantineDirSynced(journalPath string) error {
 	return syncParentDir(filepath.Dir(qPath))
 }
 
+type journalTopWire struct {
+	Entries *[]json.RawMessage `json:"entries"`
+}
+
+type journalEntryWire struct {
+	ID                *string `json:"id"`
+	OpKey             *string `json:"opKey,omitempty"`
+	Seq               *uint64 `json:"seq,omitempty"`
+	Kind              *string `json:"kind,omitempty"`
+	OriginOpID        *string `json:"originOpId,omitempty"`
+	Table             *string `json:"table,omitempty"`
+	PK                *string `json:"pk"`
+	Scope             *string `json:"scope,omitempty"`
+	WindowKind        *string `json:"windowKind,omitempty"`
+	WindowBucket      *string `json:"windowBucket,omitempty"`
+	RowEpoch          *string `json:"rowEpoch,omitempty"`
+	Delta             *int64  `json:"delta"`
+	Capped            *bool   `json:"capped,omitempty"`
+	Attempted         *bool   `json:"attempted,omitempty"`
+	Attempts          *int    `json:"attempts,omitempty"` // Legacy journal compatibility field
+	CreatedAtUnix     *int64  `json:"createdAtUnix,omitempty"`
+	ExpiresAtUnix     *int64  `json:"expiresAtUnix,omitempty"`
+	QuarantinedAtUnix *int64  `json:"quarantinedAtUnix,omitempty"`
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func derefUint64(p *uint64) uint64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func derefInt64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func derefBool(p *bool) bool {
+	if p == nil {
+		return false
+	}
+	return *p
+}
+
+func validateJSONObjectKeys(objBytes []byte, rejectNullFieldValues bool) error {
+	dec := json.NewDecoder(bytes.NewReader(objBytes))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != json.Delim('{') {
+		return errors.New("expected JSON object")
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key")
+		}
+		if seen[key] {
+			return errors.New("duplicate JSON field")
+		}
+		seen[key] = true
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return err
+		}
+		if rejectNullFieldValues && bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+			return errors.New("null field value")
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endTok != json.Delim('}') {
+		return errors.New("unclosed JSON object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func isValidJournalBucketPK(pk, scope, windowKind, windowBucket string) bool {
+	if pk == "" {
+		return false
+	}
+	if windowKind != "" && windowKind != "h" && windowKind != "d" && windowKind != "s" {
+		return false
+	}
+	if scope != "" && strings.TrimSpace(scope) == "" {
+		return false
+	}
+	if scope != "" && windowKind != "" {
+		prefix := scope + "|" + windowKind + "|"
+		if !strings.HasPrefix(pk, prefix) || len(pk) <= len(prefix) {
+			return false
+		}
+		if windowBucket != "" && pk[len(prefix):] != windowBucket {
+			return false
+		}
+		return true
+	}
+	if scope != "" {
+		prefix := scope + "|"
+		if !strings.HasPrefix(pk, prefix) || len(pk) < len(prefix)+3 || pk[len(prefix)+1] != '|' {
+			return false
+		}
+		k := pk[len(prefix)]
+		if k != 'h' && k != 'd' && k != 's' {
+			return false
+		}
+		if windowBucket != "" && pk[len(prefix)+2:] != windowBucket {
+			return false
+		}
+		return true
+	}
+	if windowKind != "" {
+		marker := "|" + windowKind + "|"
+		idx := strings.Index(pk, marker)
+		if idx <= 0 || strings.TrimSpace(pk[:idx]) == "" || idx+len(marker) >= len(pk) {
+			return false
+		}
+		if windowBucket != "" && !strings.HasSuffix(pk, marker+windowBucket) {
+			return false
+		}
+		return true
+	}
+	for _, marker := range []string{"|h|", "|d|", "|s|"} {
+		idx := strings.Index(pk, marker)
+		if idx > 0 && strings.TrimSpace(pk[:idx]) != "" && idx+len(marker) < len(pk) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeAndValidateJournalBytes(raw []byte) (map[string]*strictAdjustment, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("parse ledger journal: empty file")
+	}
+	if err := validateJSONObjectKeys(trimmed, false); err != nil {
+		return nil, fmt.Errorf("parse ledger journal: %w", err)
+	}
+
+	var top journalTopWire
+	topDec := json.NewDecoder(bytes.NewReader(trimmed))
+	topDec.DisallowUnknownFields()
+	if err := topDec.Decode(&top); err != nil {
+		return nil, fmt.Errorf("parse ledger journal: %w", err)
+	}
+	if top.Entries == nil {
+		return nil, errors.New("parse ledger journal: missing or null entries list")
+	}
+	rawEntries := *top.Entries
+	if len(rawEntries) == 0 {
+		return nil, errors.New("parse ledger journal: empty entries list in existing file")
+	}
+
+	out := make(map[string]*strictAdjustment, len(rawEntries))
+	for idx, rawEntry := range rawEntries {
+		entryTrim := bytes.TrimSpace(rawEntry)
+		if len(entryTrim) == 0 {
+			return nil, fmt.Errorf("parse ledger journal: empty entry at index %d", idx)
+		}
+		if err := validateJSONObjectKeys(entryTrim, true); err != nil {
+			return nil, fmt.Errorf("parse ledger journal: invalid entry at index %d: %w", idx, err)
+		}
+		var w journalEntryWire
+		eDec := json.NewDecoder(bytes.NewReader(entryTrim))
+		eDec.DisallowUnknownFields()
+		if err := eDec.Decode(&w); err != nil {
+			return nil, fmt.Errorf("parse ledger journal: invalid entry at index %d: %w", idx, err)
+		}
+
+		if w.ID == nil || strings.TrimSpace(*w.ID) == "" || *w.ID != strings.TrimSpace(*w.ID) {
+			return nil, fmt.Errorf("parse ledger journal: entry at index %d missing valid id", idx)
+		}
+		id := *w.ID
+		if _, dup := out[id]; dup {
+			return nil, fmt.Errorf("parse ledger journal: duplicate entry id at index %d", idx)
+		}
+
+		scope := derefStr(w.Scope)
+		winKind := derefStr(w.WindowKind)
+		winBucket := derefStr(w.WindowBucket)
+		if w.PK == nil || !isValidJournalBucketPK(*w.PK, scope, winKind, winBucket) {
+			return nil, fmt.Errorf("parse ledger journal: entry at index %d has invalid pk", idx)
+		}
+		if w.Delta == nil || *w.Delta == 0 {
+			return nil, fmt.Errorf("parse ledger journal: entry at index %d missing non-zero delta", idx)
+		}
+		if w.Table != nil && *w.Table != strings.TrimSpace(*w.Table) {
+			return nil, fmt.Errorf("parse ledger journal: entry at index %d has invalid table", idx)
+		}
+		if w.OpKey != nil && (*w.OpKey == "" || *w.OpKey != "op#"+id) {
+			return nil, fmt.Errorf("parse ledger journal: entry at index %d opKey mismatch", idx)
+		}
+		kind := derefStr(w.Kind)
+		if kind != "" && kind != "settle" && kind != "async" && kind != "compensate_reserve" {
+			return nil, fmt.Errorf("parse ledger journal: entry at index %d has invalid kind", idx)
+		}
+		if kind == "compensate_reserve" && strings.TrimSpace(derefStr(w.OriginOpID)) == "" {
+			return nil, fmt.Errorf("parse ledger journal: compensate_reserve entry at index %d missing originOpId", idx)
+		}
+		createdAt := derefInt64(w.CreatedAtUnix)
+		expiresAt := derefInt64(w.ExpiresAtUnix)
+		quarantinedAt := derefInt64(w.QuarantinedAtUnix)
+		if createdAt < 0 || expiresAt < 0 || quarantinedAt < 0 || (createdAt > 0 && expiresAt > 0 && expiresAt < createdAt) {
+			return nil, fmt.Errorf("parse ledger journal: entry at index %d has invalid timestamps", idx)
+		}
+
+		out[id] = &strictAdjustment{
+			ID:                id,
+			OpKey:             derefStr(w.OpKey),
+			Seq:               derefUint64(w.Seq),
+			Kind:              kind,
+			OriginOpID:        derefStr(w.OriginOpID),
+			Table:             derefStr(w.Table),
+			PK:                *w.PK,
+			Scope:             scope,
+			WindowKind:        winKind,
+			WindowBucket:      winBucket,
+			RowEpoch:          derefStr(w.RowEpoch),
+			Delta:             *w.Delta,
+			Capped:            derefBool(w.Capped),
+			Attempted:         derefBool(w.Attempted),
+			CreatedAtUnix:     createdAt,
+			ExpiresAtUnix:     expiresAt,
+			QuarantinedAtUnix: quarantinedAt,
+		}
+	}
+	return out, nil
+}
+
 func readJournalMapLocked(path string) (map[string]*strictAdjustment, error) {
 	if err := ensureNotSymlink(path); err != nil {
 		return nil, err
@@ -230,20 +482,7 @@ func readJournalMapLocked(path string) (map[string]*strictAdjustment, error) {
 		}
 		return nil, sanitizeStorageErr("read ledger journal", err)
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return make(map[string]*strictAdjustment), nil
-	}
-	var payload journalFilePayload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, fmt.Errorf("parse ledger journal: %w", err)
-	}
-	out := make(map[string]*strictAdjustment, len(payload.Entries))
-	for _, e := range payload.Entries {
-		if e != nil && e.ID != "" && e.PK != "" && e.Delta != 0 {
-			out[e.ID] = e.clone()
-		}
-	}
-	return out, nil
+	return decodeAndValidateJournalBytes(raw)
 }
 
 func writeJournalMapLocked(path string, entries map[string]*strictAdjustment) error {
@@ -386,15 +625,16 @@ func loadJournalEntries(path, table string) ([]*strictAdjustment, error) {
 	}
 	var out []*strictAdjustment
 	for _, e := range cur {
-		if e.Table == "" || e.Table == table {
-			cp := e.clone()
-			cp.VerifyOrigin = true
-			cp.Persisted = true
-			if cp.Kind == "async" {
-				cp.Attempted = true
-			}
-			out = append(out, cp)
+		if table != "" && e.Table != "" && e.Table != table {
+			return nil, errors.New("parse ledger journal: entry table mismatch")
 		}
+		cp := e.clone()
+		cp.VerifyOrigin = true
+		cp.Persisted = true
+		if cp.Kind == "async" {
+			cp.Attempted = true
+		}
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Capped != out[j].Capped {
@@ -456,13 +696,14 @@ func loadQuarantineEntries(journalPath, table string) ([]*strictAdjustment, erro
 	}
 	var out []*strictAdjustment
 	for _, e := range cur {
-		if e.Table == "" || e.Table == table {
-			cp := e.clone()
-			if cp.OpKey == "" {
-				cp.OpKey = "op#" + cp.ID
-			}
-			out = append(out, cp)
+		if table != "" && e.Table != "" && e.Table != table {
+			return nil, errors.New("parse ledger journal: entry table mismatch")
 		}
+		cp := e.clone()
+		if cp.OpKey == "" {
+			cp.OpKey = "op#" + cp.ID
+		}
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Seq != out[j].Seq && out[i].Seq > 0 && out[j].Seq > 0 {

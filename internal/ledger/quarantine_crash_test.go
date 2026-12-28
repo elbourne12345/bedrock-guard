@@ -1,6 +1,7 @@
 package ledger_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -846,6 +847,252 @@ func TestFailedDirectorySyncPreventsActiveWALDeletionUntilDirSyncSucceeds(t *tes
 			if got := countJournalEntriesOnDisk(t, qPath); got != 3 {
 				t.Fatalf("expected 3 entries in .quarantine.json after dir-sync healed, got %d", got)
 			}
+		})
+	}
+}
+
+func mutateQuarantineEntriesJSON(t *testing.T, raw []byte, fn func(entries []map[string]any)) []byte {
+	t.Helper()
+	var payload struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal quarantine fixture: %v", err)
+	}
+	if len(payload.Entries) != 3 {
+		t.Fatalf("expected 3 quarantine records in fixture, got %d", len(payload.Entries))
+	}
+	fn(payload.Entries)
+	out, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal mutated quarantine fixture: %v", err)
+	}
+	return out
+}
+
+// TestIncompleteOrMalformedQuarantinePayloadsAndLegacyAcceptance verifies that any existing invalid
+// or incomplete .quarantine.json payload (0 bytes, whitespace, null, {}, null/empty entries, null
+// element, missing/empty/duplicate id, zero delta, opKey mismatch, or table mismatch) is rejected
+// all-or-nothing without accepting partial membership, without replaying overlapping WAL entries
+// under backward clock skew (+86,370s), and without overwriting the broken quarantine file or
+// deleting the active WAL—while valid legacy quarantine records continue to load and clean overlap.
+func TestIncompleteOrMalformedQuarantinePayloadsAndLegacyAcceptance(t *testing.T) {
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	expiredTime := baseTime.Add(86400 * time.Second)
+	skewedRebootTime := baseTime.Add(86370 * time.Second)
+	ctx := context.Background()
+
+	for _, mode := range []struct {
+		name    string
+		flushMS int
+	}{
+		{name: "strict", flushMS: 0},
+		{name: "async", flushMS: 60000},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			seedDir := t.TempDir()
+			seedJournalPath := filepath.Join(seedDir, "ledger.journal.json")
+			seedQPath := ledger.QuarantineJournalPath(seedJournalPath)
+
+			seedClient, seedCounter := stageExpiredAndOptionalFreshWAL(t, seedJournalPath, mode.flushMS, baseTime, false)
+			runSIGKILLChild(t, "quarantine_after_all_three_renamed", seedJournalPath, mode.flushMS, expiredTime)
+
+			savedWAL, err := os.ReadFile(seedJournalPath)
+			if err != nil {
+				t.Fatalf("read seed WAL: %v", err)
+			}
+			savedQuarantine, err := os.ReadFile(seedQPath)
+			if err != nil {
+				t.Fatalf("read seed quarantine: %v", err)
+			}
+
+			invalidCases := []struct {
+				name    string
+				payload []byte
+			}{
+				{name: "zero_bytes", payload: []byte{}},
+				{name: "whitespace_only", payload: []byte("   \n\t  ")},
+				{name: "top_level_null", payload: []byte("null")},
+				{name: "empty_object", payload: []byte("{}")},
+				{name: "null_entries", payload: []byte(`{"entries":null}`)},
+				{name: "empty_entries_array", payload: []byte(`{"entries":[]}`)},
+				{name: "null_entry_element", payload: []byte(`{"entries":[null]}`)},
+				{
+					name: "first_record_id_removed_only",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						delete(entries[0], "id")
+					}),
+				},
+				{
+					name: "first_record_id_and_opkey_removed",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						delete(entries[0], "id")
+						delete(entries[0], "opKey")
+					}),
+				},
+				{
+					name: "first_record_duplicate_id",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["id"] = entries[1]["id"]
+						entries[0]["opKey"] = entries[1]["opKey"]
+					}),
+				},
+				{
+					name: "first_record_zero_delta",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["delta"] = 0
+					}),
+				},
+				{
+					name: "first_record_table_mismatch",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["table"] = "other-table"
+					}),
+				},
+			}
+
+			for _, tc := range invalidCases {
+				t.Run("invalid_"+tc.name, func(t *testing.T) {
+					dir := t.TempDir()
+					journalPath := filepath.Join(dir, "ledger.journal.json")
+					qPath := ledger.QuarantineJournalPath(journalPath)
+
+					if err := os.WriteFile(journalPath, savedWAL, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(qPath, tc.payload, 0o600); err != nil {
+						t.Fatal(err)
+					}
+
+					seedCounter.txCalls.Store(0)
+					cfg := config.DefaultConfig()
+					cfg.Scopes["sibling"] = cfg.Scopes["default"]
+					cfg.State.Backend = "dynamodb"
+					cfg.State.Table = "review"
+					cfg.State.JournalPath = journalPath
+					cfg.State.FlushIntervalMS = mode.flushMS
+
+					// 1. Open at +86,370s (30s backward clock step): must reject invalid quarantine payload all-or-nothing,
+					// attempt 0 DynamoDB transactions, accept 0 partial quarantine entries, and retain all 3 WAL records.
+					now := skewedRebootTime
+					mBroken := ledger.NewWithDynamo(cfg, seedClient, func() time.Time { return now })
+					if tx := seedCounter.txCalls.Load(); tx != 0 {
+						_ = mBroken.Close()
+						t.Fatalf("case=%s: expected 0 startup DynamoDB transactions, got %d", tc.name, tx)
+					}
+					if gotQ := mBroken.QuarantinedAdjustments(); gotQ != 0 {
+						_ = mBroken.Close()
+						t.Fatalf("case=%s: expected 0 accepted quarantine entries on invalid payload, got %d", tc.name, gotQ)
+					}
+					for _, row := range mBroken.Snapshot() {
+						if row.SyncError == "" {
+							_ = mBroken.Close()
+							t.Fatalf("case=%s: expected storage error on scope %s", tc.name, row.Scope)
+						}
+						if strings.Contains(row.SyncError, dir) || strings.Contains(row.SyncError, "crash-secret-session") {
+							_ = mBroken.Close()
+							t.Fatalf("case=%s: scope %s SyncError leaked path or session: %q", tc.name, row.Scope, row.SyncError)
+						}
+					}
+
+					// Advance to +86,400s and call FlushNow while still invalid: must NOT overwrite broken .quarantine.json!
+					now = expiredTime
+					if fErr := mBroken.FlushNow(ctx); fErr == nil {
+						_ = mBroken.Close()
+						t.Fatalf("case=%s: expected FlushNow to report storage error", tc.name)
+					}
+					_ = mBroken.Close()
+
+					if tx := seedCounter.txCalls.Load(); tx != 0 {
+						t.Fatalf("case=%s: expected 0 DynamoDB transactions across FlushNow and Close(), got %d", tc.name, tx)
+					}
+					if got := countJournalEntriesOnDisk(t, journalPath); got != 3 {
+						t.Fatalf("case=%s: expected all 3 active WAL entries retained after Close(), got %d", tc.name, got)
+					}
+					afterQ, err := os.ReadFile(qPath)
+					if err != nil {
+						t.Fatalf("case=%s: read quarantine file after Close(): %v", tc.name, err)
+					}
+					if !bytes.Equal(afterQ, tc.payload) {
+						t.Fatalf("case=%s: invalid quarantine file was unexpectedly rewritten", tc.name)
+					}
+
+					// 2. Restore original quarantine file and reopen at +86,370s: overlap cleans with 0 DynamoDB replays!
+					if err := os.WriteFile(qPath, savedQuarantine, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					mRestored := ledger.NewWithDynamo(cfg, seedClient, func() time.Time { return skewedRebootTime })
+					if tx := seedCounter.txCalls.Load(); tx != 0 {
+						_ = mRestored.Close()
+						t.Fatalf("case=%s: expected 0 DynamoDB transactions after restoring quarantine, got %d", tc.name, tx)
+					}
+					if gotQ := mRestored.QuarantinedAdjustments(); gotQ != 3 {
+						_ = mRestored.Close()
+						t.Fatalf("case=%s: expected 3 quarantined adjustments after repair, got %d", tc.name, gotQ)
+					}
+					_ = mRestored.Close()
+
+					if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("case=%s: expected active WAL overlap cleaned after repair, stat err=%v", tc.name, err)
+					}
+				})
+			}
+
+			t.Run("valid_legacy_quarantine_records_accepted_and_clean_overlap", func(t *testing.T) {
+				dir := t.TempDir()
+				journalPath := filepath.Join(dir, "ledger.journal.json")
+				qPath := ledger.QuarantineJournalPath(journalPath)
+
+				legacyQuarantine := mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+					for _, e := range entries {
+						delete(e, "opKey")
+						delete(e, "scope")
+						delete(e, "windowKind")
+						delete(e, "windowBucket")
+						delete(e, "table")
+						delete(e, "seq")
+					}
+				})
+				if err := os.WriteFile(journalPath, savedWAL, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(qPath, legacyQuarantine, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				seedCounter.txCalls.Store(0)
+				cfg := config.DefaultConfig()
+				cfg.Scopes["sibling"] = cfg.Scopes["default"]
+				cfg.State.Backend = "dynamodb"
+				cfg.State.Table = "review"
+				cfg.State.JournalPath = journalPath
+				cfg.State.FlushIntervalMS = mode.flushMS
+
+				mLegacy := ledger.NewWithDynamo(cfg, seedClient, func() time.Time { return skewedRebootTime })
+				if tx := seedCounter.txCalls.Load(); tx != 0 {
+					_ = mLegacy.Close()
+					t.Fatalf("expected 0 DynamoDB transactions with valid legacy quarantine file, got %d", tx)
+				}
+				if gotQ := mLegacy.QuarantinedAdjustments(); gotQ != 3 {
+					_ = mLegacy.Close()
+					t.Fatalf("expected 3 legacy quarantined adjustments, got %d", gotQ)
+				}
+				for _, row := range mLegacy.Snapshot() {
+					if row.Scope == "default" && !strings.Contains(row.SyncError, "3 unresolved") {
+						_ = mLegacy.Close()
+						t.Fatalf("expected default scope to report 3 unresolved entries from legacy quarantine, got %q", row.SyncError)
+					}
+					if row.Scope == "sibling" && row.SyncError != "" {
+						_ = mLegacy.Close()
+						t.Fatalf("expected sibling scope SyncError to remain clear on valid legacy quarantine, got %q", row.SyncError)
+					}
+				}
+				_ = mLegacy.Close()
+
+				if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected active WAL overlap cleaned against legacy quarantine records, stat err=%v", err)
+				}
+			})
 		})
 	}
 }
