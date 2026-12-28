@@ -22,6 +22,7 @@ type StateConfig struct {
 	Table           string `yaml:"table"`             // DynamoDB table name when backend == "dynamodb"
 	Region          string `yaml:"region"`            // Optional DynamoDB region override
 	FlushIntervalMS int    `yaml:"flush_interval_ms"` // Default 250ms for async batched DynamoDB sync; 0 = strict per-call
+	JournalPath     string `yaml:"journal_path"`      // Optional local WAL path for strict DynamoDB crash recovery
 }
 
 type TargetConfig struct {
@@ -269,6 +270,9 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v := os.Getenv("BG_DYNAMODB_TABLE"); v != "" {
 		cfg.State.Table = v
+	}
+	if v := os.Getenv("BG_LEDGER_JOURNAL_PATH"); v != "" {
+		cfg.State.JournalPath = v
 	}
 	if v := os.Getenv("BG_UPSTREAM_MODE"); v != "" {
 		cfg.UpstreamMode = v

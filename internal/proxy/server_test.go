@@ -42,7 +42,7 @@ func buildTestProxy(t *testing.T, cfg config.Config) *httptest.Server {
 		t.Fatalf("router.New: %v", err)
 	}
 	ldg := ledger.NewMemory(cfg, nil)
-	t.Cleanup(ldg.Close)
+	t.Cleanup(func() { _ = ldg.Close() })
 
 	capSink, err := capture.NewSink(cfg.CaptureJSONLPath, cfg.CaptureScrubPII)
 	if err != nil {

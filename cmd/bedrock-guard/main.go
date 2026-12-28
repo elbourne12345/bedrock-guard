@@ -193,10 +193,10 @@ func runServe(args []string) {
 		logger.Error("failed to initialize budget ledger", "error", err)
 		os.Exit(1)
 	}
-	defer ldg.Close()
 
 	capSink, err := capture.NewSink(cfg.CaptureJSONLPath, cfg.CaptureScrubPII)
 	if err != nil {
+		_ = ldg.Close()
 		logger.Error("failed to initialize capture sink", "error", err)
 		os.Exit(1)
 	}
@@ -244,6 +244,7 @@ func runServe(args []string) {
 			"auto_cache_min_chars", cfg.AutoCacheMinChars,
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = ldg.Close()
 			logger.Error("http server error", "error", err)
 			os.Exit(1)
 		}
@@ -254,4 +255,8 @@ func runServe(args []string) {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+	if err := ldg.Close(); err != nil {
+		logger.Error("failed flushing budget ledger on shutdown", "error", err)
+		os.Exit(1)
+	}
 }

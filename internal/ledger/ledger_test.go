@@ -16,14 +16,20 @@ import (
 	"github.com/elbourne12345/bedrock-guard/internal/ledger"
 )
 
+type mockDynamoItem struct {
+	spent      int64
+	epoch      string
+	appliedAdj map[string]bool
+}
+
 type mockDynamoTable struct {
 	mu               sync.Mutex
-	items            map[string]int64
-	failAdjustmentFn func(pk string) error // Invoked on unconditional settlement adjustment writes
+	items            map[string]*mockDynamoItem
+	failAdjustmentFn func(pk string) error // Invoked on settlement adjustment writes
 }
 
 func newMockDynamoTable() *mockDynamoTable {
-	return &mockDynamoTable{items: make(map[string]int64)}
+	return &mockDynamoTable{items: make(map[string]*mockDynamoItem)}
 }
 
 func (db *mockDynamoTable) setFailAdjustment(fn func(pk string) error) {
@@ -35,49 +41,103 @@ func (db *mockDynamoTable) setFailAdjustment(fn func(pk string) error) {
 func (db *mockDynamoTable) balance(pk string) int64 {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return db.items[pk]
+	if it, ok := db.items[pk]; ok {
+		return it.spent
+	}
+	return 0
+}
+
+func (db *mockDynamoTable) setBalance(pk string, v int64) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	it, ok := db.items[pk]
+	if !ok {
+		it = &mockDynamoItem{appliedAdj: make(map[string]bool)}
+		db.items[pk] = it
+	}
+	it.spent = v
+}
+
+func encodeMockItemAttrs(pk string, it *mockDynamoItem) map[string]types.AttributeValue {
+	if it == nil {
+		return nil
+	}
+	attrs := map[string]types.AttributeValue{
+		"pk":           &types.AttributeValueMemberS{Value: pk},
+		"spent_micros": &types.AttributeValueMemberN{Value: strconv.FormatInt(it.spent, 10)},
+	}
+	if it.epoch != "" {
+		attrs["epoch"] = &types.AttributeValueMemberS{Value: it.epoch}
+	}
+	if len(it.appliedAdj) > 0 {
+		ss := make([]string, 0, len(it.appliedAdj))
+		for id := range it.appliedAdj {
+			ss = append(ss, id)
+		}
+		attrs["applied_adj"] = &types.AttributeValueMemberSS{Value: ss}
+	}
+	return attrs
 }
 
 func (db *mockDynamoTable) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
 	pk := in.Key["pk"].(*types.AttributeValueMemberS).Value
 	deltaStr := in.ExpressionAttributeValues[":d"].(*types.AttributeValueMemberN).Value
 	delta, _ := strconv.ParseInt(deltaStr, 10, 64)
+	_, isReservation := in.ExpressionAttributeValues[":max_prior"]
 
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	if in.ConditionExpression == nil && db.failAdjustmentFn != nil {
+	if !isReservation && db.failAdjustmentFn != nil {
 		if err := db.failAdjustmentFn(pk); err != nil {
 			return nil, err
 		}
 	}
 
-	cur, exists := db.items[pk]
-	if in.ConditionExpression != nil {
+	it, exists := db.items[pk]
+	if isReservation {
 		maxPriorStr := in.ExpressionAttributeValues[":max_prior"].(*types.AttributeValueMemberN).Value
 		maxPrior, _ := strconv.ParseInt(maxPriorStr, 10, 64)
-		if exists && cur > maxPrior {
+		if exists && it.spent > maxPrior {
 			var oldItem map[string]types.AttributeValue
 			if in.ReturnValuesOnConditionCheckFailure == types.ReturnValuesOnConditionCheckFailureAllOld {
-				oldItem = map[string]types.AttributeValue{
-					"pk":           &types.AttributeValueMemberS{Value: pk},
-					"spent_micros": &types.AttributeValueMemberN{Value: strconv.FormatInt(cur, 10)},
-				}
+				oldItem = encodeMockItemAttrs(pk, it)
 			}
 			return nil, &types.ConditionalCheckFailedException{
 				Message: aws.String("ConditionalCheckFailedException"),
 				Item:    oldItem,
 			}
 		}
+	} else if adjAttr, hasDedupCond := in.ExpressionAttributeValues[":adj_id"]; hasDedupCond && in.ConditionExpression != nil {
+		adjID := adjAttr.(*types.AttributeValueMemberS).Value
+		if exists && it.appliedAdj[adjID] {
+			var oldItem map[string]types.AttributeValue
+			if in.ReturnValuesOnConditionCheckFailure == types.ReturnValuesOnConditionCheckFailureAllOld {
+				oldItem = encodeMockItemAttrs(pk, it)
+			}
+			return nil, &types.ConditionalCheckFailedException{
+				Message: aws.String("ConditionalCheckFailedException: adjustment already applied"),
+				Item:    oldItem,
+			}
+		}
 	}
 
-	next := cur + delta
-	db.items[pk] = next
+	if !exists {
+		it = &mockDynamoItem{appliedAdj: make(map[string]bool)}
+		db.items[pk] = it
+	}
+	it.spent += delta
+	if epAttr, ok := in.ExpressionAttributeValues[":epoch"].(*types.AttributeValueMemberS); ok && it.epoch == "" {
+		it.epoch = epAttr.Value
+	}
+	if setAttr, ok := in.ExpressionAttributeValues[":adj_set"].(*types.AttributeValueMemberSS); ok {
+		for _, id := range setAttr.Value {
+			it.appliedAdj[id] = true
+		}
+	}
+
 	return &dynamodb.UpdateItemOutput{
-		Attributes: map[string]types.AttributeValue{
-			"pk":           &types.AttributeValueMemberS{Value: pk},
-			"spent_micros": &types.AttributeValueMemberN{Value: strconv.FormatInt(next, 10)},
-		},
+		Attributes: encodeMockItemAttrs(pk, it),
 	}, nil
 }
 
@@ -85,15 +145,12 @@ func (db *mockDynamoTable) GetItem(_ context.Context, in *dynamodb.GetItemInput,
 	pk := in.Key["pk"].(*types.AttributeValueMemberS).Value
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	cur, exists := db.items[pk]
+	it, exists := db.items[pk]
 	if !exists {
 		return &dynamodb.GetItemOutput{}, nil
 	}
 	return &dynamodb.GetItemOutput{
-		Item: map[string]types.AttributeValue{
-			"pk":           &types.AttributeValueMemberS{Value: pk},
-			"spent_micros": &types.AttributeValueMemberN{Value: strconv.FormatInt(cur, 10)},
-		},
+		Item: encodeMockItemAttrs(pk, it),
 	}, nil
 }
 
@@ -229,8 +286,8 @@ func TestStrictDynamoDBRejectedReservationsNeverDecrementSharedBalances(t *testi
 	// Partial-window failure check: Hourly has room (limit 100, current 3), Daily is full (limit 5, current 5).
 	// 20 rejected attempts must leave BOTH hourly (3) and daily (5) completely unchanged.
 	db := newMockDynamoTable()
-	db.items[hKey] = 3
-	db.items[dKey] = 5
+	db.setBalance(hKey, 3)
+	db.setBalance(dKey, 5)
 
 	cfg := config.DefaultConfig()
 	cfg.State.Backend = "dynamodb"
