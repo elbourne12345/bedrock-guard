@@ -2,6 +2,7 @@ package ledger_test
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -16,12 +17,19 @@ import (
 )
 
 type mockDynamoTable struct {
-	mu    sync.Mutex
-	items map[string]int64
+	mu               sync.Mutex
+	items            map[string]int64
+	failAdjustmentFn func(pk string) error // Invoked on unconditional settlement adjustment writes
 }
 
 func newMockDynamoTable() *mockDynamoTable {
 	return &mockDynamoTable{items: make(map[string]int64)}
+}
+
+func (db *mockDynamoTable) setFailAdjustment(fn func(pk string) error) {
+	db.mu.Lock()
+	db.failAdjustmentFn = fn
+	db.mu.Unlock()
 }
 
 func (db *mockDynamoTable) balance(pk string) int64 {
@@ -37,6 +45,12 @@ func (db *mockDynamoTable) UpdateItem(_ context.Context, in *dynamodb.UpdateItem
 
 	db.mu.Lock()
 	defer db.mu.Unlock()
+
+	if in.ConditionExpression == nil && db.failAdjustmentFn != nil {
+		if err := db.failAdjustmentFn(pk); err != nil {
+			return nil, err
+		}
+	}
 
 	cur, exists := db.items[pk]
 	if in.ConditionExpression != nil {
@@ -300,3 +314,238 @@ func TestDelayedRefundsPropagateAcrossReplicasInStrictAndAsyncModes(t *testing.T
 		}
 	}
 }
+
+func TestStrictDynamoSettlementOutagePartialFailureSurchargeAndRestart(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 27, 23, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return fixedNow }
+	hKey := "default|h|2026-12-27T23"
+	dKey := "default|d|2026-12-27"
+	caps := ledger.Limits{HourlyMicros: 100, DailyMicros: 100}
+	errAccessDenied := errors.New("AccessDeniedException: simulated settlement write outage")
+
+	newStrictCfg := func() config.Config {
+		cfg := config.DefaultConfig()
+		cfg.State.Backend = "dynamodb"
+		cfg.State.Table = "ledger-strict-recovery"
+		cfg.State.FlushIntervalMS = 0
+		sc := cfg.Scopes["default"]
+		sc.HourlyUSD = 0.0001 // 100 micro-USD
+		sc.DailyUSD = 0.0001  // 100 micro-USD
+		cfg.Scopes["default"] = sc
+		return cfg
+	}
+
+	// 1. Both adjustment writes fail with AccessDenied during Commit(7, 0) -> restore -> FlushNow + repeat Commit -> both converge to 7 once.
+	t.Run("both_writes_fail_then_recover_via_FlushNow_and_repeat_Commit", func(t *testing.T) {
+		db := newMockDynamoTable()
+		ldg := ledger.NewWithDynamo(newStrictCfg(), db, clock)
+		defer ldg.Close()
+
+		tk, rej := ldg.Reserve(context.Background(), ledger.ReserveRequest{
+			Scope:          "default",
+			ReservedMicros: 20,
+			Limits:         caps,
+		})
+		if rej != nil {
+			t.Fatalf("Reserve(20) failed: %v", rej)
+		}
+
+		db.setFailAdjustment(func(pk string) error { return errAccessDenied })
+		if err := tk.Commit(7, 0); err == nil {
+			t.Fatalf("expected Commit(7, 0) to surface AccessDenied error")
+		}
+		if ldg.Err() == nil {
+			t.Fatalf("expected ldg.Err() to report unresolved settlement failure")
+		}
+		if snap := ldg.Snapshot(); len(snap) != 1 || snap[0].SyncError == "" {
+			t.Fatalf("expected ScopeStatus.SyncError populated during outage: %+v", snap)
+		}
+		// Shared DynamoDB rows are still at 20 while outage is active
+		if db.balance(hKey) != 20 || db.balance(dKey) != 20 {
+			t.Fatalf("expected shared rows at 20 during outage, got h=%d d=%d", db.balance(hKey), db.balance(dKey))
+		}
+
+		// Restore writes, call FlushNow, and repeat Commit(7, 0)
+		db.setFailAdjustment(nil)
+		if err := ldg.FlushNow(context.Background()); err != nil {
+			t.Fatalf("FlushNow after restoring writes failed: %v", err)
+		}
+		if err := tk.Commit(7, 0); err != nil {
+			t.Fatalf("repeat Commit(7, 0) failed: %v", err)
+		}
+		if ldg.Err() != nil {
+			t.Fatalf("expected ldg.Err() cleared after recovery, got %v", ldg.Err())
+		}
+		if db.balance(hKey) != 7 || db.balance(dKey) != 7 {
+			t.Fatalf("expected both shared rows converged to 7 exactly once, got h=%d d=%d", db.balance(hKey), db.balance(dKey))
+		}
+	})
+
+	// 2. Partial failure: hKey succeeds (20 -> 7), ONLY dKey fails with AccessDenied (stays 20) -> restore -> both converge to 7 once.
+	t.Run("single_write_failure_recovers_without_double_adjusting_succeeded_window", func(t *testing.T) {
+		db := newMockDynamoTable()
+		ldg := ledger.NewWithDynamo(newStrictCfg(), db, clock)
+		defer ldg.Close()
+
+		tk, rej := ldg.Reserve(context.Background(), ledger.ReserveRequest{
+			Scope:          "default",
+			ReservedMicros: 20,
+			Limits:         caps,
+		})
+		if rej != nil {
+			t.Fatalf("Reserve(20) failed: %v", rej)
+		}
+
+		db.setFailAdjustment(func(pk string) error {
+			if pk == dKey {
+				return errAccessDenied
+			}
+			return nil
+		})
+		if err := tk.Commit(7, 0); err == nil {
+			t.Fatalf("expected partial Commit(7, 0) failure to surface error")
+		}
+		if db.balance(hKey) != 7 || db.balance(dKey) != 20 {
+			t.Fatalf("expected hKey=7 and dKey=20 after partial failure, got h=%d d=%d", db.balance(hKey), db.balance(dKey))
+		}
+
+		// Restore writes and invoke repeat Commit directly (and FlushNow) -> hKey must remain 7, dKey becomes 7!
+		db.setFailAdjustment(nil)
+		if err := tk.Commit(7, 0); err != nil {
+			t.Fatalf("repeat Commit recovery failed: %v", err)
+		}
+		if err := ldg.FlushNow(context.Background()); err != nil {
+			t.Fatalf("FlushNow failed: %v", err)
+		}
+		if db.balance(hKey) != 7 || db.balance(dKey) != 7 {
+			t.Fatalf("expected both rows converged to 7 exactly once, got h=%d d=%d", db.balance(hKey), db.balance(dKey))
+		}
+	})
+
+	// 3. Actual charge ABOVE reservation (Reserve 20 -> Commit 35 -> +15 surcharge) + outage + graceful Close/Restart!
+	t.Run("actual_charge_above_reservation_and_ledger_restart", func(t *testing.T) {
+		db := newMockDynamoTable()
+		cfg := newStrictCfg()
+		rep1 := ledger.NewWithDynamo(cfg, db, clock)
+
+		tk, rej := rep1.Reserve(context.Background(), ledger.ReserveRequest{
+			Scope:          "default",
+			ReservedMicros: 20,
+			Limits:         caps,
+		})
+		if rej != nil {
+			t.Fatalf("Reserve(20) failed: %v", rej)
+		}
+
+		// Fail the +15 surcharge write initially
+		db.setFailAdjustment(func(pk string) error { return errAccessDenied })
+		if err := tk.Commit(35, 0); err == nil {
+			t.Fatalf("expected surcharge Commit(35, 0) during outage to return error")
+		}
+
+		// Even while DynamoDB still shows 20, rep1 knows +15 surcharge is pending (effective 35),
+		// so attempting to Reserve(70) against cap 100 on rep1 MUST reject (35 + 70 = 105 > 100)!
+		if _, overRej := rep1.Reserve(context.Background(), ledger.ReserveRequest{
+			Scope:          "default",
+			ReservedMicros: 70,
+			Limits:         caps,
+		}); overRej == nil || overRej.LimitMicros != 100 || overRej.CurrentMicros != 35 {
+			t.Fatalf("expected pending +15 surcharge to block Reserve(70) with Limit=100 Current=35, got %+v", overRej)
+		}
+
+		// Restore writes and shut down rep1 (Close flushes pending +15 surcharge -> db rows become 35)
+		db.setFailAdjustment(nil)
+		rep1.Close()
+		if db.balance(hKey) != 35 || db.balance(dKey) != 35 {
+			t.Fatalf("expected Close() to flush +15 surcharge to 35, got h=%d d=%d", db.balance(hKey), db.balance(dKey))
+		}
+
+		// Simulate process restart: new ledger instance attaches to existing DynamoDB table
+		rep2 := ledger.NewWithDynamo(cfg, db, clock)
+		defer rep2.Close()
+
+		// Snapshot immediately after restart must reflect persisted 35 micro-USD ($0.000035)
+		snap2 := rep2.Snapshot()
+		if len(snap2) != 1 || snap2[0].HourlySpentUSD != 0.000035 || snap2[0].DailySpentUSD != 0.000035 {
+			t.Fatalf("expected restarted Snapshot() to seed 35 micro-USD from DynamoDB, got %+v", snap2)
+		}
+
+		// Restarted instance must reject 66 (35 + 66 > 100) and accept 65 (35 + 65 == 100)
+		if _, rRej := rep2.Reserve(context.Background(), ledger.ReserveRequest{
+			Scope:          "default",
+			ReservedMicros: 66,
+			Limits:         caps,
+		}); rRej == nil {
+			t.Fatalf("expected restarted instance to reject 66 against remaining 65 capacity")
+		}
+		tkFinal, rOK := rep2.Reserve(context.Background(), ledger.ReserveRequest{
+			Scope:          "default",
+			ReservedMicros: 65,
+			Limits:         caps,
+		})
+		if rOK != nil || tkFinal == nil {
+			t.Fatalf("expected restarted instance to accept exact remaining 65 capacity, got %v", rOK)
+		}
+		if err := tkFinal.Commit(65, 0); err != nil {
+			t.Fatalf("final Commit(65, 0) failed: %v", err)
+		}
+		if db.balance(hKey) != 100 || db.balance(dKey) != 100 {
+			t.Fatalf("expected final shared rows at 100, got h=%d d=%d", db.balance(hKey), db.balance(dKey))
+		}
+	})
+
+	// 4. Surcharge pushing spend ABOVE cap (Reserve 20 -> Commit 120 -> +100 surcharge) with single-write failure + restart!
+	t.Run("surcharge_above_cap_partial_failure_and_restart", func(t *testing.T) {
+		db := newMockDynamoTable()
+		cfg := newStrictCfg()
+		rep1 := ledger.NewWithDynamo(cfg, db, clock)
+
+		tk, rej := rep1.Reserve(context.Background(), ledger.ReserveRequest{
+			Scope:          "default",
+			ReservedMicros: 20,
+			Limits:         caps,
+		})
+		if rej != nil {
+			t.Fatalf("Reserve(20) failed: %v", rej)
+		}
+
+		// Fail ONLY hKey on +100 surcharge; dKey advances to 120 immediately while hKey stays 20
+		db.setFailAdjustment(func(pk string) error {
+			if pk == hKey {
+				return errAccessDenied
+			}
+			return nil
+		})
+		if err := tk.Commit(120, 0); err == nil {
+			t.Fatalf("expected partial surcharge Commit(120, 0) to surface error")
+		}
+		if db.balance(hKey) != 20 || db.balance(dKey) != 120 {
+			t.Fatalf("expected hKey=20 and dKey=120 during partial surcharge outage, got h=%d d=%d", db.balance(hKey), db.balance(dKey))
+		}
+
+		// Restore writes, FlushNow, and repeat Commit(120, 0) -> both converge to 120 once
+		db.setFailAdjustment(nil)
+		if err := rep1.FlushNow(context.Background()); err != nil {
+			t.Fatalf("FlushNow failed: %v", err)
+		}
+		if err := tk.Commit(120, 0); err != nil {
+			t.Fatalf("repeat Commit(120, 0) failed: %v", err)
+		}
+		if db.balance(hKey) != 120 || db.balance(dKey) != 120 {
+			t.Fatalf("expected both rows converged to 120 once, got h=%d d=%d", db.balance(hKey), db.balance(dKey))
+		}
+		rep1.Close()
+
+		// Restart into rep2: Snapshot shows 120 micros ($0.000120) and any new reservation > 0 is immediately rejected
+		rep2 := ledger.NewWithDynamo(cfg, db, clock)
+		defer rep2.Close()
+		if _, rRej := rep2.Reserve(context.Background(), ledger.ReserveRequest{
+			Scope:          "default",
+			ReservedMicros: 1,
+			Limits:         caps,
+		}); rRej == nil || rRej.CurrentMicros != 120 {
+			t.Fatalf("expected restarted instance to reject Reserve(1) with CurrentMicros=120, got %+v", rRej)
+		}
+	})
+}
+

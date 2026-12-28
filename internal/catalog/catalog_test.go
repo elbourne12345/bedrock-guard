@@ -1,6 +1,7 @@
 package catalog_test
 
 import (
+	"math"
 	"sync"
 	"testing"
 
@@ -160,3 +161,51 @@ func TestConcurrentPricingOverridesInvalidAndRemoved(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestOversizedPriceBoundsAndOverflowSafeCostMicros(t *testing.T) {
+	cat, err := catalog.Default()
+	if err != nil {
+		t.Fatalf("Default() error: %v", err)
+	}
+
+	// 1. Exact maximum supported value: math.MaxInt64 micros = 9223372036854775807 -> "9223372036854.775807"
+	err = cat.WithOverrides(map[string]catalog.PricingRaw{
+		"max.exact-v1:0": {
+			USDPerMillionInput:  "9223372036854.775807",
+			USDPerMillionOutput: "9223372036854.7758061", // Fractional amount rounding UP to exact math.MaxInt64
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected exact MaxInt64 micro-USD and fractional round-to-limit to succeed, got: %v", err)
+	}
+	entry, ok := cat.Lookup("max.exact-v1:0")
+	if !ok || entry.Rate.InputMicrosPerM != math.MaxInt64 || entry.Rate.OutputMicrosPerM != math.MaxInt64 {
+		t.Fatalf("expected MaxInt64 rate, got in=%d out=%d", entry.Rate.InputMicrosPerM, entry.Rate.OutputMicrosPerM)
+	}
+
+	// 128-bit overflow-safe CostMicros: 2,000,000 tokens at MaxInt64/1M must saturate at MaxInt64 (never overflow negative or zero!)
+	saturated := cat.CostMicros("max.exact-v1:0", catalog.Usage{InputTokens: 2_000_000})
+	if saturated != math.MaxInt64 {
+		t.Fatalf("expected saturated MaxInt64 cost, got %d", saturated)
+	}
+
+	// 2. Reject next micro (MaxInt64 + 1), fractional amount rounding past MaxInt64, and 2^64 micros
+	for _, badPrice := range []string{
+		"9223372036854.775808",   // Next micro (2^63)
+		"9223372036854.7758071",  // Fractional amount rounding past MaxInt64
+		"9223372036854.77580701", // Smaller fractional amount rounding past MaxInt64
+		"18446744073709.551616",  // 2^64 micros
+		"1e20",                   // Scientific notation beyond int64 micros
+	} {
+		err := cat.WithOverrides(map[string]catalog.PricingRaw{
+			"bad.price-v1:0": {
+				USDPerMillionInput:  badPrice,
+				USDPerMillionOutput: "1.00",
+			},
+		})
+		if err == nil {
+			t.Fatalf("expected oversized price %q to be rejected, but it succeeded", badPrice)
+		}
+	}
+}
+

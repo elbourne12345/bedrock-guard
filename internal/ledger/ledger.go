@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -58,17 +59,19 @@ func (r *Rejection) Error() string {
 }
 
 type ScopeStatus struct {
-	Scope            string  `json:"scope"`
-	HourBucket       string  `json:"hourBucket"`
-	HourlySpentUSD   float64 `json:"hourlySpentUsd"`
-	HourlyLimitUSD   float64 `json:"hourlyLimitUsd"`
-	DayBucket        string  `json:"dayBucket"`
-	DailySpentUSD    float64 `json:"dailySpentUsd"`
-	DailyLimitUSD    float64 `json:"dailyLimitUsd"`
-	InFlightUSD      float64 `json:"inFlightUsd"`
-	TotalSpentUSD    float64 `json:"totalSpentUsd"`
-	CacheSavedUSD    float64 `json:"cacheSavedUsd"`
-	RejectedRequests int64   `json:"rejectedRequests"`
+	Scope                string  `json:"scope"`
+	HourBucket           string  `json:"hourBucket"`
+	HourlySpentUSD       float64 `json:"hourlySpentUsd"`
+	HourlyLimitUSD       float64 `json:"hourlyLimitUsd"`
+	DayBucket            string  `json:"dayBucket"`
+	DailySpentUSD        float64 `json:"dailySpentUsd"`
+	DailyLimitUSD        float64 `json:"dailyLimitUsd"`
+	InFlightUSD          float64 `json:"inFlightUsd"`
+	TotalSpentUSD        float64 `json:"totalSpentUsd"`
+	CacheSavedUSD        float64 `json:"cacheSavedUsd"`
+	RejectedRequests     int64   `json:"rejectedRequests"`
+	PendingAdjustmentUSD float64 `json:"pendingAdjustmentUsd,omitempty"`
+	SyncError            string  `json:"syncError,omitempty"`
 }
 
 type Ticket struct {
@@ -83,19 +86,35 @@ type Ticket struct {
 }
 
 // Commit settles the reservation with exact observed micro-USD cost and optional prompt-cache savings.
-func (t *Ticket) Commit(actualMicros, cacheSavedMicros int64) {
-	if t == nil || !t.settled.CompareAndSwap(false, true) {
-		return
+// It is idempotent: the first call records the settlement adjustment once; if a DynamoDB settlement
+// write fails transiently, the failed per-window adjustment is preserved and retried on repeat Commit,
+// FlushNow, background sync, pre-Reserve, or Close, returning any still-unresolved sync error.
+func (t *Ticket) Commit(actualMicros, cacheSavedMicros int64) error {
+	if t == nil || t.ledger == nil {
+		return nil
+	}
+	if !t.settled.CompareAndSwap(false, true) {
+		if t.strictDynamo && t.ledger.ddbClient != nil {
+			t.ledger.mu.Lock()
+			needsRetry := len(t.ledger.pendingStrict) > 0 || len(t.ledger.keySyncErrs) > 0 || t.ledger.lastSyncErr != nil
+			t.ledger.mu.Unlock()
+			if needsRetry {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				return t.ledger.flushStrictPending(ctx)
+			}
+		}
+		return nil
 	}
 	if actualMicros < 0 {
 		actualMicros = 0
 	}
-	t.ledger.settle(t, actualMicros, cacheSavedMicros)
+	return t.ledger.settle(t, actualMicros, cacheSavedMicros)
 }
 
 // Rollback releases the entire pre-flight reservation when an upstream call fails without consuming tokens.
-func (t *Ticket) Rollback() {
-	t.Commit(0, 0)
+func (t *Ticket) Rollback() error {
+	return t.Commit(0, 0)
 }
 
 type sessionEntry struct {
@@ -105,6 +124,7 @@ type sessionEntry struct {
 
 type MemoryLedger struct {
 	mu            sync.Mutex
+	flushMu       sync.Mutex // Serializes DynamoDB flush/recovery passes so concurrent callers never double-apply or observe half-flushed state
 	nowFn         func() time.Time
 	scopeLimits   map[string]Limits
 	hourly        map[string]int64 // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
@@ -119,6 +139,10 @@ type MemoryLedger struct {
 	remoteSynced  map[string]int64 // Latest authoritative DynamoDB balance observed in async mode
 	trackedKeys   map[string]bool  // Active keys polled in async mode so delayed refunds propagate to idle replicas
 	seededKeys    map[string]bool  // Keys that have completed initial remote balance seed
+
+	pendingStrict map[string]int64 // Failed per-key adjustments in strict DynamoDB mode preserved for idempotent retry
+	keySyncErrs   map[string]error // Unresolved per-key DynamoDB sync errors
+	lastSyncErr   error            // Most recent unresolved DynamoDB sync error across any key
 
 	ddbClient DynamoAPI
 	ddbTable  string
@@ -153,24 +177,78 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		remoteSynced:  make(map[string]int64),
 		trackedKeys:   make(map[string]bool),
 		seededKeys:    make(map[string]bool),
+		pendingStrict: make(map[string]int64),
+		keySyncErrs:   make(map[string]error),
 		stopCh:        make(chan struct{}),
 	}
 }
 
 // NewWithDynamo constructs a ledger backed by a custom or mock DynamoAPI implementation.
 func NewWithDynamo(cfg config.Config, ddb DynamoAPI, nowFn func() time.Time) *MemoryLedger {
-	m := NewMemory(cfg, nowFn)
+	m := NewMemory(cfg, ddbNowOrDefault(nowFn))
 	if ddb == nil {
 		return m
 	}
 	m.ddbClient = ddb
 	m.ddbTable = cfg.State.Table
 	m.ddbStrict = cfg.State.FlushIntervalMS <= 0
-	if !m.ddbStrict {
-		interval := time.Duration(cfg.State.FlushIntervalMS) * time.Millisecond
-		go m.backgroundFlushLoop(interval)
+
+	// Seed existing hourly/daily balances for configured scopes so a restarted replica immediately
+	// reflects shared DynamoDB spend in Snapshot() before any new traffic arrives.
+	seedCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	m.seedConfiguredScopes(seedCtx)
+	cancel()
+
+	interval := time.Duration(cfg.State.FlushIntervalMS) * time.Millisecond
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
 	}
+	go m.backgroundFlushLoop(interval)
 	return m
+}
+
+func ddbNowOrDefault(nowFn func() time.Time) func() time.Time {
+	if nowFn != nil {
+		return nowFn
+	}
+	return func() time.Time { return time.Now().UTC() }
+}
+
+func (m *MemoryLedger) seedConfiguredScopes(ctx context.Context) {
+	if m.ddbClient == nil {
+		return
+	}
+	now := m.nowFn().UTC()
+	hourBucket := now.Format("2006-01-02T15")
+	dayBucket := now.Format("2006-01-02")
+
+	m.mu.Lock()
+	scopes := make([]string, 0, len(m.scopeLimits))
+	for s := range m.scopeLimits {
+		scopes = append(scopes, s)
+	}
+	m.mu.Unlock()
+
+	for _, scope := range scopes {
+		hKey := scope + "|h|" + hourBucket
+		dKey := scope + "|d|" + dayBucket
+		if m.ddbStrict {
+			if hv, ok, err := m.getDynamoBalance(ctx, hKey); err == nil && ok {
+				m.updateStrictMirror(hKey, maxZero(hv))
+			}
+			if dv, ok, err := m.getDynamoBalance(ctx, dKey); err == nil && ok {
+				m.updateStrictMirror(dKey, maxZero(dv))
+			}
+		} else {
+			m.mu.Lock()
+			m.trackedKeys[hKey] = true
+			m.trackedKeys[dKey] = true
+			m.seededKeys[hKey] = true
+			m.seededKeys[dKey] = true
+			m.mu.Unlock()
+			m.refreshRemoteKeys(ctx, []string{hKey, dKey})
+		}
+	}
 }
 
 func New(ctx context.Context, cfg config.Config, nowFn func() time.Time) (*MemoryLedger, error) {
@@ -194,18 +272,42 @@ func (m *MemoryLedger) Close() {
 	default:
 		close(m.stopCh)
 	}
-	if m.ddbClient != nil && !m.ddbStrict {
+	if m.ddbClient != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		m.flushPendingToDynamo(ctx)
+		_ = m.FlushNow(ctx)
 	}
 }
 
-// FlushNow forces an immediate synchronous flush and remote balance refresh in async DynamoDB mode.
-func (m *MemoryLedger) FlushNow(ctx context.Context) {
-	if m.ddbClient != nil && !m.ddbStrict {
-		m.flushPendingToDynamo(ctx)
+// Err returns any currently unresolved DynamoDB settlement or flush synchronization error, or nil when all shared balances have converged.
+func (m *MemoryLedger) Err() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.keySyncErrs) == 0 {
+		return m.lastSyncErr
 	}
+	keys := make([]string, 0, len(m.keySyncErrs))
+	for k := range m.keySyncErrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	errs := make([]error, 0, len(keys))
+	for _, k := range keys {
+		errs = append(errs, fmt.Errorf("%s: %w", k, m.keySyncErrs[k]))
+	}
+	return errors.Join(errs...)
+}
+
+// FlushNow forces an immediate synchronous flush of any pending adjustments (in both strict and async DynamoDB modes),
+// returning nil once all pending deltas have been confirmed by DynamoDB or an error if any write remains unresolved.
+func (m *MemoryLedger) FlushNow(ctx context.Context) error {
+	if m.ddbClient == nil {
+		return nil
+	}
+	if m.ddbStrict {
+		return m.flushStrictPending(ctx)
+	}
+	return m.flushPendingToDynamo(ctx)
 }
 
 func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket, *Rejection) {
@@ -229,7 +331,13 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	if m.ddbClient != nil && m.ddbStrict {
 		m.mu.Lock()
 		m.scopeLimits[req.Scope] = req.Limits
+		hasPendingStrict := len(m.pendingStrict) > 0
 		m.mu.Unlock()
+
+		// Best-effort drain of any previously failed settlement adjustments before evaluating new strict limits.
+		if hasPendingStrict {
+			_ = m.flushStrictPending(ctx)
+		}
 
 		rej := m.strictDynamoReserve(ctx, req, reserve, hKey, dKey, sKey, now)
 		if rej != nil {
@@ -460,50 +568,36 @@ func (m *MemoryLedger) addLocalSessionLocked(sKey string, reserve int64, now tim
 	se.updatedAt = now
 }
 
-func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) {
+func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) error {
 	delta := actualMicros - t.reservedMicros
 
 	if t.strictDynamo && m.ddbClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		ttl := m.nowFn().UTC().Add(7 * 24 * time.Hour).Unix()
-
-		var hNew, dNew int64
-		var hUpdated, dUpdated bool
-		if delta != 0 {
-			if v, err := m.addDynamoDelta(ctx, t.hourKey, delta, ttl); err == nil {
-				hNew = maxZero(v)
-				hUpdated = true
-			}
-			if v, err := m.addDynamoDelta(ctx, t.dayKey, delta, ttl); err == nil {
-				dNew = maxZero(v)
-				dUpdated = true
-			}
-			if t.sessionKey != "" {
-				_, _ = m.addDynamoDelta(ctx, t.sessionKey, delta, ttl)
-			}
-		}
-
 		m.mu.Lock()
 		m.inFlight[t.scope] = maxZero(m.inFlight[t.scope] - t.reservedMicros)
-		if hUpdated {
-			m.hourly[t.hourKey] = hNew
-		} else if delta != 0 {
-			m.hourly[t.hourKey] = maxZero(m.hourly[t.hourKey] + delta)
-		}
-		if dUpdated {
-			m.daily[t.dayKey] = dNew
-		} else if delta != 0 {
-			m.daily[t.dayKey] = maxZero(m.daily[t.dayKey] + delta)
-		}
 		if actualMicros > 0 {
 			m.totalSpent[t.scope] += actualMicros
 		}
 		if cacheSavedMicros > 0 {
 			m.cacheSaved[t.scope] += cacheSavedMicros
 		}
+		if delta != 0 {
+			m.queueStrictDeltaLocked(t.hourKey, delta)
+			m.queueStrictDeltaLocked(t.dayKey, delta)
+			if t.sessionKey != "" {
+				m.queueStrictDeltaLocked(t.sessionKey, delta)
+			}
+			m.hourly[t.hourKey] = maxZero(m.hourly[t.hourKey] + delta)
+			m.daily[t.dayKey] = maxZero(m.daily[t.dayKey] + delta)
+		}
+		hasPending := len(m.pendingStrict) > 0
 		m.mu.Unlock()
-		return
+
+		if delta == 0 && !hasPending {
+			return m.Err()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return m.flushStrictPending(ctx)
 	}
 
 	m.mu.Lock()
@@ -535,6 +629,80 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) {
 		m.cacheSaved[t.scope] += cacheSavedMicros
 	}
 	m.mu.Unlock()
+	return nil
+}
+
+func (m *MemoryLedger) queueStrictDeltaLocked(pk string, delta int64) {
+	if delta == 0 {
+		return
+	}
+	next := m.pendingStrict[pk] + delta
+	if next == 0 {
+		delete(m.pendingStrict, pk)
+		delete(m.keySyncErrs, pk)
+	} else {
+		m.pendingStrict[pk] = next
+	}
+}
+
+// flushStrictPending drains all queued strict-mode adjustments to DynamoDB one key at a time under flushMu.
+// Keys whose UpdateItem succeeds are removed permanently; keys that fail are re-queued atomically so
+// subsequent FlushNow / repeat Commit / background retries apply each failed adjustment exactly once.
+func (m *MemoryLedger) flushStrictPending(ctx context.Context) error {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+
+	m.mu.Lock()
+	if len(m.pendingStrict) == 0 {
+		m.lastSyncErr = nil
+		m.mu.Unlock()
+		return nil
+	}
+	keys := make([]string, 0, len(m.pendingStrict))
+	batch := make(map[string]int64, len(m.pendingStrict))
+	for pk, d := range m.pendingStrict {
+		if d == 0 {
+			delete(m.pendingStrict, pk)
+			delete(m.keySyncErrs, pk)
+			continue
+		}
+		keys = append(keys, pk)
+		batch[pk] = d
+	}
+	m.pendingStrict = make(map[string]int64)
+	m.mu.Unlock()
+
+	sort.Strings(keys)
+	ttl := m.nowFn().UTC().Add(7 * 24 * time.Hour).Unix()
+	var errs []error
+
+	for _, pk := range keys {
+		delta := batch[pk]
+		newVal, err := m.addDynamoDelta(ctx, pk, delta, ttl)
+		m.mu.Lock()
+		if err != nil {
+			m.queueStrictDeltaLocked(pk, delta)
+			m.keySyncErrs[pk] = err
+			m.lastSyncErr = err
+			errs = append(errs, fmt.Errorf("%s: %w", pk, err))
+			m.mu.Unlock()
+			continue
+		}
+		delete(m.keySyncErrs, pk)
+		// Reconcile local mirror with authoritative DynamoDB value plus any brand-new strict delta queued concurrently.
+		effective := maxZero(newVal + m.pendingStrict[pk])
+		if stringsContainsWindow(pk, "|h|") {
+			m.hourly[pk] = effective
+		} else if stringsContainsWindow(pk, "|d|") {
+			m.daily[pk] = effective
+		}
+		if len(m.pendingStrict) == 0 && len(m.keySyncErrs) == 0 {
+			m.lastSyncErr = nil
+		}
+		m.mu.Unlock()
+	}
+
+	return errors.Join(errs...)
 }
 
 func (m *MemoryLedger) Snapshot() []ScopeStatus {
@@ -556,18 +724,35 @@ func (m *MemoryLedger) Snapshot() []ScopeStatus {
 			hSpent = m.hourly[hKey]
 			dSpent = m.daily[dKey]
 		}
+		var pendingMicros int64
+		var syncErrMsg string
+		if m.ddbStrict {
+			pendingMicros = m.pendingStrict[hKey]
+			if pendingMicros == 0 {
+				pendingMicros = m.pendingStrict[dKey]
+			}
+			if e := m.keySyncErrs[hKey]; e != nil {
+				syncErrMsg = e.Error()
+			} else if e := m.keySyncErrs[dKey]; e != nil {
+				syncErrMsg = e.Error()
+			}
+		} else if m.lastSyncErr != nil {
+			syncErrMsg = m.lastSyncErr.Error()
+		}
 		out = append(out, ScopeStatus{
-			Scope:            scope,
-			HourBucket:       hourBucket,
-			HourlySpentUSD:   float64(hSpent) / float64(catalog.MicrosPerUSD),
-			HourlyLimitUSD:   float64(lim.HourlyMicros) / float64(catalog.MicrosPerUSD),
-			DayBucket:        dayBucket,
-			DailySpentUSD:    float64(dSpent) / float64(catalog.MicrosPerUSD),
-			DailyLimitUSD:    float64(lim.DailyMicros) / float64(catalog.MicrosPerUSD),
-			InFlightUSD:      float64(m.inFlight[scope]) / float64(catalog.MicrosPerUSD),
-			TotalSpentUSD:    float64(m.totalSpent[scope]) / float64(catalog.MicrosPerUSD),
-			CacheSavedUSD:    float64(m.cacheSaved[scope]) / float64(catalog.MicrosPerUSD),
-			RejectedRequests: m.rejected[scope],
+			Scope:                scope,
+			HourBucket:           hourBucket,
+			HourlySpentUSD:       float64(hSpent) / float64(catalog.MicrosPerUSD),
+			HourlyLimitUSD:       float64(lim.HourlyMicros) / float64(catalog.MicrosPerUSD),
+			DayBucket:            dayBucket,
+			DailySpentUSD:        float64(dSpent) / float64(catalog.MicrosPerUSD),
+			DailyLimitUSD:        float64(lim.DailyMicros) / float64(catalog.MicrosPerUSD),
+			InFlightUSD:          float64(m.inFlight[scope]) / float64(catalog.MicrosPerUSD),
+			TotalSpentUSD:        float64(m.totalSpent[scope]) / float64(catalog.MicrosPerUSD),
+			CacheSavedUSD:        float64(m.cacheSaved[scope]) / float64(catalog.MicrosPerUSD),
+			RejectedRequests:     m.rejected[scope],
+			PendingAdjustmentUSD: float64(pendingMicros) / float64(catalog.MicrosPerUSD),
+			SyncError:            syncErrMsg,
 		})
 	}
 	return out
@@ -591,13 +776,25 @@ func (m *MemoryLedger) backgroundFlushLoop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			m.flushPendingToDynamo(ctx)
+			if m.ddbStrict {
+				m.mu.Lock()
+				hasPending := len(m.pendingStrict) > 0
+				m.mu.Unlock()
+				if hasPending {
+					_ = m.flushStrictPending(ctx)
+				}
+			} else {
+				_ = m.flushPendingToDynamo(ctx)
+			}
 			cancel()
 		}
 	}
 }
 
-func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) {
+func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+
 	now := m.nowFn().UTC()
 	hourSuffix := "|h|" + now.Format("2006-01-02T15")
 	daySuffix := "|d|" + now.Format("2006-01-02")
@@ -625,6 +822,7 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) {
 	m.mu.Unlock()
 
 	ttl := now.Add(7 * 24 * time.Hour).Unix()
+	var errs []error
 	for pk, delta := range batch {
 		globalVal, err := m.addDynamoDelta(ctx, pk, delta, ttl)
 		m.mu.Lock()
@@ -634,17 +832,25 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) {
 		}
 		if err != nil {
 			m.pendingDelta[pk] += delta
+			m.keySyncErrs[pk] = err
+			m.lastSyncErr = err
+			errs = append(errs, fmt.Errorf("%s: %w", pk, err))
 			m.mu.Unlock()
 			continue
 		}
+		delete(m.keySyncErrs, pk)
 		m.remoteSynced[pk] = maxZero(globalVal)
 		m.syncLocalMirrorLocked(pk)
+		if len(m.keySyncErrs) == 0 {
+			m.lastSyncErr = nil
+		}
 		m.mu.Unlock()
 	}
 
 	if len(pollKeys) > 0 {
 		m.refreshRemoteKeys(ctx, pollKeys)
 	}
+	return errors.Join(errs...)
 }
 
 func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) {
@@ -674,46 +880,56 @@ func (m *MemoryLedger) syncLocalMirrorLocked(pk string) {
 }
 
 type strictWindowSpec struct {
-	window string
-	pk     string
-	limit  int64
-	retry  int
+	window     string
+	pk         string
+	limit      int64
+	pendingPos int64
+	retry      int
 }
 
 func (m *MemoryLedger) strictDynamoReserve(ctx context.Context, req ReserveRequest, reserve int64, hKey, dKey, sKey string, now time.Time) *Rejection {
 	ttl := now.Add(7 * 24 * time.Hour).Unix()
 
-	// Fast pre-check if a single request's estimated cost exceeds any configured window limit:
-	// reject without writing anything to DynamoDB so shared balances stay completely untouched.
-	if req.Limits.HourlyMicros > 0 && reserve > req.Limits.HourlyMicros {
+	// Account for any positive unapplied local surcharge on this replica so an outage during a
+	// surcharge Commit cannot let subsequent reservations exceed the cap before the surcharge flushes.
+	m.mu.Lock()
+	hPendingPos := maxZero(m.pendingStrict[hKey])
+	dPendingPos := maxZero(m.pendingStrict[dKey])
+	sPendingPos := int64(0)
+	if sKey != "" {
+		sPendingPos = maxZero(m.pendingStrict[sKey])
+	}
+	m.mu.Unlock()
+
+	if req.Limits.HourlyMicros > 0 && reserve+hPendingPos > req.Limits.HourlyMicros {
 		cur, _, _ := m.getDynamoBalance(ctx, hKey)
 		return &Rejection{
 			Scope:          req.Scope,
 			Window:         "hourly",
 			LimitMicros:    req.Limits.HourlyMicros,
-			CurrentMicros:  maxZero(cur),
+			CurrentMicros:  maxZero(cur + hPendingPos),
 			ReservedMicros: reserve,
 			RetryAfterSec:  hourlyRetryAfter(now),
 		}
 	}
-	if req.Limits.DailyMicros > 0 && reserve > req.Limits.DailyMicros {
+	if req.Limits.DailyMicros > 0 && reserve+dPendingPos > req.Limits.DailyMicros {
 		cur, _, _ := m.getDynamoBalance(ctx, dKey)
 		return &Rejection{
 			Scope:          req.Scope,
 			Window:         "daily",
 			LimitMicros:    req.Limits.DailyMicros,
-			CurrentMicros:  maxZero(cur),
+			CurrentMicros:  maxZero(cur + dPendingPos),
 			ReservedMicros: reserve,
 			RetryAfterSec:  dailyRetryAfter(now),
 		}
 	}
-	if sKey != "" && req.Limits.SessionMicros > 0 && reserve > req.Limits.SessionMicros {
+	if sKey != "" && req.Limits.SessionMicros > 0 && reserve+sPendingPos > req.Limits.SessionMicros {
 		cur, _, _ := m.getDynamoBalance(ctx, sKey)
 		return &Rejection{
 			Scope:          req.Scope,
 			Window:         "session",
 			LimitMicros:    req.Limits.SessionMicros,
-			CurrentMicros:  maxZero(cur),
+			CurrentMicros:  maxZero(cur + sPendingPos),
 			ReservedMicros: reserve,
 			RetryAfterSec:  3600,
 		}
@@ -723,18 +939,18 @@ func (m *MemoryLedger) strictDynamoReserve(ctx context.Context, req ReserveReque
 	var unlimited []string
 
 	if req.Limits.HourlyMicros > 0 {
-		limited = append(limited, strictWindowSpec{window: "hourly", pk: hKey, limit: req.Limits.HourlyMicros, retry: hourlyRetryAfter(now)})
+		limited = append(limited, strictWindowSpec{window: "hourly", pk: hKey, limit: req.Limits.HourlyMicros, pendingPos: hPendingPos, retry: hourlyRetryAfter(now)})
 	} else {
 		unlimited = append(unlimited, hKey)
 	}
 	if req.Limits.DailyMicros > 0 {
-		limited = append(limited, strictWindowSpec{window: "daily", pk: dKey, limit: req.Limits.DailyMicros, retry: dailyRetryAfter(now)})
+		limited = append(limited, strictWindowSpec{window: "daily", pk: dKey, limit: req.Limits.DailyMicros, pendingPos: dPendingPos, retry: dailyRetryAfter(now)})
 	} else {
 		unlimited = append(unlimited, dKey)
 	}
 	if sKey != "" {
 		if req.Limits.SessionMicros > 0 {
-			limited = append(limited, strictWindowSpec{window: "session", pk: sKey, limit: req.Limits.SessionMicros, retry: 3600})
+			limited = append(limited, strictWindowSpec{window: "session", pk: sKey, limit: req.Limits.SessionMicros, pendingPos: sPendingPos, retry: 3600})
 		} else {
 			unlimited = append(unlimited, sKey)
 		}
@@ -748,8 +964,9 @@ func (m *MemoryLedger) strictDynamoReserve(ctx context.Context, req ReserveReque
 
 	// Phase 1: Conditionally reserve ONLY across limited windows first.
 	// If window K rejects, windows K..N were never incremented in DynamoDB, and we roll back ONLY 0..K-1.
+	// If a rollback write itself fails transiently, preserve the negative rollback delta in pendingStrict for recovery.
 	for _, spec := range limited {
-		maxPrior := spec.limit - reserve
+		maxPrior := spec.limit - spec.pendingPos - reserve
 		ok, newVal, curVal := m.conditionalDynamoAdd(ctx, spec.pk, reserve, maxPrior, ttl)
 		if !ok {
 			if len(applied) > 0 && reserve != 0 {
@@ -757,6 +974,12 @@ func (m *MemoryLedger) strictDynamoReserve(ctx context.Context, req ReserveReque
 				for _, prev := range applied {
 					if v, err := m.addDynamoDelta(rbCtx, prev.pk, -reserve, ttl); err == nil {
 						m.updateStrictMirror(prev.pk, maxZero(v))
+					} else {
+						m.mu.Lock()
+						m.queueStrictDeltaLocked(prev.pk, -reserve)
+						m.keySyncErrs[prev.pk] = err
+						m.lastSyncErr = err
+						m.mu.Unlock()
 					}
 				}
 				cancel()
@@ -766,7 +989,7 @@ func (m *MemoryLedger) strictDynamoReserve(ctx context.Context, req ReserveReque
 				Scope:          req.Scope,
 				Window:         spec.window,
 				LimitMicros:    spec.limit,
-				CurrentMicros:  maxZero(curVal),
+				CurrentMicros:  maxZero(curVal + spec.pendingPos),
 				ReservedMicros: reserve,
 				RetryAfterSec:  spec.retry,
 			}
@@ -775,10 +998,17 @@ func (m *MemoryLedger) strictDynamoReserve(ctx context.Context, req ReserveReque
 	}
 
 	// Phase 2: All limited windows succeeded; record spend in any unlimited tracking windows.
+	// If an unlimited tracking write fails transiently, queue it in pendingStrict for recovery.
 	for _, pk := range unlimited {
 		if reserve != 0 {
 			if v, err := m.addDynamoDelta(ctx, pk, reserve, ttl); err == nil {
 				m.updateStrictMirror(pk, maxZero(v))
+			} else {
+				m.mu.Lock()
+				m.queueStrictDeltaLocked(pk, reserve)
+				m.keySyncErrs[pk] = err
+				m.lastSyncErr = err
+				m.mu.Unlock()
 			}
 		}
 	}
@@ -790,10 +1020,11 @@ func (m *MemoryLedger) strictDynamoReserve(ctx context.Context, req ReserveReque
 
 func (m *MemoryLedger) updateStrictMirror(pk string, val int64) {
 	m.mu.Lock()
+	eff := maxZero(val + m.pendingStrict[pk])
 	if stringsContainsWindow(pk, "|h|") {
-		m.hourly[pk] = val
+		m.hourly[pk] = eff
 	} else if stringsContainsWindow(pk, "|d|") {
-		m.daily[pk] = val
+		m.daily[pk] = eff
 	}
 	m.mu.Unlock()
 }

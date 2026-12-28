@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -126,6 +126,9 @@ func Load(path string) (Config, error) {
 			dec := yaml.NewDecoder(bytes.NewReader(raw))
 			dec.KnownFields(true)
 			if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+				return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+			}
+			if err := validateYAMLBudgetLiterals(raw); err != nil {
 				return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 			}
 			if len(cfg.ResidencyRings) == 0 {
@@ -486,17 +489,69 @@ func validateModelRewrite(rule string) error {
 	return fmt.Errorf("unsupported model_rewrite %q", rule)
 }
 
+// validateYAMLBudgetLiterals inspects raw YAML numeric literals under scopes.*.{hourly_usd,daily_usd,session_usd}
+// before IEEE-754 float64 rounding can mask a 1-micro overflow near math.MaxInt64 (e.g., 9223372036854.775808).
+func validateYAMLBudgetLiterals(raw []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil || len(doc.Content) == 0 {
+		return nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "scopes" || root.Content[i+1].Kind != yaml.MappingNode {
+			continue
+		}
+		scopesNode := root.Content[i+1]
+		for j := 0; j+1 < len(scopesNode.Content); j += 2 {
+			scopeName := scopesNode.Content[j].Value
+			scNode := scopesNode.Content[j+1]
+			if scNode.Kind != yaml.MappingNode {
+				continue
+			}
+			for k := 0; k+1 < len(scNode.Content); k += 2 {
+				field := scNode.Content[k].Value
+				valNode := scNode.Content[k+1]
+				if (field == "hourly_usd" || field == "daily_usd" || field == "session_usd") && valNode.Kind == yaml.ScalarNode {
+					cleaned := strings.ReplaceAll(strings.TrimSpace(valNode.Value), "_", "")
+					if _, err := parseNonNegFiniteFloat(cleaned); err != nil {
+						return fmt.Errorf("scope %q: %s %w", scopeName, field, err)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func validateNonNegFiniteUSD(field string, v float64) error {
-	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
-		return fmt.Errorf("%s must be a finite non-negative number", field)
+	if err := catalog.ValidateUSDFloat(v); err != nil {
+		return fmt.Errorf("%s %w", field, err)
 	}
 	return nil
 }
 
 func parseNonNegFiniteFloat(s string) (float64, error) {
+	s = strings.TrimSpace(s)
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
-		return 0, fmt.Errorf("invalid non-negative float %q", s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid non-negative USD amount %q", s)
+	}
+	if err := catalog.ValidateUSDFloat(f); err != nil {
+		return 0, fmt.Errorf("invalid USD amount %q: %w", s, err)
+	}
+	// Also validate exact string decimal via big.Rat so precision beyond 53-bit float64 near MaxInt64 cannot slip past.
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || r.Sign() < 0 {
+		return 0, fmt.Errorf("invalid non-negative USD amount %q", s)
+	}
+	scaled := new(big.Rat).Mul(r, big.NewRat(catalog.MicrosPerUSD, 1))
+	scaled.Add(scaled, big.NewRat(1, 2))
+	q := new(big.Int).Quo(scaled.Num(), scaled.Denom())
+	if !q.IsInt64() {
+		return 0, fmt.Errorf("USD amount %q exceeds maximum representable micro-USD", s)
 	}
 	return f, nil
 }

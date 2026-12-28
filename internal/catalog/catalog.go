@@ -4,7 +4,9 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
+	"math/bits"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -234,14 +236,39 @@ func parseUSDToMicros(val string) (int64, error) {
 		return 0, fmt.Errorf("negative price %q", val)
 	}
 	scaled := new(big.Rat).Mul(r, big.NewRat(MicrosPerUSD, 1))
-	// Round up half/fractional micro-USD conservatively.
+	// Round up half/fractional micro-USD conservatively, then verify the rounded integer fits signed int64.
 	num := scaled.Num()
 	den := scaled.Denom()
 	q, rem := new(big.Int).QuoRem(num, den, new(big.Int))
 	if rem.Sign() > 0 {
 		q.Add(q, big.NewInt(1))
 	}
+	if !q.IsInt64() {
+		return 0, fmt.Errorf("price %q exceeds maximum representable micro-USD (%d)", val, int64(math.MaxInt64))
+	}
 	return q.Int64(), nil
+}
+
+// ValidateUSDFloat verifies a float64 USD budget is finite, non-negative, and fits within signed int64 micro-USD after rounding.
+func ValidateUSDFloat(usd float64) error {
+	if math.IsNaN(usd) || math.IsInf(usd, 0) || usd < 0 {
+		return fmt.Errorf("must be a finite non-negative USD amount")
+	}
+	if usd == 0 {
+		return nil
+	}
+	// Exact check in arbitrary precision: floor(usd * 1_000_000 + 0.5) <= math.MaxInt64.
+	r := new(big.Rat).SetFloat64(usd)
+	if r == nil {
+		return fmt.Errorf("must be a finite non-negative USD amount")
+	}
+	scaled := new(big.Rat).Mul(r, big.NewRat(MicrosPerUSD, 1))
+	scaled.Add(scaled, big.NewRat(1, 2))
+	q := new(big.Int).Quo(scaled.Num(), scaled.Denom())
+	if !q.IsInt64() {
+		return fmt.Errorf("USD amount %g exceeds maximum representable micro-USD", usd)
+	}
+	return nil
 }
 
 func parsePricing(p PricingRaw) (RateMicros, error) {
@@ -352,11 +379,50 @@ func RewriteModelID(modelID, rule string) string {
 	return modelID
 }
 
-func ceilDivMillion(product int64) int64 {
-	if product <= 0 {
+// mulCeilDivMillion128 computes ceil((tokens * rateMicrosPerM) / 1,000,000) using exact 128-bit arithmetic,
+// saturating at math.MaxInt64 so extreme prices or token counts can never overflow int64.
+func mulCeilDivMillion128(tokens, rateMicrosPerM int64) int64 {
+	if tokens <= 0 || rateMicrosPerM <= 0 {
 		return 0
 	}
-	return (product + 999_999) / 1_000_000
+	const million = uint64(1_000_000)
+	hi, lo := bits.Mul64(uint64(tokens), uint64(rateMicrosPerM))
+	lo, carry := bits.Add64(lo, million-1, 0)
+	hi += carry
+	if hi >= million {
+		return math.MaxInt64
+	}
+	quo, _ := bits.Div64(hi, lo, million)
+	if quo > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(quo)
+}
+
+func mulFloorDivMillion128(tokens, rateMicrosPerM int64) int64 {
+	if tokens <= 0 || rateMicrosPerM <= 0 {
+		return 0
+	}
+	const million = uint64(1_000_000)
+	hi, lo := bits.Mul64(uint64(tokens), uint64(rateMicrosPerM))
+	if hi >= million {
+		return math.MaxInt64
+	}
+	quo, _ := bits.Div64(hi, lo, million)
+	if quo > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(quo)
+}
+
+func satAddInt64(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 // CostMicros computes exact integer micro-USD for a given model and token usage, rounding fractional micro-USD up.
@@ -365,16 +431,16 @@ func (c *Catalog) CostMicros(modelID string, u Usage) int64 {
 	r := entry.Rate
 	var total int64
 	if u.InputTokens > 0 {
-		total += ceilDivMillion(u.InputTokens * r.InputMicrosPerM)
+		total = satAddInt64(total, mulCeilDivMillion128(u.InputTokens, r.InputMicrosPerM))
 	}
 	if u.OutputTokens > 0 {
-		total += ceilDivMillion(u.OutputTokens * r.OutputMicrosPerM)
+		total = satAddInt64(total, mulCeilDivMillion128(u.OutputTokens, r.OutputMicrosPerM))
 	}
 	if u.CacheReadInputTokens > 0 {
-		total += ceilDivMillion(u.CacheReadInputTokens * r.CacheReadMicrosPerM)
+		total = satAddInt64(total, mulCeilDivMillion128(u.CacheReadInputTokens, r.CacheReadMicrosPerM))
 	}
 	if u.CacheWriteInputTokens > 0 {
-		total += ceilDivMillion(u.CacheWriteInputTokens * r.CacheWriteMicrosPerM)
+		total = satAddInt64(total, mulCeilDivMillion128(u.CacheWriteInputTokens, r.CacheWriteMicrosPerM))
 	}
 	return total
 }
@@ -386,27 +452,44 @@ func (c *Catalog) CacheSavingsMicros(modelID string, u Usage) int64 {
 	}
 	entry, _ := c.Lookup(modelID)
 	r := entry.Rate
-	diff := r.InputMicrosPerM - r.CacheReadMicrosPerM
-	if diff <= 0 {
+	if r.InputMicrosPerM <= r.CacheReadMicrosPerM {
 		return 0
 	}
-	return (u.CacheReadInputTokens * diff) / 1_000_000
+	diff := r.InputMicrosPerM - r.CacheReadMicrosPerM
+	return mulFloorDivMillion128(u.CacheReadInputTokens, diff)
 }
 
-// USDToMicros converts a float USD limit (from config/env) into integer micro-USD.
+// USDToMicros converts a float USD limit (from config/env) into integer micro-USD, saturating at math.MaxInt64.
 func USDToMicros(usd float64) int64 {
-	if usd <= 0 {
+	if math.IsNaN(usd) || usd <= 0 {
 		return 0
 	}
-	return int64(usd*float64(MicrosPerUSD) + 0.5)
+	if math.IsInf(usd, 1) {
+		return math.MaxInt64
+	}
+	r := new(big.Rat).SetFloat64(usd)
+	if r == nil {
+		return 0
+	}
+	scaled := new(big.Rat).Mul(r, big.NewRat(MicrosPerUSD, 1))
+	scaled.Add(scaled, big.NewRat(1, 2))
+	q := new(big.Int).Quo(scaled.Num(), scaled.Denom())
+	if !q.IsInt64() {
+		return math.MaxInt64
+	}
+	return q.Int64()
 }
 
 // FormatMicrosUSD formats micro-USD as "$12.3456".
 func FormatMicrosUSD(micros int64) string {
 	neg := ""
 	if micros < 0 {
+		if micros == math.MinInt64 {
+			micros = math.MaxInt64
+		} else {
+			micros = -micros
+		}
 		neg = "-"
-		micros = -micros
 	}
 	whole := micros / MicrosPerUSD
 	frac := micros % MicrosPerUSD

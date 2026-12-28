@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/elbourne12345/bedrock-guard/internal/catalog"
 	"github.com/elbourne12345/bedrock-guard/internal/config"
 )
 
@@ -194,4 +195,42 @@ scopes:
 	if len(loaded.Scopes) != 1 || len(loaded.ResidencyRings) != 1 {
 		t.Fatalf("expected exact 1 scope and 1 ring, got scopes=%d rings=%d", len(loaded.Scopes), len(loaded.ResidencyRings))
 	}
+
+	// Oversized YAML budgets exceeding int64 micro-USD range must be rejected before conversion
+	for name, yamlDoc := range map[string]string{
+		"yaml_daily_1e20":              "scopes:\n  default:\n    daily_usd: 1e20\n",
+		"yaml_daily_next_micro":        "scopes:\n  default:\n    daily_usd: 9223372036854.775808\n",
+		"yaml_daily_half_micro_past":   "scopes:\n  default:\n    daily_usd: 9223372036854.7758075\n",
+		"yaml_hourly_past_int64":       "scopes:\n  default:\n    hourly_usd: 9223372036855\n",
+		"yaml_session_past_int64":      "scopes:\n  default:\n    session_usd: 18446744073710\n",
+		"yaml_daily_pos_inf":           "scopes:\n  default:\n    daily_usd: .inf\n",
+	} {
+		p := writeYAML(name+".yaml", yamlDoc)
+		if _, err := config.Load(p); err == nil {
+			t.Fatalf("%s: expected oversized YAML budget to be rejected", name)
+		}
+	}
+
+	// Maximum representable float64 USD budget (<= MaxInt64 micros) must succeed and convert cleanly to positive int64 micros
+	maxValidPath := writeYAML("max_valid.yaml", "scopes:\n  default:\n    daily_usd: 9223372036854.775390625\n")
+	maxCfg, err := config.Load(maxValidPath)
+	if err != nil {
+		t.Fatalf("expected max valid YAML budget to load, got: %v", err)
+	}
+	if micros := catalog.USDToMicros(maxCfg.Scopes["default"].DailyUSD); micros != 9223372036854775391 {
+		t.Fatalf("expected exact 9223372036854775391 micro-USD without overflow, got %d", micros)
+	}
+
+	// Oversized environment budgets exceeding int64 micro-USD range must also be rejected across all 3 env vars
+	for _, envName := range []string{"BG_BUDGET_HOURLY_USD", "BG_BUDGET_DAILY_USD", "BG_BUDGET_SESSION_USD"} {
+		for _, envVal := range []string{"1e20", "9223372036854.775808", "9223372036854.7758075", "18446744073709.551616"} {
+			t.Run(envName+"_"+envVal, func(t *testing.T) {
+				t.Setenv(envName, envVal)
+				if _, err := config.Load(""); err == nil {
+					t.Fatalf("expected %s=%q to be rejected", envName, envVal)
+				}
+			})
+		}
+	}
 }
+
