@@ -581,3 +581,271 @@ func TestAbruptProcessCrashDuringQuarantineFileReplacement(t *testing.T) {
 		}
 	}
 }
+
+// TestUnreadableQuarantineDefersReplayAndCleanupUntilRepaired verifies that when an overlapping
+// active WAL and .quarantine.json exist after an abrupt post-rename crash, and .quarantine.json
+// becomes unreadable (either corrupted to "{" or obstructed by a directory) while the host clock
+// steps backward 30s inside the <24h replay window (+86,370s):
+//  1. Startup, subsequent FlushNow/import cycles, and Close() issue 0 DynamoDB transactions and
+//     preserve all 3 active WAL entries on disk while surfacing a path/session-free storage error.
+//  2. Restoring the original .quarantine.json (both across restart and live via FlushNow) cleans
+//     the active WAL overlap with 0 DynamoDB replays.
+func TestUnreadableQuarantineDefersReplayAndCleanupUntilRepaired(t *testing.T) {
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	expiredTime := baseTime.Add(86400 * time.Second)
+	skewedRebootTime := baseTime.Add(86370 * time.Second)
+	ctx := context.Background()
+
+	modes := []struct {
+		name    string
+		flushMS int
+	}{
+		{name: "strict", flushMS: 0},
+		{name: "async", flushMS: 60000},
+	}
+	corruptions := []string{"corrupt_brace", "directory_obstruction"}
+	repairs := []string{"restart_repair", "live_flush_repair"}
+
+	for _, mode := range modes {
+		for _, corruption := range corruptions {
+			for _, repairMode := range repairs {
+				t.Run(mode.name+"_"+corruption+"_"+repairMode, func(t *testing.T) {
+					dir := t.TempDir()
+					journalPath := filepath.Join(dir, "ledger.journal.json")
+					qPath := ledger.QuarantineJournalPath(journalPath)
+
+					client, counter := stageExpiredAndOptionalFreshWAL(t, journalPath, mode.flushMS, baseTime, false)
+					runSIGKILLChild(t, "quarantine_after_all_three_renamed", journalPath, mode.flushMS, expiredTime)
+
+					if got := countJournalEntriesOnDisk(t, journalPath); got != 3 {
+						t.Fatalf("expected 3 active WAL entries post-crash, got %d", got)
+					}
+					if got := countJournalEntriesOnDisk(t, qPath); got != 3 {
+						t.Fatalf("expected 3 quarantine entries post-crash, got %d", got)
+					}
+
+					savedQuarantine, err := os.ReadFile(qPath)
+					if err != nil {
+						t.Fatalf("read quarantine backup: %v", err)
+					}
+
+					switch corruption {
+					case "corrupt_brace":
+						if err := os.WriteFile(qPath, []byte("{"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					case "directory_obstruction":
+						if err := os.Remove(qPath); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.MkdirAll(qPath, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					counter.txCalls.Store(0)
+					cfg := config.DefaultConfig()
+					cfg.Scopes["sibling"] = cfg.Scopes["default"]
+					cfg.State.Backend = "dynamodb"
+					cfg.State.Table = "review"
+					cfg.State.JournalPath = journalPath
+					cfg.State.FlushIntervalMS = mode.flushMS
+
+					mBroken := ledger.NewWithDynamo(cfg, client, func() time.Time { return skewedRebootTime })
+					if tx := counter.txCalls.Load(); tx != 0 {
+						_ = mBroken.Close()
+						t.Fatalf("expected 0 DynamoDB transactions on startup with unreadable quarantine, got %d", tx)
+					}
+					for _, row := range mBroken.Snapshot() {
+						if row.SyncError == "" {
+							_ = mBroken.Close()
+							t.Fatalf("expected storage error on scope %s while quarantine unreadable", row.Scope)
+						}
+						if strings.Contains(row.SyncError, dir) || strings.Contains(row.SyncError, "crash-secret-session") {
+							_ = mBroken.Close()
+							t.Fatalf("scope %s leaked path or session in SyncError: %q", row.Scope, row.SyncError)
+						}
+					}
+					if flushErr := mBroken.FlushNow(ctx); flushErr == nil {
+						_ = mBroken.Close()
+						t.Fatalf("expected FlushNow to report unresolved quarantine storage error")
+					} else if strings.Contains(flushErr.Error(), dir) || strings.Contains(flushErr.Error(), "crash-secret-session") {
+						_ = mBroken.Close()
+						t.Fatalf("FlushNow error leaked path or session: %v", flushErr)
+					}
+					if tx := counter.txCalls.Load(); tx != 0 {
+						_ = mBroken.Close()
+						t.Fatalf("expected 0 DynamoDB transactions after FlushNow with unreadable quarantine, got %d", tx)
+					}
+					if got := countJournalEntriesOnDisk(t, journalPath); got != 3 {
+						_ = mBroken.Close()
+						t.Fatalf("expected 3 active WAL entries preserved before close, got %d", got)
+					}
+
+					restoreQuarantine := func() {
+						if corruption == "directory_obstruction" {
+							if err := os.Remove(qPath); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := os.WriteFile(qPath, savedQuarantine, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					if repairMode == "live_flush_repair" {
+						restoreQuarantine()
+						if err := mBroken.FlushNow(ctx); err != nil {
+							_ = mBroken.Close()
+							t.Fatalf("expected clean live FlushNow reconciliation after restoring quarantine file, got %v", err)
+						}
+						if tx := counter.txCalls.Load(); tx != 0 {
+							_ = mBroken.Close()
+							t.Fatalf("expected 0 DynamoDB transactions after live quarantine repair, got %d", tx)
+						}
+						if gotQ := mBroken.QuarantinedAdjustments(); gotQ != 3 {
+							_ = mBroken.Close()
+							t.Fatalf("expected 3 quarantined adjustments after live repair, got %d", gotQ)
+						}
+						_ = mBroken.Close()
+					} else {
+						_ = mBroken.Close()
+						if tx := counter.txCalls.Load(); tx != 0 {
+							t.Fatalf("expected 0 DynamoDB transactions across Close() with unreadable quarantine, got %d", tx)
+						}
+						if got := countJournalEntriesOnDisk(t, journalPath); got != 3 {
+							t.Fatalf("expected all 3 active WAL entries preserved after Close(), got %d", got)
+						}
+
+						restoreQuarantine()
+						mRestored := ledger.NewWithDynamo(cfg, client, func() time.Time { return skewedRebootTime })
+						if tx := counter.txCalls.Load(); tx != 0 {
+							_ = mRestored.Close()
+							t.Fatalf("expected 0 DynamoDB transactions when reopening after restoring quarantine, got %d", tx)
+						}
+						if gotQ := mRestored.QuarantinedAdjustments(); gotQ != 3 {
+							_ = mRestored.Close()
+							t.Fatalf("expected 3 quarantined adjustments after restart repair, got %d", gotQ)
+						}
+						for _, row := range mRestored.Snapshot() {
+							if row.Scope == "default" && !strings.Contains(row.SyncError, "3 unresolved") {
+								_ = mRestored.Close()
+								t.Fatalf("expected default scope to report 3 unresolved entries, got %q", row.SyncError)
+							}
+							if row.Scope == "sibling" && row.SyncError != "" {
+								_ = mRestored.Close()
+								t.Fatalf("expected sibling scope SyncError to clear after repair, got %q", row.SyncError)
+							}
+						}
+						_ = mRestored.Close()
+					}
+
+					if tx := counter.txCalls.Load(); tx != 0 {
+						t.Fatalf("expected 0 total DynamoDB transactions across repair lifecycle, got %d", tx)
+					}
+					if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("expected active WAL overlap to be cleaned after repair, stat err=%v", err)
+					}
+					if got := countJournalEntriesOnDisk(t, qPath); got != 3 {
+						t.Fatalf("expected 3 intact entries in .quarantine.json after repair, got %d", got)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestFailedDirectorySyncPreventsActiveWALDeletionUntilDirSyncSucceeds verifies via fault injection
+// that if parent-directory fsync fails (EIO) during quarantine file replacement, the ledger surfaces
+// a path-free storage error, refuses to unlink the active WAL across repeated flushes and Close()
+// (even though .quarantine.json is already readable in VFS cache), issues 0 DynamoDB replays, and
+// completes active WAL cleanup once directory fsync succeeds.
+func TestFailedDirectorySyncPreventsActiveWALDeletionUntilDirSyncSucceeds(t *testing.T) {
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	expiredTime := baseTime.Add(86400 * time.Second)
+	ctx := context.Background()
+
+	for _, mode := range []struct {
+		name    string
+		flushMS int
+	}{
+		{name: "strict", flushMS: 0},
+		{name: "async", flushMS: 60000},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			dir := t.TempDir()
+			journalPath := filepath.Join(dir, "ledger.journal.json")
+			qPath := ledger.QuarantineJournalPath(journalPath)
+
+			client, counter := stageExpiredAndOptionalFreshWAL(t, journalPath, mode.flushMS, baseTime, false)
+			if got := countJournalEntriesOnDisk(t, journalPath); got != 3 {
+				t.Fatalf("expected 3 staged WAL entries, got %d", got)
+			}
+
+			var failDirSync atomic.Bool
+			failDirSync.Store(true)
+			ledger.SetJournalDirSyncHook(func(targetDir string) error {
+				if targetDir == dir && failDirSync.Load() {
+					return syscall.EIO
+				}
+				return nil
+			})
+			defer ledger.SetJournalDirSyncHook(nil)
+
+			counter.txCalls.Store(0)
+			cfg := config.DefaultConfig()
+			cfg.Scopes["sibling"] = cfg.Scopes["default"]
+			cfg.State.Backend = "dynamodb"
+			cfg.State.Table = "review"
+			cfg.State.JournalPath = journalPath
+			cfg.State.FlushIntervalMS = mode.flushMS
+
+			m := ledger.NewWithDynamo(cfg, client, func() time.Time { return expiredTime })
+			for _, row := range m.Snapshot() {
+				if row.SyncError == "" {
+					_ = m.Close()
+					t.Fatalf("expected directory-fsync error on scope %s", row.Scope)
+				}
+				if strings.Contains(row.SyncError, dir) || strings.Contains(row.SyncError, "crash-secret-session") {
+					_ = m.Close()
+					t.Fatalf("scope %s leaked host path or session ID in dir-sync error: %q", row.Scope, row.SyncError)
+				}
+			}
+
+			// Even on a second FlushNow while EIO persists (and .quarantine.json already has 1 renamed entry in VFS),
+			// syncQuarantineFromDisk must NOT trust VFS without verifyQuarantineDirSynced succeeding, so active WAL keeps all 3 entries!
+			if err := m.FlushNow(ctx); err == nil {
+				_ = m.Close()
+				t.Fatalf("expected second FlushNow to fail while directory fsync returns EIO")
+			}
+			if got := countJournalEntriesOnDisk(t, journalPath); got != 3 {
+				_ = m.Close()
+				t.Fatalf("expected all 3 active WAL entries preserved while directory fsync fails, got %d", got)
+			}
+			if tx := counter.txCalls.Load(); tx != 0 {
+				_ = m.Close()
+				t.Fatalf("expected 0 DynamoDB transactions while directory fsync fails, got %d", tx)
+			}
+
+			// Clear directory-fsync EIO and flush: quarantine completes for all 3 entries and active WAL cleans up!
+			failDirSync.Store(false)
+			_ = m.FlushNow(ctx)
+			if tx := counter.txCalls.Load(); tx != 0 {
+				_ = m.Close()
+				t.Fatalf("expected 0 DynamoDB transactions on recovery after dir-sync heals, got %d", tx)
+			}
+			if gotQ := m.QuarantinedAdjustments(); gotQ != 3 {
+				_ = m.Close()
+				t.Fatalf("expected 3 quarantined adjustments after dir-sync heals, got %d", gotQ)
+			}
+			_ = m.Close()
+
+			if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected active WAL removed once dir-sync succeeded, stat err=%v", err)
+			}
+			if got := countJournalEntriesOnDisk(t, qPath); got != 3 {
+				t.Fatalf("expected 3 entries in .quarantine.json after dir-sync healed, got %d", got)
+			}
+		})
+	}
+}

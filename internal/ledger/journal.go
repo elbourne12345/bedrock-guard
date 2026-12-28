@@ -30,8 +30,9 @@ var (
 	ErrExpiredAdjustmentReplay = errors.New("bedrock-guard: strict ledger adjustment exceeded replay horizon and was quarantined to prevent stale post-TTL replay")
 
 	idSeq         atomic.Uint64
-	journalFileMu   sync.Mutex
-	journalTestHook func(stage, targetPath string)
+	journalFileMu      sync.Mutex
+	journalTestHook    func(stage, targetPath string)
+	journalDirSyncHook func(dir string) error
 )
 
 // strictAdjustment represents a uniquely identified, idempotently replayable DynamoDB balance operation.
@@ -185,16 +186,37 @@ func sanitizeStorageErr(prefix string, err error) error {
 	return fmt.Errorf("%s: %w", prefix, err)
 }
 
-func syncParentDir(dir string) {
+func syncParentDir(dir string) error {
 	if dir == "" {
-		return
+		return nil
+	}
+	if fn := journalDirSyncHook; fn != nil {
+		if err := fn(dir); err != nil {
+			return sanitizeStorageErr("sync ledger journal dir", err)
+		}
 	}
 	d, err := os.Open(dir)
 	if err != nil {
-		return
+		return sanitizeStorageErr("open ledger journal dir", err)
 	}
-	_ = d.Sync()
-	_ = d.Close()
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return sanitizeStorageErr("sync ledger journal dir", err)
+	}
+	if err := d.Close(); err != nil {
+		return sanitizeStorageErr("close ledger journal dir", err)
+	}
+	return nil
+}
+
+func verifyQuarantineDirSynced(journalPath string) error {
+	qPath := QuarantineJournalPath(journalPath)
+	if qPath == "" {
+		return nil
+	}
+	journalFileMu.Lock()
+	defer journalFileMu.Unlock()
+	return syncParentDir(filepath.Dir(qPath))
 }
 
 func readJournalMapLocked(path string) (map[string]*strictAdjustment, error) {
@@ -236,7 +258,9 @@ func writeJournalMapLocked(path string, entries map[string]*strictAdjustment) er
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return sanitizeStorageErr("remove ledger journal", err)
 		}
-		syncParentDir(dir)
+		if err := syncParentDir(dir); err != nil {
+			return err
+		}
 		if fn := journalTestHook; fn != nil {
 			fn("after_remove", path)
 		}
@@ -297,7 +321,9 @@ func writeJournalMapLocked(path string, entries map[string]*strictAdjustment) er
 		_ = os.Remove(tmpName)
 		return sanitizeStorageErr("rename ledger journal", err)
 	}
-	syncParentDir(dir)
+	if err := syncParentDir(dir); err != nil {
+		return err
+	}
 	if fn := journalTestHook; fn != nil {
 		fn("after_rename", path)
 	}

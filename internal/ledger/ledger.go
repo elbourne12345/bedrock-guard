@@ -186,11 +186,13 @@ type MemoryLedger struct {
 	mixedVersionConflicts  atomic.Int64               // Cumulative distinct same-(epoch,rev) balance changes observed from legacy unversioned writers
 
 	strictPending        map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
-	quarantined          map[string]*strictAdjustment // Expired (>=24h) WAL entries preserved in .quarantine.json awaiting manual reconciliation
-	quarantinedByScope   map[string]int               // Per-scope unresolved quarantine entry counts
-	quarantinedUnscoped  int                          // Count of quarantined entries whose scope could not be classified
-	quarantineStorageErr error                        // Unscoped storage failure reading or writing .quarantine.json
-	quarantineErr        error                        // Concise aggregate quarantine error surfaced via Err()
+	quarantined                 map[string]*strictAdjustment // Expired (>=24h) WAL entries preserved in .quarantine.json awaiting manual reconciliation
+	quarantinedByScope          map[string]int               // Per-scope unresolved quarantine entry counts
+	quarantinedUnscoped         int                          // Count of quarantined entries whose scope could not be classified
+	quarantineMembershipUnknown bool                         // True when .quarantine.json could not be read; defers WAL replay and cleanup until repaired
+	quarantineDirUnsynced       bool                         // True when quarantine persistence or parent-dir fsync failed; blocks trusting/cleaning until dir fsync succeeds
+	quarantineStorageErr        error                        // Unscoped storage failure reading or writing .quarantine.json
+	quarantineErr               error                        // Concise aggregate quarantine error surfaced via Err()
 	unpersistedKeys      map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
 	keySyncErrs          map[string]error             // Unresolved per-key DynamoDB/journal sync errors
 	lastSyncErr          error                        // Most recent unresolved sync error across any key
@@ -390,18 +392,50 @@ func (m *MemoryLedger) redactKeyLabel(pk string) string {
 	return lbl
 }
 
+func (m *MemoryLedger) quarantineBlockReplayLocked() error {
+	if m.quarantineMembershipUnknown || m.quarantineDirUnsynced {
+		if m.quarantineStorageErr != nil {
+			return m.quarantineStorageErr
+		}
+		return errors.New("quarantine journal membership unverified; deferring WAL replay and cleanup")
+	}
+	return nil
+}
+
+func (m *MemoryLedger) quarantineBlockReplay() error {
+	m.mu.Lock()
+	err := m.quarantineBlockReplayLocked()
+	m.mu.Unlock()
+	return err
+}
+
 func (m *MemoryLedger) loadQuarantineOnStartup() {
 	if m.journalPath == "" {
 		return
+	}
+	m.mu.Lock()
+	needDirSync := m.quarantineDirUnsynced
+	m.mu.Unlock()
+	if needDirSync {
+		if dErr := verifyQuarantineDirSynced(m.journalPath); dErr != nil {
+			m.mu.Lock()
+			m.quarantineStorageErr = dErr
+			m.refreshQuarantineErrLocked()
+			m.mu.Unlock()
+			return
+		}
 	}
 	entries, err := loadQuarantineEntries(m.journalPath, m.ddbTable)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
+		m.quarantineMembershipUnknown = true
 		m.quarantineStorageErr = sanitizeStorageErr("load quarantine journal", err)
 		m.refreshQuarantineErrLocked()
 		return
 	}
+	m.quarantineDirUnsynced = false
+	m.quarantineMembershipUnknown = false
 	m.quarantineStorageErr = nil
 	m.quarantined = make(map[string]*strictAdjustment, len(entries))
 	for _, e := range entries {
@@ -415,7 +449,7 @@ func (m *MemoryLedger) syncQuarantineFromDisk() {
 		return
 	}
 	m.mu.Lock()
-	hadQuarantine := len(m.quarantined) > 0 || m.quarantineStorageErr != nil || m.quarantineErr != nil
+	hadQuarantine := len(m.quarantined) > 0 || m.quarantineStorageErr != nil || m.quarantineErr != nil || m.quarantineMembershipUnknown || m.quarantineDirUnsynced
 	m.mu.Unlock()
 	if !hadQuarantine {
 		return
@@ -577,6 +611,7 @@ func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 	}
 	var alreadyQuarantinedIDs []string
 	m.mu.Lock()
+	replayBlocked := m.quarantineBlockReplayLocked() != nil
 	hasStrict := false
 	hasAsync := false
 	for _, e := range entries {
@@ -589,9 +624,11 @@ func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 		} else {
 			_, _ = m.lookupKeyWindowLocked(e.PK)
 		}
-		if _, alreadyQuarantined := m.quarantined[e.ID]; alreadyQuarantined {
-			alreadyQuarantinedIDs = append(alreadyQuarantinedIDs, e.ID)
-			continue
+		if !replayBlocked {
+			if _, alreadyQuarantined := m.quarantined[e.ID]; alreadyQuarantined {
+				alreadyQuarantinedIDs = append(alreadyQuarantinedIDs, e.ID)
+				continue
+			}
 		}
 		if e.Kind == "async" && !m.ddbStrict {
 			m.asyncBatches = append(m.asyncBatches, e)
@@ -607,6 +644,9 @@ func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 	}
 	m.mu.Unlock()
 
+	if replayBlocked {
+		return
+	}
 	if len(alreadyQuarantinedIDs) > 0 {
 		if rErr := removeJournalEntries(m.journalPath, alreadyQuarantinedIDs); rErr != nil {
 			rWrap := sanitizeStorageErr("clean quarantined ledger journal entries", rErr)
@@ -744,7 +784,7 @@ func (m *MemoryLedger) FlushNow(ctx context.Context) error {
 }
 
 func (m *MemoryLedger) importNewJournalEntries() {
-	if m.journalPath == "" {
+	if m.journalPath == "" || m.quarantineBlockReplay() != nil {
 		return
 	}
 	entries, err := loadJournalEntries(m.journalPath, m.ddbTable)
@@ -753,6 +793,10 @@ func (m *MemoryLedger) importNewJournalEntries() {
 	}
 	var alreadyQuarantinedIDs []string
 	m.mu.Lock()
+	if m.quarantineBlockReplayLocked() != nil {
+		m.mu.Unlock()
+		return
+	}
 	for _, e := range entries {
 		if e.Kind == "async" {
 			continue
@@ -1296,18 +1340,56 @@ func (m *MemoryLedger) flushStrictPending(ctx context.Context) error {
 
 func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 	m.mu.Lock()
+	blockErr := m.quarantineBlockReplayLocked()
 	if len(m.strictPending) == 0 {
-		if len(m.keySyncErrs) == 0 {
+		if len(m.keySyncErrs) == 0 && blockErr == nil {
 			m.lastSyncErr = nil
 		}
 		m.mu.Unlock()
-		return nil
+		return blockErr
 	}
 	list := make([]*strictAdjustment, 0, len(m.strictPending))
+	var unpersisted []*strictAdjustment
 	for _, adj := range m.strictPending {
 		list = append(list, adj)
+		if blockErr != nil && !adj.Persisted {
+			unpersisted = append(unpersisted, adj.clone())
+		}
 	}
 	m.mu.Unlock()
+
+	if blockErr != nil {
+		var errs []error
+		if len(unpersisted) > 0 {
+			if jErr := upsertJournalEntries(m.journalPath, unpersisted); jErr != nil {
+				jWrap := fmt.Errorf("persist ledger journal: %w", jErr)
+				errs = append(errs, jWrap)
+				m.mu.Lock()
+				for _, u := range unpersisted {
+					if u.Delta > 0 || u.Kind == "compensate_reserve" {
+						m.unpersistedKeys[u.PK] = true
+					}
+					m.keySyncErrs[u.PK] = jWrap
+				}
+				m.lastSyncErr = jWrap
+				m.mu.Unlock()
+			} else {
+				persistedSet := make(map[string]bool, len(unpersisted))
+				for _, u := range unpersisted {
+					persistedSet[u.ID] = true
+				}
+				m.mu.Lock()
+				for id, live := range m.strictPending {
+					if persistedSet[id] {
+						live.Persisted = true
+					}
+				}
+				m.mu.Unlock()
+			}
+		}
+		errs = append(errs, blockErr)
+		return errors.Join(errs...)
+	}
 
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].Capped != list[j].Capped {
@@ -1366,6 +1448,7 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 				storageErr := sanitizeStorageErr("persist quarantine journal", qErr)
 				joined := errors.Join(expErr, storageErr)
 				m.mu.Lock()
+				m.quarantineDirUnsynced = true
 				m.quarantineStorageErr = storageErr
 				m.refreshQuarantineErrLocked()
 				m.keySyncErrs[snapAdj.PK] = joined
@@ -1708,6 +1791,7 @@ func (m *MemoryLedger) backgroundFlushLoop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			m.syncQuarantineFromDisk()
 			if m.ddbStrict {
 				m.mu.Lock()
 				hasPending := len(m.strictPending) > 0
@@ -1835,6 +1919,11 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			}
 			m.mu.Unlock()
 		}
+	}
+
+	if blockErr := m.quarantineBlockReplay(); blockErr != nil {
+		errs = append(errs, blockErr)
+		return errors.Join(errs...)
 	}
 
 	bucketTTL := now.Add(7 * 24 * time.Hour).Unix()
@@ -1980,6 +2069,7 @@ func (m *MemoryLedger) quarantineExpiredAsyncBatch(b *strictAdjustment, now time
 		storageErr := sanitizeStorageErr("persist quarantine journal", qErr)
 		joined := errors.Join(expErr, storageErr)
 		m.mu.Lock()
+		m.quarantineDirUnsynced = true
 		m.quarantineStorageErr = storageErr
 		m.refreshQuarantineErrLocked()
 		m.keySyncErrs[b.PK] = joined
@@ -2328,7 +2418,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 		startGen := m.asyncKeyGen[pk]
 		hadWriteInFlight := m.asyncWriteInFlight[pk] > 0
 		var attempted []*strictAdjustment
-		if !hadWriteInFlight {
+		if !hadWriteInFlight && m.quarantineBlockReplayLocked() == nil {
 			for _, b := range m.asyncBatches {
 				if b.PK == pk && b.Attempted {
 					attempted = append(attempted, b.clone())
