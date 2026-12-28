@@ -274,24 +274,49 @@ func derefBool(p *bool) bool {
 	return *p
 }
 
-func validateJSONObjectKeys(objBytes []byte, rejectNullFieldValues bool) error {
+var allowedJournalTopKeys = map[string]bool{
+	"entries": true,
+}
+
+var allowedJournalEntryKeys = map[string]bool{
+	"id":                true,
+	"opKey":             true,
+	"seq":               true,
+	"kind":              true,
+	"originOpId":        true,
+	"table":             true,
+	"pk":                true,
+	"scope":             true,
+	"windowKind":        true,
+	"windowBucket":      true,
+	"rowEpoch":          true,
+	"delta":             true,
+	"capped":            true,
+	"attempted":         true,
+	"attempts":          true,
+	"createdAtUnix":     true,
+	"expiresAtUnix":     true,
+	"quarantinedAtUnix": true,
+}
+
+func validateJSONObjectKeys(objBytes []byte, allowedKeys map[string]bool, rejectNullFieldValues bool) error {
 	dec := json.NewDecoder(bytes.NewReader(objBytes))
 	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	if tok != json.Delim('{') {
+	if err != nil || tok != json.Delim('{') {
 		return errors.New("expected JSON object")
 	}
-	seen := make(map[string]bool)
+	seen := make(map[string]bool, len(allowedKeys))
 	for dec.More() {
 		kTok, err := dec.Token()
 		if err != nil {
-			return err
+			return errors.New("malformed JSON object")
 		}
 		key, ok := kTok.(string)
 		if !ok {
 			return errors.New("expected JSON object key")
+		}
+		if !allowedKeys[key] {
+			return errors.New("unsupported JSON field")
 		}
 		if seen[key] {
 			return errors.New("duplicate JSON field")
@@ -299,17 +324,14 @@ func validateJSONObjectKeys(objBytes []byte, rejectNullFieldValues bool) error {
 		seen[key] = true
 		var rawVal json.RawMessage
 		if err := dec.Decode(&rawVal); err != nil {
-			return err
+			return errors.New("malformed JSON field value")
 		}
 		if rejectNullFieldValues && bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
 			return errors.New("null field value")
 		}
 	}
 	endTok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	if endTok != json.Delim('}') {
+	if err != nil || endTok != json.Delim('}') {
 		return errors.New("unclosed JSON object")
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -377,7 +399,7 @@ func decodeAndValidateJournalBytes(raw []byte) (map[string]*strictAdjustment, er
 	if len(trimmed) == 0 {
 		return nil, errors.New("parse ledger journal: empty file")
 	}
-	if err := validateJSONObjectKeys(trimmed, false); err != nil {
+	if err := validateJSONObjectKeys(trimmed, allowedJournalTopKeys, false); err != nil {
 		return nil, fmt.Errorf("parse ledger journal: %w", err)
 	}
 
@@ -385,7 +407,7 @@ func decodeAndValidateJournalBytes(raw []byte) (map[string]*strictAdjustment, er
 	topDec := json.NewDecoder(bytes.NewReader(trimmed))
 	topDec.DisallowUnknownFields()
 	if err := topDec.Decode(&top); err != nil {
-		return nil, fmt.Errorf("parse ledger journal: %w", err)
+		return nil, errors.New("parse ledger journal: invalid top-level entries schema")
 	}
 	if top.Entries == nil {
 		return nil, errors.New("parse ledger journal: missing or null entries list")
@@ -401,14 +423,14 @@ func decodeAndValidateJournalBytes(raw []byte) (map[string]*strictAdjustment, er
 		if len(entryTrim) == 0 {
 			return nil, fmt.Errorf("parse ledger journal: empty entry at index %d", idx)
 		}
-		if err := validateJSONObjectKeys(entryTrim, true); err != nil {
+		if err := validateJSONObjectKeys(entryTrim, allowedJournalEntryKeys, true); err != nil {
 			return nil, fmt.Errorf("parse ledger journal: invalid entry at index %d: %w", idx, err)
 		}
 		var w journalEntryWire
 		eDec := json.NewDecoder(bytes.NewReader(entryTrim))
 		eDec.DisallowUnknownFields()
 		if err := eDec.Decode(&w); err != nil {
-			return nil, fmt.Errorf("parse ledger journal: invalid entry at index %d: %w", idx, err)
+			return nil, fmt.Errorf("parse ledger journal: invalid field value in entry at index %d", idx)
 		}
 
 		if w.ID == nil || strings.TrimSpace(*w.ID) == "" || *w.ID != strings.TrimSpace(*w.ID) {

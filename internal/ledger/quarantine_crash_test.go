@@ -949,6 +949,78 @@ func TestIncompleteOrMalformedQuarantinePayloadsAndLegacyAcceptance(t *testing.T
 						entries[0]["table"] = "other-table"
 					}),
 				},
+				{
+					// Mixed-case top-level duplicate: "entries" has all 3, "Entries" has only first 2.
+					name: "mixed_case_top_level_Entries_duplicate",
+					payload: func() []byte {
+						var parsed struct {
+							Entries []json.RawMessage `json:"entries"`
+						}
+						if err := json.Unmarshal(savedQuarantine, &parsed); err != nil || len(parsed.Entries) != 3 {
+							t.Fatalf("parse savedQuarantine: err=%v len=%d", err, len(parsed.Entries))
+						}
+						all3, _ := json.Marshal(parsed.Entries)
+						first2, _ := json.Marshal(parsed.Entries[:2])
+						return []byte(`{"entries":` + string(all3) + `,"Entries":` + string(first2) + `}`)
+					}(),
+				},
+				{
+					name: "unicode_escaped_top_level_Entries_duplicate",
+					payload: func() []byte {
+						var parsed struct {
+							Entries []json.RawMessage `json:"entries"`
+						}
+						_ = json.Unmarshal(savedQuarantine, &parsed)
+						all3, _ := json.Marshal(parsed.Entries)
+						first2, _ := json.Marshal(parsed.Entries[:2])
+						return []byte(`{"entries":` + string(all3) + `,"\u0045ntries":` + string(first2) + `}`)
+					}(),
+				},
+				{
+					name: "unicode_escaped_exact_entries_duplicate",
+					payload: func() []byte {
+						var parsed struct {
+							Entries []json.RawMessage `json:"entries"`
+						}
+						_ = json.Unmarshal(savedQuarantine, &parsed)
+						all3, _ := json.Marshal(parsed.Entries)
+						first2, _ := json.Marshal(parsed.Entries[:2])
+						return []byte(`{"entries":` + string(all3) + `,"\u0065ntries":` + string(first2) + `}`)
+					}(),
+				},
+				{
+					// Mixed-case entry-level duplicate: "id" and "ID" in the same record.
+					name: "mixed_case_entry_level_ID_duplicate",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["ID"] = entries[1]["id"]
+					}),
+				},
+				{
+					// Unknown top-level field named with secret marker must neither replay nor echo key name in SyncError/Err/FlushNow!
+					name: "top_level_secret_unknown_field_redacted",
+					payload: func() []byte {
+						var parsed struct {
+							Entries []json.RawMessage `json:"entries"`
+						}
+						_ = json.Unmarshal(savedQuarantine, &parsed)
+						all3, _ := json.Marshal(parsed.Entries)
+						return []byte(`{"entries":` + string(all3) + `,"crash-secret-session":1}`)
+					}(),
+				},
+				{
+					// Unknown entry-level field named with secret marker must neither replay nor echo key name in SyncError/Err/FlushNow!
+					name: "entry_level_secret_unknown_field_redacted",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["crash-secret-session"] = "private-token"
+					}),
+				},
+				{
+					// Type-mismatched entry value containing secret marker must not echo token in SyncError/Err/FlushNow!
+					name: "entry_level_secret_type_error_redacted",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["delta"] = "crash-secret-session"
+					}),
+				},
 			}
 
 			for _, tc := range invalidCases {
@@ -991,8 +1063,15 @@ func TestIncompleteOrMalformedQuarantinePayloadsAndLegacyAcceptance(t *testing.T
 						}
 						if strings.Contains(row.SyncError, dir) || strings.Contains(row.SyncError, "crash-secret-session") {
 							_ = mBroken.Close()
-							t.Fatalf("case=%s: scope %s SyncError leaked path or session: %q", tc.name, row.Scope, row.SyncError)
+							t.Fatalf("case=%s: scope %s SyncError leaked path or secret marker: %q", tc.name, row.Scope, row.SyncError)
 						}
+					}
+					if bErr := mBroken.Err(); bErr == nil {
+						_ = mBroken.Close()
+						t.Fatalf("case=%s: expected Err() to surface quarantine storage error", tc.name)
+					} else if strings.Contains(bErr.Error(), dir) || strings.Contains(bErr.Error(), "crash-secret-session") {
+						_ = mBroken.Close()
+						t.Fatalf("case=%s: Err() leaked path or secret marker: %v", tc.name, bErr)
 					}
 
 					// Advance to +86,400s and call FlushNow while still invalid: must NOT overwrite broken .quarantine.json!
@@ -1000,6 +1079,9 @@ func TestIncompleteOrMalformedQuarantinePayloadsAndLegacyAcceptance(t *testing.T
 					if fErr := mBroken.FlushNow(ctx); fErr == nil {
 						_ = mBroken.Close()
 						t.Fatalf("case=%s: expected FlushNow to report storage error", tc.name)
+					} else if strings.Contains(fErr.Error(), dir) || strings.Contains(fErr.Error(), "crash-secret-session") {
+						_ = mBroken.Close()
+						t.Fatalf("case=%s: FlushNow() leaked path or secret marker: %v", tc.name, fErr)
 					}
 					_ = mBroken.Close()
 
