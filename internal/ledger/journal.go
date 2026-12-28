@@ -30,7 +30,8 @@ var (
 	ErrExpiredAdjustmentReplay = errors.New("bedrock-guard: strict ledger adjustment exceeded replay horizon and was quarantined to prevent stale post-TTL replay")
 
 	idSeq         atomic.Uint64
-	journalFileMu sync.Mutex
+	journalFileMu   sync.Mutex
+	journalTestHook func(stage, targetPath string)
 )
 
 // strictAdjustment represents a uniquely identified, idempotently replayable DynamoDB balance operation.
@@ -184,6 +185,18 @@ func sanitizeStorageErr(prefix string, err error) error {
 	return fmt.Errorf("%s: %w", prefix, err)
 }
 
+func syncParentDir(dir string) {
+	if dir == "" {
+		return
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
+}
+
 func readJournalMapLocked(path string) (map[string]*strictAdjustment, error) {
 	if err := ensureNotSymlink(path); err != nil {
 		return nil, err
@@ -193,14 +206,14 @@ func readJournalMapLocked(path string) (map[string]*strictAdjustment, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return make(map[string]*strictAdjustment), nil
 		}
-		return nil, err
+		return nil, sanitizeStorageErr("read ledger journal", err)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return make(map[string]*strictAdjustment), nil
 	}
 	var payload journalFilePayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, fmt.Errorf("parse ledger journal %s: %w", path, err)
+		return nil, fmt.Errorf("parse ledger journal: %w", err)
 	}
 	out := make(map[string]*strictAdjustment, len(payload.Entries))
 	for _, e := range payload.Entries {
@@ -215,16 +228,23 @@ func writeJournalMapLocked(path string, entries map[string]*strictAdjustment) er
 	if err := ensureNotSymlink(path); err != nil {
 		return err
 	}
+	dir := filepath.Dir(path)
 	if len(entries) == 0 {
+		if fn := journalTestHook; fn != nil {
+			fn("before_remove", path)
+		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return sanitizeStorageErr("remove ledger journal", err)
+		}
+		syncParentDir(dir)
+		if fn := journalTestHook; fn != nil {
+			fn("after_remove", path)
 		}
 		return nil
 	}
 
-	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return sanitizeStorageErr("mkdir ledger journal dir", err)
 	}
 
 	ids := make([]string, 0, len(entries))
@@ -246,7 +266,7 @@ func writeJournalMapLocked(path string, entries map[string]*strictAdjustment) er
 
 	tmpFile, err := os.CreateTemp(dir, ".bg-ledger-journal-*.tmp")
 	if err != nil {
-		return err
+		return sanitizeStorageErr("create temp ledger journal", err)
 	}
 	tmpName := tmpFile.Name()
 	cleanupTmp := func() {
@@ -256,19 +276,30 @@ func writeJournalMapLocked(path string, entries map[string]*strictAdjustment) er
 
 	if err := tmpFile.Chmod(0o600); err != nil {
 		cleanupTmp()
-		return err
+		return sanitizeStorageErr("chmod temp ledger journal", err)
 	}
 	if _, err := tmpFile.Write(encoded); err != nil {
 		cleanupTmp()
-		return err
+		return sanitizeStorageErr("write temp ledger journal", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanupTmp()
+		return sanitizeStorageErr("sync temp ledger journal", err)
+	}
+	if fn := journalTestHook; fn != nil {
+		fn("after_tmp_sync", path)
 	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return err
+		return sanitizeStorageErr("close temp ledger journal", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
-		return err
+		return sanitizeStorageErr("rename ledger journal", err)
+	}
+	syncParentDir(dir)
+	if fn := journalTestHook; fn != nil {
+		fn("after_rename", path)
 	}
 	return nil
 }

@@ -566,14 +566,16 @@ func ddbNowOrDefault(nowFn func() time.Time) func() time.Time {
 func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 	entries, err := loadJournalEntries(m.journalPath, m.ddbTable)
 	if err != nil {
+		sErr := sanitizeStorageErr("load ledger journal", err)
 		m.mu.Lock()
-		m.lastSyncErr = err
+		m.lastSyncErr = sErr
 		m.mu.Unlock()
 		return
 	}
 	if len(entries) == 0 {
 		return
 	}
+	var alreadyQuarantinedIDs []string
 	m.mu.Lock()
 	hasStrict := false
 	hasAsync := false
@@ -586,6 +588,10 @@ func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 			}
 		} else {
 			_, _ = m.lookupKeyWindowLocked(e.PK)
+		}
+		if _, alreadyQuarantined := m.quarantined[e.ID]; alreadyQuarantined {
+			alreadyQuarantinedIDs = append(alreadyQuarantinedIDs, e.ID)
+			continue
 		}
 		if e.Kind == "async" && !m.ddbStrict {
 			m.asyncBatches = append(m.asyncBatches, e)
@@ -601,6 +607,14 @@ func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 	}
 	m.mu.Unlock()
 
+	if len(alreadyQuarantinedIDs) > 0 {
+		if rErr := removeJournalEntries(m.journalPath, alreadyQuarantinedIDs); rErr != nil {
+			rWrap := sanitizeStorageErr("clean quarantined ledger journal entries", rErr)
+			m.mu.Lock()
+			m.lastSyncErr = rWrap
+			m.mu.Unlock()
+		}
+	}
 	if hasStrict {
 		_ = m.flushStrictPending(ctx)
 	}
@@ -705,7 +719,8 @@ func (m *MemoryLedger) Err() error {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			errs = append(errs, fmt.Errorf("%s: %w", k, m.keySyncErrs[k]))
+			_, _, lbl := m.redactKeyLabelLocked(k)
+			errs = append(errs, fmt.Errorf("%s: %w", lbl, m.keySyncErrs[k]))
 		}
 	}
 	if m.quarantineErr != nil {
@@ -736,9 +751,14 @@ func (m *MemoryLedger) importNewJournalEntries() {
 	if err != nil || len(entries) == 0 {
 		return
 	}
+	var alreadyQuarantinedIDs []string
 	m.mu.Lock()
 	for _, e := range entries {
 		if e.Kind == "async" {
+			continue
+		}
+		if _, alreadyQuarantined := m.quarantined[e.ID]; alreadyQuarantined {
+			alreadyQuarantinedIDs = append(alreadyQuarantinedIDs, e.ID)
 			continue
 		}
 		if _, exists := m.strictPending[e.ID]; !exists {
@@ -746,6 +766,9 @@ func (m *MemoryLedger) importNewJournalEntries() {
 		}
 	}
 	m.mu.Unlock()
+	if len(alreadyQuarantinedIDs) > 0 {
+		_ = removeJournalEntries(m.journalPath, alreadyQuarantinedIDs)
+	}
 }
 
 func (m *MemoryLedger) getKeyLock(pk string) chan struct{} {
@@ -1308,11 +1331,24 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 			if err == nil {
 				err = context.Canceled
 			}
-			errs = append(errs, fmt.Errorf("%s: %w", candidate.PK, err))
+			errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(candidate.PK), err))
 			break
 		}
 
 		m.mu.Lock()
+		if _, alreadyQuarantined := m.quarantined[candidate.ID]; alreadyQuarantined {
+			if live, ok := m.strictPending[candidate.ID]; ok && live.Persisted {
+				removedIDs = append(removedIDs, candidate.ID)
+			}
+			delete(m.strictPending, candidate.ID)
+			delete(m.unpersistedKeys, candidate.PK)
+			if !m.hasPendingForKeyLocked(candidate.PK) {
+				delete(m.keySyncErrs, candidate.PK)
+			}
+			m.mu.Unlock()
+			m.unlockKey(candidate.PK)
+			continue
+		}
 		curAdj, exists := m.strictPending[candidate.ID]
 		if !exists {
 			m.mu.Unlock()
@@ -1371,7 +1407,7 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 			err := m.reconcileUncertainReserve(ctx, snapAdj, bucketTTL, opTTL)
 			if err != nil {
 				m.persistFailedStrictAdj(snapAdj, err)
-				errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, err))
+				errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(snapAdj.PK), err))
 				m.unlockKey(candidate.PK)
 				continue
 			}
@@ -1392,7 +1428,7 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 				m.keySyncErrs[snapAdj.PK] = verifyErr
 				m.lastSyncErr = verifyErr
 				m.mu.Unlock()
-				errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, verifyErr))
+				errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(snapAdj.PK), verifyErr))
 				m.unlockKey(candidate.PK)
 				continue
 			}
@@ -1423,7 +1459,7 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 		err := m.transactStrictAdjustment(ctx, snapAdj, bucketTTL, opTTL)
 		if err != nil {
 			joinedErr := m.persistFailedStrictAdj(snapAdj, err)
-			errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, joinedErr))
+			errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(snapAdj.PK), joinedErr))
 			m.unlockKey(candidate.PK)
 			continue
 		}
@@ -1437,7 +1473,13 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 	}
 
 	if len(removedIDs) > 0 {
-		_ = removeJournalEntries(m.journalPath, removedIDs)
+		if rErr := removeJournalEntries(m.journalPath, removedIDs); rErr != nil {
+			rWrap := sanitizeStorageErr("clean strict ledger journal", rErr)
+			m.mu.Lock()
+			m.lastSyncErr = rWrap
+			m.mu.Unlock()
+			errs = append(errs, rWrap)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -1806,6 +1848,12 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			// Preserve per-key FIFO ordering while an earlier immutable batch on b.PK remains unresolved.
 			continue
 		}
+		if wasPersisted, already := m.evictAlreadyQuarantinedAsyncBatch(b); already {
+			if wasPersisted {
+				removedIDs = append(removedIDs, b.ID)
+			}
+			continue
+		}
 		if b.isExpired(now) {
 			wasPersisted, expErr, qErr := m.quarantineExpiredAsyncBatch(b, now)
 			if qErr != nil {
@@ -1895,6 +1943,34 @@ func (m *MemoryLedger) finishFailedAsyncBatchAttempt(id, pk string, confirmedNot
 	m.lastSyncErr = err
 	m.syncLocalMirrorLocked(pk)
 	m.mu.Unlock()
+}
+
+func (m *MemoryLedger) evictAlreadyQuarantinedAsyncBatch(b *strictAdjustment) (wasPersisted bool, already bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.quarantined[b.ID]; !ok {
+		return false, false
+	}
+	next := m.asyncBatches[:0]
+	for _, live := range m.asyncBatches {
+		if live.ID == b.ID {
+			if live.Persisted {
+				wasPersisted = true
+			}
+			continue
+		}
+		next = append(next, live)
+	}
+	m.asyncBatches = next
+	m.asyncKeyGen[b.PK]++
+	if !m.hasUnpersistedPositiveAsyncBatchLocked(b.PK) {
+		delete(m.unpersistedKeys, b.PK)
+	}
+	if !m.hasAsyncBatchForKeyLocked(b.PK) && !m.unpersistedKeys[b.PK] && !m.staleReadKeys[b.PK] {
+		delete(m.keySyncErrs, b.PK)
+	}
+	m.syncLocalMirrorLocked(b.PK)
+	return wasPersisted, true
 }
 
 func (m *MemoryLedger) quarantineExpiredAsyncBatch(b *strictAdjustment, now time.Time) (bool, error, error) {
@@ -2358,7 +2434,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 
 		meta, err := m.getDynamoItemMeta(ctx, pk)
 		if err != nil {
-			wrapped := fmt.Errorf("%s balance read: %w", pk, err)
+			wrapped := fmt.Errorf("%s balance read: %w", m.redactKeyLabel(pk), err)
 			allErrs = append(allErrs, wrapped)
 			m.mu.Lock()
 			if m.staleReadKeys[pk] && readSeq > m.asyncPublishedReadSeq[pk] {
