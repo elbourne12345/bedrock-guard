@@ -73,9 +73,10 @@ go test -race -v -count=1 ./...
 go test -race -count=20 ./internal/ledger ./internal/catalog
 ```
 
-### Run Binary EventStream Fuzzing
+### Run Binary EventStream & Journal Schema Fuzzing
 ```bash
 go test -fuzz=FuzzEventStreamDecodersNeverPanic -fuzztime=10s ./internal/eventstream
+go test -fuzz=FuzzJournalPayloadValidatorNeverEchoesOrPanics -fuzztime=10s ./internal/ledger
 ```
 
 ### Validate Configuration & Inspect Embedded Model Catalog

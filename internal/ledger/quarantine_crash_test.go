@@ -1021,9 +1021,61 @@ func TestIncompleteOrMalformedQuarantinePayloadsAndLegacyAcceptance(t *testing.T
 						entries[0]["delta"] = "crash-secret-session"
 					}),
 				},
+				{
+					// Unicode SimpleFold variant: U+017F Latin small letter long s ("ſcope").
+					name: "unicode_long_s_scope_variant",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["\u017fcope"] = "sibling"
+					}),
+				},
+				{
+					// Unicode SimpleFold variant: U+212A Kelvin sign ("opKey").
+					name: "unicode_kelvin_sign_opkey_variant",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["op\u212aey"] = "op#forged"
+					}),
+				},
+				{
+					// Sole top-level key replaced with uppercase "ENTRIES".
+					name: "sole_top_level_ENTRIES",
+					payload: func() []byte {
+						var parsed struct {
+							Entries []json.RawMessage `json:"entries"`
+						}
+						_ = json.Unmarshal(savedQuarantine, &parsed)
+						all3, _ := json.Marshal(parsed.Entries)
+						return []byte(`{"ENTRIES":` + string(all3) + `}`)
+					}(),
+				},
+				{
+					// Trailing second JSON object appended after valid payload.
+					name:    "trailing_second_json_object",
+					payload: append(append([]byte(nil), savedQuarantine...), []byte(`{"entries":[]}`)...),
+				},
+				{
+					// Nested object on legacy "attempts" field containing synthetic secret marker.
+					name: "nested_object_on_attempts_with_secret",
+					payload: mutateQuarantineEntriesJSON(t, savedQuarantine, func(entries []map[string]any) {
+						entries[0]["attempts"] = map[string]any{"crash-secret-session": 1}
+					}),
+				},
 			}
 
-			for _, tc := range invalidCases {
+			canonicalEscapedQuarantine := func() []byte {
+				var parsed struct {
+					Entries []json.RawMessage `json:"entries"`
+				}
+				if err := json.Unmarshal(savedQuarantine, &parsed); err != nil {
+					t.Fatal(err)
+				}
+				all3, err := json.Marshal(parsed.Entries)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return []byte(`{"\u0065ntries":` + string(all3) + `}`)
+			}()
+
+			for idx, tc := range invalidCases {
 				t.Run("invalid_"+tc.name, func(t *testing.T) {
 					dir := t.TempDir()
 					journalPath := filepath.Join(dir, "ledger.journal.json")
@@ -1099,8 +1151,12 @@ func TestIncompleteOrMalformedQuarantinePayloadsAndLegacyAcceptance(t *testing.T
 						t.Fatalf("case=%s: invalid quarantine file was unexpectedly rewritten", tc.name)
 					}
 
-					// 2. Restore original quarantine file and reopen at +86,370s: overlap cleans with 0 DynamoDB replays!
-					if err := os.WriteFile(qPath, savedQuarantine, 0o600); err != nil {
+					// 2. Restore valid quarantine file (alternating raw "entries" and escaped "\u0065ntries") and reopen at +86,370s!
+					restoredPayload := savedQuarantine
+					if idx%2 == 1 {
+						restoredPayload = canonicalEscapedQuarantine
+					}
+					if err := os.WriteFile(qPath, restoredPayload, 0o600); err != nil {
 						t.Fatal(err)
 					}
 					mRestored := ledger.NewWithDynamo(cfg, seedClient, func() time.Time { return skewedRebootTime })
@@ -1177,4 +1233,43 @@ func TestIncompleteOrMalformedQuarantinePayloadsAndLegacyAcceptance(t *testing.T
 			})
 		})
 	}
+}
+
+// FuzzJournalPayloadValidatorNeverEchoesOrPanics fuzzes decodeAndValidateJournalBytes across
+// arbitrary and canary-injected JSON inputs, ensuring it never panics, never accepts empty payloads,
+// and never echoes input canary strings in validation error messages.
+func FuzzJournalPayloadValidatorNeverEchoesOrPanics(f *testing.F) {
+	const canary = "fuzz-canary-secret-94817"
+	f.Add([]byte(``))
+	f.Add([]byte(`{}`))
+	f.Add([]byte(`{"entries":[]}`))
+	f.Add([]byte(`{"entries":[{"id":"op1","pk":"default|h|2026-01-01T00","delta":27}]}`))
+	f.Add([]byte(`{"\u0065ntries":[{"id":"op1","opKey":"op#op1","scope":"default","windowKind":"s","pk":"default|s|` + canary + `","delta":27}]}`))
+	f.Add([]byte(`{"entries":[{"id":"op1","pk":"default|s|x","delta":1,"` + canary + `":1}]}`))
+	f.Add([]byte(`{"entries":[{"id":"op1","pk":"default|s|x","delta":"` + canary + `"}]}`))
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		n, err := ledger.ValidateJournalPayloadForTest(raw)
+		if err != nil {
+			if strings.Contains(err.Error(), canary) {
+				t.Fatalf("validator error echoed canary token: %v", err)
+			}
+		} else if n <= 0 {
+			t.Fatalf("validator accepted payload with %d entries", n)
+		}
+
+		// Also splice the canary token into the fuzzed payload and verify any resulting error never echoes it.
+		mid := len(raw) / 2
+		spliced := make([]byte, 0, len(raw)+len(canary)+2)
+		spliced = append(spliced, raw[:mid]...)
+		spliced = append(spliced, '"')
+		spliced = append(spliced, canary...)
+		spliced = append(spliced, '"')
+		spliced = append(spliced, raw[mid:]...)
+		if _, sErr := ledger.ValidateJournalPayloadForTest(spliced); sErr != nil {
+			if strings.Contains(sErr.Error(), canary) {
+				t.Fatalf("validator error echoed spliced canary token: %v", sErr)
+			}
+		}
+	})
 }

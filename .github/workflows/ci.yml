@@ -26,6 +26,7 @@ jobs:
       - name: Run fuzz smoke tests
         run: |
           go test -fuzz=FuzzEventStreamDecodersNeverPanic -fuzztime=3s ./internal/eventstream
+          go test -fuzz=FuzzJournalPayloadValidatorNeverEchoesOrPanics -fuzztime=3s ./internal/ledger
 
       - name: Build static binary and validate example config & catalog
         run: |

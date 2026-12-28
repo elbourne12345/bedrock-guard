@@ -13,3 +13,12 @@ func SetJournalDirSyncHook(fn func(dir string) error) {
 	journalDirSyncHook = fn
 	journalFileMu.Unlock()
 }
+
+// ValidateJournalPayloadForTest invokes decodeAndValidateJournalBytes directly for fuzzing and schema tests.
+func ValidateJournalPayloadForTest(raw []byte) (int, error) {
+	entries, err := decodeAndValidateJournalBytes(raw)
+	if err != nil {
+		return 0, err
+	}
+	return len(entries), nil
+}
