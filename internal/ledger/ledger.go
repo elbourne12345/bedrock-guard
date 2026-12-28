@@ -20,8 +20,9 @@ import (
 )
 
 // DynamoAPI abstracts the DynamoDB operations used by the distributed budget ledger,
-// enabling deterministic multi-replica simulation in unit tests as well as live AWS DynamoDB.
+// enabling deterministic multi-replica and wire-retry simulation as well as live AWS DynamoDB.
 type DynamoAPI interface {
+	TransactWriteItems(ctx context.Context, params *dynamodb.TransactWriteItemsInput, optFns ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
 	UpdateItem(ctx context.Context, params *dynamodb.UpdateItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
 	GetItem(ctx context.Context, params *dynamodb.GetItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
 }
@@ -83,6 +84,7 @@ type Ticket struct {
 	hourKey        string
 	dayKey         string
 	sessionKey     string
+	reserveOpIDs   map[string]string
 	rowEpochs      map[string]string
 	cappedKeys     map[string]bool
 	reservedMicros int64
@@ -90,8 +92,8 @@ type Ticket struct {
 }
 
 // Commit settles the reservation with exact observed micro-USD cost and optional prompt-cache savings.
-// Each non-zero adjustment carries a durable per-adjustment identity atomically recorded in DynamoDB
-// so ambiguous/lost write acknowledgements, retries, and post-crash journal replays converge at most once.
+// Every strict adjustment executes via TransactWriteItems with a conditional operation record (op#<id>)
+// from Attempt 0 so both internal AWS SDK HTTP retries and ledger/journal replays converge at most once.
 func (t *Ticket) Commit(actualMicros, cacheSavedMicros int64) error {
 	if t == nil || t.ledger == nil {
 		return nil
@@ -355,7 +357,6 @@ func (m *MemoryLedger) FlushNow(ctx context.Context) error {
 		return nil
 	}
 	if m.ddbStrict {
-		// Also pick up any newly persisted crash-journal entries written by a prior terminated instance on this host.
 		m.importNewJournalEntries()
 		return m.flushStrictPending(ctx)
 	}
@@ -421,19 +422,19 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 		reserve = 0
 	}
 
-	// 1. Strict DynamoDB mode: DynamoDB conditional updates + per-key settlement barriers are the sole gatekeeper.
+	// 1. Strict DynamoDB mode: TransactWriteItems conditional operation records + per-key barriers are the sole gatekeeper.
 	if m.ddbClient != nil && m.ddbStrict {
 		m.mu.Lock()
 		m.scopeLimits[req.Scope] = req.Limits
 		hasPendingStrict := len(m.strictPending) > 0
 		m.mu.Unlock()
 
-		// Non-blocking drain if idle; if a flush is currently in-flight, per-key lockKey/pendingPos coordinates directly.
 		if hasPendingStrict {
 			m.tryFlushStrictPending(ctx)
 		}
 
-		rowEpochs, cappedKeys, rej := m.strictDynamoReserve(ctx, req, reserve, hKey, dKey, sKey, now)
+		ticketID := newCompactID()
+		reserveOpIDs, rowEpochs, cappedKeys, rej := m.strictDynamoReserve(ctx, ticketID, req, reserve, hKey, dKey, sKey, now)
 		if rej != nil {
 			m.mu.Lock()
 			m.rejected[req.Scope]++
@@ -446,12 +447,13 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 		m.mu.Unlock()
 
 		return &Ticket{
-			id:             newCompactID(),
+			id:             ticketID,
 			ledger:         m,
 			scope:          req.Scope,
 			hourKey:        hKey,
 			dayKey:         dKey,
 			sessionKey:     sKey,
+			reserveOpIDs:   reserveOpIDs,
 			rowEpochs:      rowEpochs,
 			cappedKeys:     cappedKeys,
 			reservedMicros: reserve,
@@ -668,6 +670,7 @@ func (m *MemoryLedger) addLocalSessionLocked(sKey string, reserve int64, now tim
 
 func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) error {
 	delta := actualMicros - t.reservedMicros
+	now := m.nowFn().UTC()
 
 	if t.strictDynamo && m.ddbClient != nil {
 		var newAdjs []*strictAdjustment
@@ -680,37 +683,13 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 			m.cacheSaved[t.scope] = satAdd(m.cacheSaved[t.scope], cacheSavedMicros)
 		}
 		if delta != 0 {
-			hAdj := &strictAdjustment{
-				ID:       t.id + "|h",
-				Table:    m.ddbTable,
-				PK:       t.hourKey,
-				Scope:    t.scope,
-				RowEpoch: t.rowEpochs[t.hourKey],
-				Delta:    delta,
-				Capped:   t.cappedKeys[t.hourKey],
-			}
-			dAdj := &strictAdjustment{
-				ID:       t.id + "|d",
-				Table:    m.ddbTable,
-				PK:       t.dayKey,
-				Scope:    t.scope,
-				RowEpoch: t.rowEpochs[t.dayKey],
-				Delta:    delta,
-				Capped:   t.cappedKeys[t.dayKey],
-			}
+			hAdj := newStrictAdjustment("adj|"+t.id+"|h", t.reserveOpIDs[t.hourKey], m.ddbTable, t.hourKey, t.scope, t.rowEpochs[t.hourKey], delta, t.cappedKeys[t.hourKey], now)
+			dAdj := newStrictAdjustment("adj|"+t.id+"|d", t.reserveOpIDs[t.dayKey], m.ddbTable, t.dayKey, t.scope, t.rowEpochs[t.dayKey], delta, t.cappedKeys[t.dayKey], now)
 			m.strictPending[hAdj.ID] = hAdj
 			m.strictPending[dAdj.ID] = dAdj
 			newAdjs = append(newAdjs, hAdj.clone(), dAdj.clone())
 			if t.sessionKey != "" {
-				sAdj := &strictAdjustment{
-					ID:       t.id + "|s",
-					Table:    m.ddbTable,
-					PK:       t.sessionKey,
-					Scope:    t.scope,
-					RowEpoch: t.rowEpochs[t.sessionKey],
-					Delta:    delta,
-					Capped:   t.cappedKeys[t.sessionKey],
-				}
+				sAdj := newStrictAdjustment("adj|"+t.id+"|s", t.reserveOpIDs[t.sessionKey], m.ddbTable, t.sessionKey, t.scope, t.rowEpochs[t.sessionKey], delta, t.cappedKeys[t.sessionKey], now)
 				m.strictPending[sAdj.ID] = sAdj
 				newAdjs = append(newAdjs, sAdj.clone())
 			}
@@ -720,30 +699,12 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 		hasPending := len(m.strictPending) > 0
 		m.mu.Unlock()
 
-		var journalErr error
-		if len(newAdjs) > 0 {
-			journalErr = upsertJournalEntries(m.journalPath, newAdjs)
-		}
-
 		if delta == 0 && !hasPending {
 			return m.Err()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		flushErr := m.flushStrictPending(ctx)
-		if flushErr != nil && journalErr != nil {
-			combined := errors.Join(flushErr, fmt.Errorf("persist ledger journal: %w", journalErr))
-			m.mu.Lock()
-			for _, a := range newAdjs {
-				if _, still := m.strictPending[a.ID]; still && a.Delta > 0 {
-					m.unpersistedKeys[a.PK] = true
-				}
-			}
-			m.lastSyncErr = combined
-			m.mu.Unlock()
-			return combined
-		}
-		return flushErr
+		return m.flushStrictPending(ctx)
 	}
 
 	m.mu.Lock()
@@ -764,7 +725,7 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 		if t.sessionKey != "" {
 			if se, ok := m.sessions[t.sessionKey]; ok {
 				se.micros = maxZero(satAdd(se.micros, delta))
-				se.updatedAt = m.nowFn().UTC()
+				se.updatedAt = now
 			}
 		}
 	}
@@ -781,7 +742,7 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 func (m *MemoryLedger) sumPendingStrictLocked(pk string) int64 {
 	var total int64
 	for _, adj := range m.strictPending {
-		if adj.PK == pk && !adj.VerifyEpoch {
+		if adj.PK == pk && !adj.VerifyOrigin {
 			total = satAdd(total, adj.Delta)
 		}
 	}
@@ -791,7 +752,7 @@ func (m *MemoryLedger) sumPendingStrictLocked(pk string) int64 {
 func (m *MemoryLedger) pendingPositiveStrictLocked(pk string) int64 {
 	var pos int64
 	for _, adj := range m.strictPending {
-		if adj.PK == pk && !adj.VerifyEpoch && adj.Delta > 0 {
+		if adj.PK == pk && !adj.VerifyOrigin && adj.Delta > 0 {
 			pos = satAdd(pos, adj.Delta)
 		}
 	}
@@ -812,7 +773,7 @@ func (m *MemoryLedger) hasUnverifiedOrUnpersistedForKeyLocked(pk string) bool {
 		return true
 	}
 	for _, adj := range m.strictPending {
-		if adj.PK == pk && adj.VerifyEpoch {
+		if adj.PK == pk && adj.VerifyOrigin {
 			return true
 		}
 	}
@@ -833,14 +794,15 @@ func (m *MemoryLedger) flushStrictPending(ctx context.Context) error {
 	return m.flushStrictPendingLocked(ctx)
 }
 
-// flushStrictPendingLocked drains queued strict adjustments one key at a time while holding flushMu.
-// Each key's adjustment remains visible in m.strictPending AND serialized under lockKey(pk) until DynamoDB
-// confirms application (or proves prior application via applied_adj conditional check), preventing both
-// lost-ack double adjustments and concurrent surcharge over-admission.
+// flushStrictPendingLocked drains queued strict adjustments one key at a time under flushMu + lockKey(pk).
+// Adjustments execute via TransactWriteItems with conditional operation records (op#<id>) and bounded replay
+// horizons so duplicate wire retries, FlushNow retries, and post-crash replays converge at most once.
 func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 	m.mu.Lock()
 	if len(m.strictPending) == 0 {
-		m.lastSyncErr = nil
+		if len(m.keySyncErrs) == 0 {
+			m.lastSyncErr = nil
+		}
 		m.mu.Unlock()
 		return nil
 	}
@@ -860,7 +822,9 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 		return list[i].ID < list[j].ID
 	})
 
-	ttl := m.nowFn().UTC().Add(7 * 24 * time.Hour).Unix()
+	now := m.nowFn().UTC()
+	bucketTTL := now.Add(7 * 24 * time.Hour).Unix()
+	opTTL := now.Add(StrictOpRetention).Unix()
 	var errs []error
 	var removedIDs []string
 
@@ -884,44 +848,57 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 		snapAdj := curAdj.clone()
 		m.mu.Unlock()
 
-		// Verify startup journal entries against the live DynamoDB row before replaying so stale entries
-		// from wiped/recreated tables are discarded while genuine crash entries replay atomically.
-		if snapAdj.VerifyEpoch {
-			meta, gErr := m.getDynamoItemMeta(ctx, snapAdj.PK)
-			if gErr != nil {
+		// Enforce bounded replay horizon strictly inside DynamoDB op#<id> TTL retention.
+		if snapAdj.isExpired(now) {
+			expErr := fmt.Errorf("%w (id=%s pk=%s)", ErrExpiredAdjustmentReplay, snapAdj.ID, snapAdj.PK)
+			m.mu.Lock()
+			delete(m.strictPending, snapAdj.ID)
+			delete(m.unpersistedKeys, snapAdj.PK)
+			m.keySyncErrs[snapAdj.PK] = expErr
+			m.lastSyncErr = expErr
+			m.mu.Unlock()
+			removedIDs = append(removedIDs, snapAdj.ID)
+			errs = append(errs, expErr)
+			m.unlockKey(candidate.PK)
+			continue
+		}
+
+		// Verify startup crash-journal entries belong to the active DynamoDB table before replaying.
+		if snapAdj.VerifyOrigin {
+			stale, alreadyApplied, verifyErr := m.verifyJournalLineage(ctx, snapAdj)
+			if verifyErr != nil {
 				m.mu.Lock()
-				m.keySyncErrs[snapAdj.PK] = gErr
-				m.lastSyncErr = gErr
+				m.keySyncErrs[snapAdj.PK] = verifyErr
+				m.lastSyncErr = verifyErr
 				m.mu.Unlock()
-				errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, gErr))
+				errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, verifyErr))
 				m.unlockKey(candidate.PK)
 				continue
 			}
-			stale := (!meta.Found && snapAdj.RowEpoch != "") ||
-				(meta.Found && meta.Epoch != "" && snapAdj.RowEpoch != "" && meta.Epoch != snapAdj.RowEpoch)
-			if stale {
+			if stale || alreadyApplied {
+				if alreadyApplied {
+					if cur, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK); gErr == nil && found {
+						m.mu.Lock()
+						delete(m.strictPending, snapAdj.ID)
+						delete(m.unpersistedKeys, snapAdj.PK)
+						if !m.hasPendingForKeyLocked(snapAdj.PK) {
+							delete(m.keySyncErrs, snapAdj.PK)
+						}
+						m.setLocalMirrorLocked(snapAdj.PK, maxZero(satAdd(cur, m.sumPendingStrictLocked(snapAdj.PK))))
+						if len(m.strictPending) == 0 && len(m.keySyncErrs) == 0 {
+							m.lastSyncErr = nil
+						}
+						m.mu.Unlock()
+						removedIDs = append(removedIDs, snapAdj.ID)
+						m.unlockKey(candidate.PK)
+						continue
+					}
+				}
 				m.mu.Lock()
 				delete(m.strictPending, snapAdj.ID)
 				if !m.hasPendingForKeyLocked(snapAdj.PK) {
 					delete(m.keySyncErrs, snapAdj.PK)
 				}
-				if len(m.strictPending) == 0 && len(m.keySyncErrs) == 0 {
-					m.lastSyncErr = nil
-				}
-				m.mu.Unlock()
-				removedIDs = append(removedIDs, snapAdj.ID)
-				m.unlockKey(candidate.PK)
-				continue
-			}
-			if meta.Found && meta.AppliedAdj[snapAdj.ID] {
-				m.mu.Lock()
-				delete(m.strictPending, snapAdj.ID)
-				delete(m.unpersistedKeys, snapAdj.PK)
-				if !m.hasPendingForKeyLocked(snapAdj.PK) {
-					delete(m.keySyncErrs, snapAdj.PK)
-				}
-				effective := maxZero(satAdd(meta.Spent, m.sumPendingStrictLocked(snapAdj.PK)))
-				m.setLocalMirrorLocked(snapAdj.PK, effective)
 				if len(m.strictPending) == 0 && len(m.keySyncErrs) == 0 {
 					m.lastSyncErr = nil
 				}
@@ -932,18 +909,17 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 			}
 			m.mu.Lock()
 			if live, ok := m.strictPending[snapAdj.ID]; ok {
-				live.VerifyEpoch = false
-				snapAdj.VerifyEpoch = false
+				live.VerifyOrigin = false
+				snapAdj.VerifyOrigin = false
 			}
 			m.mu.Unlock()
 		}
 
-		newVal, err := m.applyStrictAdjustmentToDynamo(ctx, snapAdj, ttl)
+		err := m.transactStrictAdjustment(ctx, snapAdj, bucketTTL, opTTL)
 		if err != nil {
 			m.mu.Lock()
 			var persistCopy *strictAdjustment
-			if live, ok := m.strictPending[snapAdj.ID]; ok {
-				live.Attempts++
+			if live, ok := m.strictPending[snapAdj.ID]; ok && !live.Persisted {
 				persistCopy = live.clone()
 			}
 			m.keySyncErrs[snapAdj.PK] = err
@@ -960,6 +936,12 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 					m.keySyncErrs[snapAdj.PK] = err
 					m.lastSyncErr = err
 					m.mu.Unlock()
+				} else {
+					m.mu.Lock()
+					if live, ok := m.strictPending[snapAdj.ID]; ok {
+						live.Persisted = true
+					}
+					m.mu.Unlock()
 				}
 			}
 			errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, err))
@@ -967,20 +949,30 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 			continue
 		}
 
+		// Reconcile local mirror with authoritative DynamoDB balance after commit/dedup convergence.
+		curVal, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK)
+		wasPersisted := snapAdj.Persisted
 		m.mu.Lock()
+		if live, ok := m.strictPending[snapAdj.ID]; ok && live.Persisted {
+			wasPersisted = true
+		}
 		delete(m.strictPending, snapAdj.ID)
 		delete(m.unpersistedKeys, snapAdj.PK)
 		if !m.hasPendingForKeyLocked(snapAdj.PK) {
 			delete(m.keySyncErrs, snapAdj.PK)
 		}
-		effective := maxZero(satAdd(newVal, m.sumPendingStrictLocked(snapAdj.PK)))
-		m.setLocalMirrorLocked(snapAdj.PK, effective)
+		if gErr == nil && found {
+			effective := maxZero(satAdd(curVal, m.sumPendingStrictLocked(snapAdj.PK)))
+			m.setLocalMirrorLocked(snapAdj.PK, effective)
+		}
 		if len(m.strictPending) == 0 && len(m.keySyncErrs) == 0 {
 			m.lastSyncErr = nil
 		}
 		m.mu.Unlock()
 
-		removedIDs = append(removedIDs, snapAdj.ID)
+		if wasPersisted {
+			removedIDs = append(removedIDs, snapAdj.ID)
+		}
 		m.unlockKey(candidate.PK)
 	}
 
@@ -988,6 +980,40 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 		_ = removeJournalEntries(m.journalPath, removedIDs)
 	}
 	return errors.Join(errs...)
+}
+
+func (m *MemoryLedger) verifyJournalLineage(ctx context.Context, adj *strictAdjustment) (stale bool, alreadyApplied bool, err error) {
+	// 1. If the adjustment's own op#<adj.ID> record already exists in DynamoDB, it already landed before crash!
+	if opMeta, opErr := m.getDynamoItemMeta(ctx, "op#"+adj.ID); opErr != nil {
+		return false, false, opErr
+	} else if opMeta.Found {
+		return false, true, nil
+	}
+
+	// 2. Check the bucket item itself (plus optional origin reservation op#<OriginOpID>).
+	meta, gErr := m.getDynamoItemMeta(ctx, adj.PK)
+	if gErr != nil {
+		return false, false, gErr
+	}
+	if !meta.Found {
+		if adj.RowEpoch != "" || adj.OriginOpID != "" {
+			return true, false, nil
+		}
+		return false, false, nil
+	}
+	if meta.Epoch != "" && adj.RowEpoch != "" && meta.Epoch != adj.RowEpoch {
+		return true, false, nil
+	}
+	if adj.OriginOpID != "" {
+		origMeta, origErr := m.getDynamoItemMeta(ctx, "op#"+adj.OriginOpID)
+		if origErr != nil {
+			return false, false, origErr
+		}
+		if !origMeta.Found && meta.Epoch != "" {
+			return true, false, nil
+		}
+	}
+	return false, false, nil
 }
 
 func (m *MemoryLedger) setLocalMirrorLocked(pk string, effective int64) {
@@ -1170,6 +1196,7 @@ func (m *MemoryLedger) syncLocalMirrorLocked(pk string) {
 
 type strictWindowSpec struct {
 	window string
+	tag    string
 	pk     string
 	limit  int64
 	retry  int
@@ -1177,44 +1204,48 @@ type strictWindowSpec struct {
 
 func (m *MemoryLedger) strictDynamoReserve(
 	ctx context.Context,
+	ticketID string,
 	req ReserveRequest,
 	reserve int64,
 	hKey, dKey, sKey string,
 	now time.Time,
-) (map[string]string, map[string]bool, *Rejection) {
-	ttl := now.Add(7 * 24 * time.Hour).Unix()
+) (map[string]string, map[string]string, map[string]bool, *Rejection) {
+	bucketTTL := now.Add(7 * 24 * time.Hour).Unix()
+	opTTL := now.Add(StrictOpRetention).Unix()
 	freshEpoch := newCompactID()
 
 	var limited []strictWindowSpec
-	var unlimited []string
+	var unlimited []strictWindowSpec
 	cappedKeys := make(map[string]bool, 3)
+	reserveOpIDs := make(map[string]string, 3)
 	rowEpochs := make(map[string]string, 3)
 
 	if req.Limits.HourlyMicros > 0 {
-		limited = append(limited, strictWindowSpec{window: "hourly", pk: hKey, limit: req.Limits.HourlyMicros, retry: hourlyRetryAfter(now)})
+		limited = append(limited, strictWindowSpec{window: "hourly", tag: "h", pk: hKey, limit: req.Limits.HourlyMicros, retry: hourlyRetryAfter(now)})
 		cappedKeys[hKey] = true
 	} else {
-		unlimited = append(unlimited, hKey)
+		unlimited = append(unlimited, strictWindowSpec{window: "hourly", tag: "h", pk: hKey})
 	}
 	if req.Limits.DailyMicros > 0 {
-		limited = append(limited, strictWindowSpec{window: "daily", pk: dKey, limit: req.Limits.DailyMicros, retry: dailyRetryAfter(now)})
+		limited = append(limited, strictWindowSpec{window: "daily", tag: "d", pk: dKey, limit: req.Limits.DailyMicros, retry: dailyRetryAfter(now)})
 		cappedKeys[dKey] = true
 	} else {
-		unlimited = append(unlimited, dKey)
+		unlimited = append(unlimited, strictWindowSpec{window: "daily", tag: "d", pk: dKey})
 	}
 	if sKey != "" {
 		if req.Limits.SessionMicros > 0 {
-			limited = append(limited, strictWindowSpec{window: "session", pk: sKey, limit: req.Limits.SessionMicros, retry: 3600})
+			limited = append(limited, strictWindowSpec{window: "session", tag: "s", pk: sKey, limit: req.Limits.SessionMicros, retry: 3600})
 			cappedKeys[sKey] = true
 		} else {
-			unlimited = append(unlimited, sKey)
+			unlimited = append(unlimited, strictWindowSpec{window: "session", tag: "s", pk: sKey})
 		}
 	}
 
 	type appliedKey struct {
-		pk     string
-		newVal int64
-		epoch  string
+		tag   string
+		pk    string
+		opID  string
+		epoch string
 	}
 	applied := make([]appliedKey, 0, len(limited))
 
@@ -1225,36 +1256,31 @@ func (m *MemoryLedger) strictDynamoReserve(
 		rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		for _, prev := range applied {
-			rbAdj := &strictAdjustment{
-				ID:       newCompactID() + "|rb",
-				Table:    m.ddbTable,
-				PK:       prev.pk,
-				Scope:    req.Scope,
-				RowEpoch: prev.epoch,
-				Delta:    -reserve,
-				Capped:   true,
-			}
+			rbAdj := newStrictAdjustment("rb|"+ticketID+"|"+prev.tag, prev.opID, m.ddbTable, prev.pk, req.Scope, prev.epoch, -reserve, true, now)
 			if !m.lockKey(rbCtx, prev.pk) {
-				rbAdj.Attempts = 1
 				m.recordFailedAuxAdjustment(rbAdj, rbCtx.Err())
 				continue
 			}
-			v, err := m.applyStrictAdjustmentToDynamo(rbCtx, rbAdj, ttl)
+			err := m.transactStrictAdjustment(rbCtx, rbAdj, bucketTTL, opTTL)
 			if err == nil {
-				m.updateStrictMirror(prev.pk, maxZero(v))
+				if cur, found, gErr := m.getDynamoBalance(rbCtx, prev.pk); gErr == nil && found {
+					m.updateStrictMirror(prev.pk, maxZero(cur))
+				} else {
+					m.addStrictMirrorDelta(prev.pk, -reserve)
+				}
 			} else {
-				rbAdj.Attempts = 1
 				m.recordFailedAuxAdjustment(rbAdj, err)
 			}
 			m.unlockKey(prev.pk)
 		}
 	}
 
-	// Phase 1: Conditionally reserve across limited windows one key at a time under lockKey(spec.pk).
+	// Phase 1: Conditionally reserve across limited windows via atomic TransactWriteItems (op#<id> + bucket).
 	for _, spec := range limited {
+		opID := "res|" + ticketID + "|" + spec.tag
 		if !m.lockKey(ctx, spec.pk) {
 			rollbackApplied()
-			return nil, nil, &Rejection{
+			return nil, nil, nil, &Rejection{
 				Scope:          req.Scope,
 				Window:         spec.window,
 				LimitMicros:    spec.limit,
@@ -1273,7 +1299,7 @@ func (m *MemoryLedger) strictDynamoReserve(
 			cur, _, _ := m.getDynamoBalance(ctx, spec.pk)
 			m.unlockKey(spec.pk)
 			rollbackApplied()
-			return nil, nil, &Rejection{
+			return nil, nil, nil, &Rejection{
 				Scope:          req.Scope,
 				Window:         spec.window,
 				LimitMicros:    spec.limit,
@@ -1287,7 +1313,7 @@ func (m *MemoryLedger) strictDynamoReserve(
 			cur, _, _ := m.getDynamoBalance(ctx, spec.pk)
 			m.unlockKey(spec.pk)
 			rollbackApplied()
-			return nil, nil, &Rejection{
+			return nil, nil, nil, &Rejection{
 				Scope:          req.Scope,
 				Window:         spec.window,
 				LimitMicros:    spec.limit,
@@ -1298,13 +1324,13 @@ func (m *MemoryLedger) strictDynamoReserve(
 		}
 
 		maxPrior := spec.limit - pendingPos - reserve
-		ok, newVal, curVal, rowEpoch := m.conditionalDynamoAdd(ctx, spec.pk, reserve, maxPrior, ttl, freshEpoch)
+		ok, curVal, rowEpoch := m.transactStrictReserve(ctx, opID, spec.pk, reserve, maxPrior, bucketTTL, opTTL, freshEpoch)
 		m.unlockKey(spec.pk)
 
 		if !ok {
 			rollbackApplied()
 			m.updateStrictMirror(spec.pk, maxZero(curVal))
-			return nil, nil, &Rejection{
+			return nil, nil, nil, &Rejection{
 				Scope:          req.Scope,
 				Window:         spec.window,
 				LimitMicros:    spec.limit,
@@ -1313,49 +1339,47 @@ func (m *MemoryLedger) strictDynamoReserve(
 				RetryAfterSec:  spec.retry,
 			}
 		}
+		reserveOpIDs[spec.pk] = opID
 		rowEpochs[spec.pk] = rowEpoch
-		applied = append(applied, appliedKey{pk: spec.pk, newVal: newVal, epoch: rowEpoch})
+		applied = append(applied, appliedKey{tag: spec.tag, pk: spec.pk, opID: opID, epoch: rowEpoch})
 	}
 
-	// Phase 2: All limited windows succeeded; record spend in any unlimited tracking windows using conditional reservation format.
-	for _, pk := range unlimited {
+	// Phase 2: All limited windows succeeded; record spend in any unlimited tracking windows with operation deduplication.
+	for _, spec := range unlimited {
+		opID := "res|" + ticketID + "|" + spec.tag
+		reserveOpIDs[spec.pk] = opID
 		if reserve != 0 {
-			if m.lockKey(ctx, pk) {
-				ok, newVal, _, rowEpoch := m.conditionalDynamoAdd(ctx, pk, reserve, math.MaxInt64, ttl, freshEpoch)
-				m.unlockKey(pk)
+			if m.lockKey(ctx, spec.pk) {
+				ok, _, rowEpoch := m.transactStrictReserve(ctx, opID, spec.pk, reserve, math.MaxInt64, bucketTTL, opTTL, freshEpoch)
+				m.unlockKey(spec.pk)
 				if ok {
-					rowEpochs[pk] = rowEpoch
-					m.updateStrictMirror(pk, maxZero(newVal))
+					rowEpochs[spec.pk] = rowEpoch
+					m.addStrictMirrorDelta(spec.pk, reserve)
 				} else {
-					uAdj := &strictAdjustment{
-						ID:       newCompactID() + "|u",
-						Table:    m.ddbTable,
-						PK:       pk,
-						Scope:    req.Scope,
-						Delta:    reserve,
-						Capped:   false,
-						Attempts: 1,
-					}
+					uAdj := newStrictAdjustment("u|"+ticketID+"|"+spec.tag, "", m.ddbTable, spec.pk, req.Scope, "", reserve, false, now)
 					m.recordFailedAuxAdjustment(uAdj, errors.New("unlimited reservation tracking write failed"))
 				}
 			} else {
-				uAdj := &strictAdjustment{
-					ID:       newCompactID() + "|u",
-					Table:    m.ddbTable,
-					PK:       pk,
-					Scope:    req.Scope,
-					Delta:    reserve,
-					Capped:   false,
-					Attempts: 1,
-				}
+				uAdj := newStrictAdjustment("u|"+ticketID+"|"+spec.tag, "", m.ddbTable, spec.pk, req.Scope, "", reserve, false, now)
 				m.recordFailedAuxAdjustment(uAdj, ctx.Err())
 			}
 		}
 	}
+
 	for _, ap := range applied {
-		m.updateStrictMirror(ap.pk, maxZero(ap.newVal))
+		m.addStrictMirrorDelta(ap.pk, reserve)
 	}
-	return rowEpochs, cappedKeys, nil
+	return reserveOpIDs, rowEpochs, cappedKeys, nil
+}
+
+func (m *MemoryLedger) addStrictMirrorDelta(pk string, delta int64) {
+	m.mu.Lock()
+	if stringsContainsWindow(pk, "|h|") {
+		m.hourly[pk] = maxZero(satAdd(m.hourly[pk], delta))
+	} else if stringsContainsWindow(pk, "|d|") {
+		m.daily[pk] = maxZero(satAdd(m.daily[pk], delta))
+	}
+	m.mu.Unlock()
 }
 
 func (m *MemoryLedger) recordFailedAuxAdjustment(adj *strictAdjustment, err error) {
@@ -1383,96 +1407,142 @@ func (m *MemoryLedger) updateStrictMirror(pk string, val int64) {
 	m.mu.Unlock()
 }
 
-func (m *MemoryLedger) conditionalDynamoAdd(ctx context.Context, pk string, delta, maxPrior, ttl int64, freshEpoch string) (ok bool, newVal int64, curVal int64, rowEpoch string) {
+// transactStrictReserve atomically records conditional operation record op#<opID> alongside the conditional
+// capacity check on bucket pk in a single DynamoDB TransactWriteItems request.
+//
+// If an ambiguous HTTP 5xx/timeout occurs after the transaction committed and the AWS SDK retryer resends
+// the identical request, TransactItems[0] (Put op#<opID>) fails with ConditionalCheckFailed — proving this
+// exact reservation already succeeded even if spent_micros is now at the cap (> maxPrior).
+func (m *MemoryLedger) transactStrictReserve(
+	ctx context.Context,
+	opID, pk string,
+	delta, maxPrior, bucketTTL, opTTL int64,
+	freshEpoch string,
+) (ok bool, curVal int64, rowEpoch string) {
 	if maxPrior < 0 {
 		cur, _, _ := m.getDynamoBalance(ctx, pk)
-		return false, 0, cur, ""
+		return false, cur, ""
 	}
-	out, err := m.ddbClient.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName: aws.String(m.ddbTable),
-		Key: map[string]types.AttributeValue{
-			"pk": &types.AttributeValueMemberS{Value: pk},
+	_, err := m.ddbClient.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{
+				Put: &types.Put{
+					TableName:           aws.String(m.ddbTable),
+					ConditionExpression: aws.String("attribute_not_exists(pk)"),
+					Item: map[string]types.AttributeValue{
+						"pk":        &types.AttributeValueMemberS{Value: "op#" + opID},
+						"kind":      &types.AttributeValueMemberS{Value: "reserve"},
+						"target_pk": &types.AttributeValueMemberS{Value: pk},
+						"delta":     &types.AttributeValueMemberN{Value: strconv.FormatInt(delta, 10)},
+						"ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(opTTL, 10)},
+					},
+				},
+			},
+			{
+				Update: &types.Update{
+					TableName:           aws.String(m.ddbTable),
+					UpdateExpression:    aws.String("ADD spent_micros :d SET #ttl = :ttl, #epoch = if_not_exists(#epoch, :epoch)"),
+					ConditionExpression: aws.String("attribute_not_exists(spent_micros) OR spent_micros <= :max_prior"),
+					Key: map[string]types.AttributeValue{
+						"pk": &types.AttributeValueMemberS{Value: pk},
+					},
+					ExpressionAttributeNames: map[string]string{
+						"#ttl":   "ttl",
+						"#epoch": "epoch",
+					},
+					ExpressionAttributeValues: map[string]types.AttributeValue{
+						":d":         &types.AttributeValueMemberN{Value: strconv.FormatInt(delta, 10)},
+						":max_prior": &types.AttributeValueMemberN{Value: strconv.FormatInt(maxPrior, 10)},
+						":ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(bucketTTL, 10)},
+						":epoch":     &types.AttributeValueMemberS{Value: freshEpoch},
+					},
+					ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+				},
+			},
 		},
-		UpdateExpression:    aws.String("ADD spent_micros :d SET #ttl = :ttl, #epoch = if_not_exists(#epoch, :epoch)"),
-		ConditionExpression: aws.String("attribute_not_exists(spent_micros) OR spent_micros <= :max_prior"),
-		ExpressionAttributeNames: map[string]string{
-			"#ttl":   "ttl",
-			"#epoch": "epoch",
-		},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":d":         &types.AttributeValueMemberN{Value: strconv.FormatInt(delta, 10)},
-			":max_prior": &types.AttributeValueMemberN{Value: strconv.FormatInt(maxPrior, 10)},
-			":ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(ttl, 10)},
-			":epoch":     &types.AttributeValueMemberS{Value: freshEpoch},
-		},
-		ReturnValues:                        types.ReturnValueAllNew,
-		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 	})
-	if err != nil {
-		var ccf *types.ConditionalCheckFailedException
-		if errors.As(err, &ccf) && len(ccf.Item) > 0 {
-			if v, parsed := parseSpentAttr(ccf.Item); parsed {
-				return false, 0, v, parseEpochAttr(ccf.Item)
+	if err == nil {
+		return true, 0, ""
+	}
+
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && len(tce.CancellationReasons) > 0 {
+		// Item 0 ConditionalCheckFailed means op#<opID> was ALREADY committed on an earlier wire attempt!
+		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
+			var v int64
+			var ep string
+			if len(tce.CancellationReasons) > 1 && len(tce.CancellationReasons[1].Item) > 0 {
+				v, _ = parseSpentAttr(tce.CancellationReasons[1].Item)
+				ep = parseEpochAttr(tce.CancellationReasons[1].Item)
+			} else if meta, gErr := m.getDynamoItemMeta(ctx, pk); gErr == nil && meta.Found {
+				v = meta.Spent
+				ep = meta.Epoch
+			}
+			return true, v, ep
+		}
+		// Item 0 None + Item 1 ConditionalCheckFailed means genuine budget cap denial (neither item committed).
+		if len(tce.CancellationReasons) > 1 && len(tce.CancellationReasons[1].Item) > 0 {
+			if v, parsed := parseSpentAttr(tce.CancellationReasons[1].Item); parsed {
+				return false, v, parseEpochAttr(tce.CancellationReasons[1].Item)
 			}
 		}
-		if cur, found, gErr := m.getDynamoBalance(ctx, pk); gErr == nil && found {
-			return false, 0, cur, ""
-		}
-		return false, 0, satAdd(maxPrior, 1), ""
 	}
-	ep := parseEpochAttr(out.Attributes)
-	if v, parsed := parseSpentAttr(out.Attributes); parsed {
-		return true, v, v, ep
+
+	if cur, found, gErr := m.getDynamoBalance(ctx, pk); gErr == nil && found {
+		return false, cur, ""
 	}
-	return true, delta, delta, ep
+	return false, satAdd(maxPrior, 1), ""
 }
 
-// applyStrictAdjustmentToDynamo atomically records adj.ID in applied_adj alongside ADD spent_micros :d.
-// On Attempt 0 (freshly created ticket adjustment ID), ConditionExpression is nil; on any retry or journal
-// replay (Attempts > 0), ConditionExpression enforces NOT contains(applied_adj, :adj_id) so an ambiguous or
-// lost-acknowledgement write that already landed is never applied a second time.
-func (m *MemoryLedger) applyStrictAdjustmentToDynamo(ctx context.Context, adj *strictAdjustment, ttl int64) (int64, error) {
-	exprValues := map[string]types.AttributeValue{
-		":d":       &types.AttributeValueMemberN{Value: strconv.FormatInt(adj.Delta, 10)},
-		":adj_set": &types.AttributeValueMemberSS{Value: []string{adj.ID}},
-		":ttl":     &types.AttributeValueMemberN{Value: strconv.FormatInt(ttl, 10)},
-	}
-	input := &dynamodb.UpdateItemInput{
-		TableName: aws.String(m.ddbTable),
-		Key: map[string]types.AttributeValue{
-			"pk": &types.AttributeValueMemberS{Value: adj.PK},
+// transactStrictAdjustment atomically writes conditional operation record op#<adj.ID> and applies ADD spent_micros :d
+// on the bucket item from the very first wire attempt (Attempt 0), keeping bucket item size O(1) (~60 bytes) while
+// deduplicating both internal AWS SDK wire retries and subsequent FlushNow / crash-journal replays.
+func (m *MemoryLedger) transactStrictAdjustment(ctx context.Context, adj *strictAdjustment, bucketTTL, opTTL int64) error {
+	_, err := m.ddbClient.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{
+				Put: &types.Put{
+					TableName:           aws.String(m.ddbTable),
+					ConditionExpression: aws.String("attribute_not_exists(pk)"),
+					Item: map[string]types.AttributeValue{
+						"pk":        &types.AttributeValueMemberS{Value: "op#" + adj.ID},
+						"kind":      &types.AttributeValueMemberS{Value: "settle"},
+						"target_pk": &types.AttributeValueMemberS{Value: adj.PK},
+						"delta":     &types.AttributeValueMemberN{Value: strconv.FormatInt(adj.Delta, 10)},
+						"ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(opTTL, 10)},
+					},
+				},
+			},
+			{
+				Update: &types.Update{
+					TableName:        aws.String(m.ddbTable),
+					UpdateExpression: aws.String("ADD spent_micros :d SET #ttl = :ttl"),
+					Key: map[string]types.AttributeValue{
+						"pk": &types.AttributeValueMemberS{Value: adj.PK},
+					},
+					ExpressionAttributeNames: map[string]string{
+						"#ttl": "ttl",
+					},
+					ExpressionAttributeValues: map[string]types.AttributeValue{
+						":d":   &types.AttributeValueMemberN{Value: strconv.FormatInt(adj.Delta, 10)},
+						":ttl": &types.AttributeValueMemberN{Value: strconv.FormatInt(bucketTTL, 10)},
+					},
+				},
+			},
 		},
-		UpdateExpression: aws.String("ADD spent_micros :d, applied_adj :adj_set SET #ttl = :ttl"),
-		ExpressionAttributeNames: map[string]string{
-			"#ttl": "ttl",
-		},
-		ExpressionAttributeValues: exprValues,
-		ReturnValues:              types.ReturnValueUpdatedNew,
-	}
-	if adj.Attempts > 0 {
-		exprValues[":adj_id"] = &types.AttributeValueMemberS{Value: adj.ID}
-		input.ConditionExpression = aws.String("attribute_not_exists(applied_adj) OR NOT contains(applied_adj, :adj_id)")
-		input.ReturnValuesOnConditionCheckFailure = types.ReturnValuesOnConditionCheckFailureAllOld
+	})
+	if err == nil {
+		return nil
 	}
 
-	out, err := m.ddbClient.UpdateItem(ctx, input)
-	if err != nil {
-		if adj.Attempts > 0 {
-			var ccf *types.ConditionalCheckFailedException
-			if errors.As(err, &ccf) {
-				if v, parsed := parseSpentAttr(ccf.Item); parsed {
-					return v, nil
-				}
-				if cur, found, gErr := m.getDynamoBalance(ctx, adj.PK); gErr == nil && found {
-					return cur, nil
-				}
-				return 0, nil
-			}
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && len(tce.CancellationReasons) > 0 {
+		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
+			// Operation record op#<adj.ID> already committed on an earlier wire attempt or prior flush.
+			return nil
 		}
-		return 0, err
 	}
-	v, _ := parseSpentAttr(out.Attributes)
-	return v, nil
+	return err
 }
 
 func (m *MemoryLedger) addDynamoDeltaAsync(ctx context.Context, pk string, delta, ttl int64) (int64, error) {
@@ -1499,10 +1569,9 @@ func (m *MemoryLedger) addDynamoDeltaAsync(ctx context.Context, pk string, delta
 }
 
 type dynamoItemMeta struct {
-	Found      bool
-	Spent      int64
-	Epoch      string
-	AppliedAdj map[string]bool
+	Found bool
+	Spent int64
+	Epoch string
 }
 
 func (m *MemoryLedger) getDynamoItemMeta(ctx context.Context, pk string) (dynamoItemMeta, error) {
@@ -1521,10 +1590,9 @@ func (m *MemoryLedger) getDynamoItemMeta(ctx context.Context, pk string) (dynamo
 	}
 	v, _ := parseSpentAttr(out.Item)
 	return dynamoItemMeta{
-		Found:      true,
-		Spent:      v,
-		Epoch:      parseEpochAttr(out.Item),
-		AppliedAdj: parseAppliedAdjAttr(out.Item),
+		Found: true,
+		Spent: v,
+		Epoch: parseEpochAttr(out.Item),
 	}, nil
 }
 
@@ -1559,21 +1627,6 @@ func parseEpochAttr(attrs map[string]types.AttributeValue) string {
 		return attr.Value
 	}
 	return ""
-}
-
-func parseAppliedAdjAttr(attrs map[string]types.AttributeValue) map[string]bool {
-	if attrs == nil {
-		return nil
-	}
-	ss, ok := attrs["applied_adj"].(*types.AttributeValueMemberSS)
-	if !ok || len(ss.Value) == 0 {
-		return nil
-	}
-	out := make(map[string]bool, len(ss.Value))
-	for _, id := range ss.Value {
-		out[id] = true
-	}
-	return out
 }
 
 func hourlyRetryAfter(now time.Time) int {

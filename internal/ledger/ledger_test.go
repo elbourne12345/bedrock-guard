@@ -141,6 +141,91 @@ func (db *mockDynamoTable) UpdateItem(_ context.Context, in *dynamodb.UpdateItem
 	}, nil
 }
 
+func (db *mockDynamoTable) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	isReservation := false
+	var targetPK string
+	for _, ti := range in.TransactItems {
+		if ti.Update != nil {
+			targetPK = ti.Update.Key["pk"].(*types.AttributeValueMemberS).Value
+			if _, ok := ti.Update.ExpressionAttributeValues[":max_prior"]; ok {
+				isReservation = true
+			}
+		}
+	}
+	if !isReservation && db.failAdjustmentFn != nil {
+		if err := db.failAdjustmentFn(targetPK); err != nil {
+			return nil, err
+		}
+	}
+
+	reasons := make([]types.CancellationReason, len(in.TransactItems))
+	anyFailed := false
+	for i, ti := range in.TransactItems {
+		reasons[i] = types.CancellationReason{Code: aws.String("None")}
+		if ti.Put != nil {
+			pk := ti.Put.Item["pk"].(*types.AttributeValueMemberS).Value
+			if ti.Put.ConditionExpression != nil {
+				if _, exists := db.items[pk]; exists {
+					anyFailed = true
+					reasons[i] = types.CancellationReason{
+						Code:    aws.String("ConditionalCheckFailed"),
+						Message: aws.String("operation record already exists"),
+					}
+				}
+			}
+		} else if ti.Update != nil {
+			pk := ti.Update.Key["pk"].(*types.AttributeValueMemberS).Value
+			it, exists := db.items[pk]
+			if maxAttr, hasMax := ti.Update.ExpressionAttributeValues[":max_prior"]; hasMax && ti.Update.ConditionExpression != nil {
+				maxPrior, _ := strconv.ParseInt(maxAttr.(*types.AttributeValueMemberN).Value, 10, 64)
+				if exists && it.spent > maxPrior {
+					anyFailed = true
+					var oldItem map[string]types.AttributeValue
+					if ti.Update.ReturnValuesOnConditionCheckFailure == types.ReturnValuesOnConditionCheckFailureAllOld {
+						oldItem = encodeMockItemAttrs(pk, it)
+					}
+					reasons[i] = types.CancellationReason{
+						Code:    aws.String("ConditionalCheckFailed"),
+						Message: aws.String("budget limit exceeded"),
+						Item:    oldItem,
+					}
+				}
+			}
+		}
+	}
+	if anyFailed {
+		return nil, &types.TransactionCanceledException{
+			Message:             aws.String("Transaction cancelled, please refer cancellation reasons for specific reasons"),
+			CancellationReasons: reasons,
+		}
+	}
+
+	// Commit all items atomically.
+	for _, ti := range in.TransactItems {
+		if ti.Put != nil {
+			pk := ti.Put.Item["pk"].(*types.AttributeValueMemberS).Value
+			db.items[pk] = &mockDynamoItem{appliedAdj: make(map[string]bool)}
+		} else if ti.Update != nil {
+			pk := ti.Update.Key["pk"].(*types.AttributeValueMemberS).Value
+			deltaStr := ti.Update.ExpressionAttributeValues[":d"].(*types.AttributeValueMemberN).Value
+			delta, _ := strconv.ParseInt(deltaStr, 10, 64)
+			it, exists := db.items[pk]
+			if !exists {
+				it = &mockDynamoItem{appliedAdj: make(map[string]bool)}
+				db.items[pk] = it
+			}
+			it.spent += delta
+			if epAttr, ok := ti.Update.ExpressionAttributeValues[":epoch"].(*types.AttributeValueMemberS); ok && it.epoch == "" {
+				it.epoch = epAttr.Value
+			}
+		}
+	}
+	return &dynamodb.TransactWriteItemsOutput{}, nil
+}
+
 func (db *mockDynamoTable) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	pk := in.Key["pk"].(*types.AttributeValueMemberS).Value
 	db.mu.Lock()

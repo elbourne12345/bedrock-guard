@@ -43,14 +43,15 @@ type LoopBreakerConfig struct {
 }
 
 type ScopeConfig struct {
-	Ring          string            `yaml:"ring"`
-	MatchTokenEnv string            `yaml:"match_token_env"`
-	MatchToken    string            `yaml:"match_token"`
-	HourlyUSD     float64           `yaml:"hourly_usd"`
-	DailyUSD      float64           `yaml:"daily_usd"`
-	SessionUSD    float64           `yaml:"session_usd"`
-	AllowedModels []string          `yaml:"allowed_models"`
-	LoopBreaker   LoopBreakerConfig `yaml:"loop_breaker"`
+	Ring            string            `yaml:"ring"`
+	MatchTokenEnv   string            `yaml:"match_token_env"`
+	MatchToken      string            `yaml:"match_token"`
+	ReservationMode string            `yaml:"reservation_mode"` // "estimate" (default) or "hard_ceiling" (enforced upper bound for stateless hosts)
+	HourlyUSD       float64           `yaml:"hourly_usd"`
+	DailyUSD        float64           `yaml:"daily_usd"`
+	SessionUSD      float64           `yaml:"session_usd"`
+	AllowedModels   []string          `yaml:"allowed_models"`
+	LoopBreaker     LoopBreakerConfig `yaml:"loop_breaker"`
 }
 
 type Config struct {
@@ -237,6 +238,10 @@ func applyEnvOverrides(cfg *Config) error {
 		defScope.LoopBreaker.MaxTurnsPer60s = n
 		mutatedDefScope = true
 	}
+	if v := os.Getenv("BG_RESERVATION_MODE"); v != "" {
+		defScope.ReservationMode = strings.TrimSpace(v)
+		mutatedDefScope = true
+	}
 	if hasDefScope || mutatedDefScope {
 		cfg.Scopes["default"] = defScope
 	}
@@ -415,6 +420,13 @@ func (cfg *Config) normalizeAndValidate() error {
 		}
 		if _, ok := cfg.ResidencyRings[sc.Ring]; !ok {
 			return fmt.Errorf("scope %q references unknown ring %q", name, sc.Ring)
+		}
+		sc.ReservationMode = strings.TrimSpace(sc.ReservationMode)
+		if sc.ReservationMode == "" {
+			sc.ReservationMode = "estimate"
+		}
+		if sc.ReservationMode != "estimate" && sc.ReservationMode != "hard_ceiling" {
+			return fmt.Errorf("scope %q unsupported reservation_mode %q (must be 'estimate' or 'hard_ceiling')", name, sc.ReservationMode)
 		}
 		if err := validateNonNegFiniteUSD("hourly_usd", sc.HourlyUSD); err != nil {
 			return fmt.Errorf("scope %q: %w", name, err)

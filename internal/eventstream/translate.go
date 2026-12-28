@@ -102,10 +102,12 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 		evType := headerString(msg.Headers, ":event-type")
 		switch evType {
 		case "messageStart":
+			sum.StartedGeneration = true
 			if err := ensureMsgStart(); err != nil {
 				writeErr = err
 			}
 		case "contentBlockStart":
+			sum.StartedGeneration = true
 			if err := ensureMsgStart(); err != nil {
 				writeErr = err
 				break
@@ -149,6 +151,7 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 				}
 			}
 		case "contentBlockDelta":
+			sum.StartedGeneration = true
 			if err := ensureMsgStart(); err != nil {
 				writeErr = err
 				break
@@ -168,6 +171,8 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 			if json.Unmarshal(msg.Payload, &cbd) == nil {
 				idx := cbd.ContentBlockIndex
 				if cbd.Delta.Text != nil {
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(*cbd.Delta.Text))
 					if !startedBlocks[idx] {
 						startedBlocks[idx] = true
 						_ = writeSSE("content_block_start", map[string]any{
@@ -187,6 +192,8 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 						"delta": map[string]any{"type": "text_delta", "text": *cbd.Delta.Text},
 					})
 				} else if cbd.Delta.ToolUse != nil {
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(cbd.Delta.ToolUse.Input))
 					if assembleTurn {
 						b := getBlock(idx)
 						b.toolInput.WriteString(cbd.Delta.ToolUse.Input)
@@ -197,6 +204,8 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 						"delta": map[string]any{"type": "input_json_delta", "partial_json": cbd.Delta.ToolUse.Input},
 					})
 				} else if cbd.Delta.ReasoningContent != nil && cbd.Delta.ReasoningContent.Text != nil {
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(*cbd.Delta.ReasoningContent.Text))
 					if !startedBlocks[idx] {
 						startedBlocks[idx] = true
 						_ = writeSSE("content_block_start", map[string]any{
@@ -213,6 +222,7 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 				}
 			}
 		case "contentBlockStop":
+			sum.StartedGeneration = true
 			var cbStop struct {
 				ContentBlockIndex int `json:"contentBlockIndex"`
 			}
@@ -224,6 +234,7 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 				})
 			}
 		case "messageStop":
+			sum.StartedGeneration = true
 			sawMessageStop = true
 			var ms struct {
 				StopReason string `json:"stopReason"`
@@ -232,6 +243,7 @@ func StreamToAnthropicSSE(dst io.Writer, flusher http.Flusher, src io.Reader, mo
 				sum.StopReason = ms.StopReason
 			}
 		case "metadata":
+			sum.StartedGeneration = true
 			var meta metadataPayload
 			if json.Unmarshal(msg.Payload, &meta) == nil {
 				sum.Usage = catalog.Usage{
@@ -401,8 +413,10 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 		evType := headerString(msg.Headers, ":event-type")
 		switch evType {
 		case "messageStart":
+			sum.StartedGeneration = true
 			writeErr = ensureRoleChunk()
 		case "contentBlockStart":
+			sum.StartedGeneration = true
 			if err := ensureRoleChunk(); err != nil {
 				writeErr = err
 				break
@@ -452,6 +466,7 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 				})
 			}
 		case "contentBlockDelta":
+			sum.StartedGeneration = true
 			if err := ensureRoleChunk(); err != nil {
 				writeErr = err
 				break
@@ -463,10 +478,15 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 					ToolUse *struct {
 						Input string `json:"input"`
 					} `json:"toolUse"`
+					ReasoningContent *struct {
+						Text *string `json:"text"`
+					} `json:"reasoningContent"`
 				} `json:"delta"`
 			}
 			if json.Unmarshal(msg.Payload, &cbd) == nil {
 				if cbd.Delta.Text != nil {
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(*cbd.Delta.Text))
 					if assembleTurn {
 						b := getBlock(cbd.ContentBlockIndex)
 						b.hasText = true
@@ -486,6 +506,8 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 						},
 					})
 				} else if cbd.Delta.ToolUse != nil {
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(cbd.Delta.ToolUse.Input))
 					slot := blockToToolSlot[cbd.ContentBlockIndex]
 					if assembleTurn {
 						b := getBlock(cbd.ContentBlockIndex)
@@ -513,9 +535,13 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 							},
 						},
 					})
+				} else if cbd.Delta.ReasoningContent != nil && cbd.Delta.ReasoningContent.Text != nil {
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(*cbd.Delta.ReasoningContent.Text))
 				}
 			}
 		case "messageStop":
+			sum.StartedGeneration = true
 			sawMessageStop = true
 			var ms struct {
 				StopReason string `json:"stopReason"`
@@ -524,6 +550,7 @@ func StreamToOpenAISSE(dst io.Writer, flusher http.Flusher, src io.Reader, model
 				sum.StopReason = ms.StopReason
 			}
 		case "metadata":
+			sum.StartedGeneration = true
 			var meta metadataPayload
 			if json.Unmarshal(msg.Payload, &meta) == nil {
 				sum.Usage = catalog.Usage{

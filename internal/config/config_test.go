@@ -232,5 +232,18 @@ scopes:
 			})
 		}
 	}
+
+	// reservation_mode must reject unknown modes and accept "hard_ceiling"
+	t.Run("reservation_mode_validation", func(t *testing.T) {
+		t.Setenv("BG_RESERVATION_MODE", "bogus_mode")
+		if _, err := config.Load(""); err == nil {
+			t.Fatal("expected bogus BG_RESERVATION_MODE to fail")
+		}
+		t.Setenv("BG_RESERVATION_MODE", "hard_ceiling")
+		hcCfg, err := config.Load("")
+		if err != nil || hcCfg.Scopes["default"].ReservationMode != "hard_ceiling" {
+			t.Fatalf("expected BG_RESERVATION_MODE=hard_ceiling to load, got err=%v mode=%q", err, hcCfg.Scopes["default"].ReservationMode)
+		}
+	})
 }
 

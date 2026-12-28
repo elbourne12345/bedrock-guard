@@ -15,15 +15,18 @@ import (
 
 // StreamSummary captures usage, TTFT, stopReason, and optionally reconstructed assistant output from a streamed response.
 type StreamSummary struct {
-	Usage           catalog.Usage
-	HasExactUsage   bool
-	StopReason      string
-	TTFT            time.Duration
-	Elapsed         time.Duration
-	PayloadBytes    int64
-	ExceptionType   string
-	Interrupted     bool
-	AssembledOutput map[string]any // Populated only when assembleTurn == true (for staging JSONL capture)
+	Usage             catalog.Usage
+	HasExactUsage     bool
+	StartedGeneration bool
+	GeneratedChars    int64
+	ContentChunks     int64
+	StopReason        string
+	TTFT              time.Duration
+	Elapsed           time.Duration
+	PayloadBytes      int64
+	ExceptionType     string
+	Interrupted       bool
+	AssembledOutput   map[string]any // Populated only when assembleTurn == true (for staging JSONL capture)
 }
 
 type metadataPayload struct {
@@ -69,15 +72,17 @@ func StreamAndTap(dst io.Writer, flusher http.Flusher, src io.Reader, start time
 			}
 			chunk := buf[:n]
 			totalWritten += int64(n)
-			if _, wErr := dst.Write(chunk); wErr != nil {
+			_, wErr := dst.Write(chunk)
+			// Feed already-read upstream bytes into decoder pipe even if client write failed so usage/generation
+			// state in this chunk is accounted accurately before breaking.
+			_, _ = pw.Write(chunk)
+			if wErr != nil {
 				copyErr = wErr
 				break
 			}
 			if flusher != nil {
 				flusher.Flush()
 			}
-			// Best-effort feed to decoder pipe; never block client stream if decoder errored.
-			_, _ = pw.Write(chunk)
 		}
 		if rErr != nil {
 			if !errors.Is(rErr, io.EOF) {
@@ -144,7 +149,10 @@ func decodeTap(r io.Reader, assembleTurn bool) StreamSummary {
 		}
 		evType := headerString(msg.Headers, ":event-type")
 		switch evType {
+		case "messageStart":
+			sum.StartedGeneration = true
 		case "metadata":
+			sum.StartedGeneration = true
 			var meta metadataPayload
 			if json.Unmarshal(msg.Payload, &meta) == nil {
 				sum.Usage = catalog.Usage{
@@ -156,6 +164,7 @@ func decodeTap(r io.Reader, assembleTurn bool) StreamSummary {
 				sum.HasExactUsage = true
 			}
 		case "messageStop":
+			sum.StartedGeneration = true
 			var ms struct {
 				StopReason string `json:"stopReason"`
 			}
@@ -163,6 +172,7 @@ func decodeTap(r io.Reader, assembleTurn bool) StreamSummary {
 				sum.StopReason = ms.StopReason
 			}
 		case "contentBlockStart":
+			sum.StartedGeneration = true
 			if !assembleTurn {
 				continue
 			}
@@ -181,9 +191,7 @@ func decodeTap(r io.Reader, assembleTurn bool) StreamSummary {
 				b.toolName = cbs.Start.ToolUse.Name
 			}
 		case "contentBlockDelta":
-			if !assembleTurn {
-				continue
-			}
+			sum.StartedGeneration = true
 			var cbd struct {
 				ContentBlockIndex int `json:"contentBlockIndex"`
 				Delta             struct {
@@ -191,20 +199,37 @@ func decodeTap(r io.Reader, assembleTurn bool) StreamSummary {
 					ToolUse *struct {
 						Input string `json:"input"`
 					} `json:"toolUse"`
+					ReasoningContent *struct {
+						Text *string `json:"text"`
+					} `json:"reasoningContent"`
 				} `json:"delta"`
 			}
 			if json.Unmarshal(msg.Payload, &cbd) == nil {
-				b := getBlock(cbd.ContentBlockIndex)
 				if cbd.Delta.Text != nil {
-					b.hasText = true
-					b.text.WriteString(*cbd.Delta.Text)
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(*cbd.Delta.Text))
+					if assembleTurn {
+						b := getBlock(cbd.ContentBlockIndex)
+						b.hasText = true
+						b.text.WriteString(*cbd.Delta.Text)
+					}
 				}
 				if cbd.Delta.ToolUse != nil {
-					b.toolInput.WriteString(cbd.Delta.ToolUse.Input)
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(cbd.Delta.ToolUse.Input))
+					if assembleTurn {
+						b := getBlock(cbd.ContentBlockIndex)
+						b.toolInput.WriteString(cbd.Delta.ToolUse.Input)
+					}
+				}
+				if cbd.Delta.ReasoningContent != nil && cbd.Delta.ReasoningContent.Text != nil {
+					sum.ContentChunks++
+					sum.GeneratedChars += int64(len(*cbd.Delta.ReasoningContent.Text))
 				}
 			}
 		case "chunk":
 			// InvokeModelWithResponseStream payload
+			sum.StartedGeneration = true
 			var ch invokeChunkPayload
 			if json.Unmarshal(msg.Payload, &ch) == nil {
 				if ch.InvocationMetrics != nil {
@@ -217,6 +242,8 @@ func decodeTap(r io.Reader, assembleTurn bool) StreamSummary {
 					sum.HasExactUsage = true
 				} else if ch.Bytes != "" {
 					if raw, err := base64.StdEncoding.DecodeString(ch.Bytes); err == nil {
+						sum.ContentChunks++
+						sum.GeneratedChars += int64(len(raw))
 						var inner invokeChunkPayload
 						if json.Unmarshal(raw, &inner) == nil && inner.InvocationMetrics != nil {
 							sum.Usage = catalog.Usage{

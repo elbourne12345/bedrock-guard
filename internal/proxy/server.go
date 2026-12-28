@@ -219,9 +219,15 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 		}
 	}
 
-	// 3. Two-phase pre-flight micro-USD reservation
-	estUsage := s.estimatePreFlightUsage(cfg, cleanBody, isConverse)
-	reservedMicros := s.cat.CostMicros(modelID, estUsage)
+	// 3. Pin an immutable pricing snapshot for the entire request lifecycle (Reserve -> stream -> Commit)
+	// so concurrent SIGHUP pricing reloads never cause mid-stream rate skew, and compute pre-flight reservation.
+	catSnap := s.cat.Snapshot()
+	estUsage, reservedMicros, reqMaxOut, ceilErr := s.computePreFlightReservation(cfg, scopeCfg, catSnap, modelID, cleanBody, isConverse)
+	if ceilErr != nil {
+		w.Header().Set("X-Bedrock-Guard-Block-Reason", "hard_ceiling_unsupported")
+		writeProtocolError(w, outFmt, http.StatusBadRequest, "ValidationException", ceilErr.Error(), 0)
+		return
+	}
 	ticket, rej := s.ledger.Reserve(r.Context(), ledger.ReserveRequest{
 		Scope:          scopeName,
 		SessionID:      sessionID,
@@ -253,7 +259,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 			if cfg.AutoCacheMinChars <= 0 {
 				return sanitized, nil
 			}
-			targetEntry, _ := s.cat.Lookup(targetModelID)
+			targetEntry, _ := catSnap.Lookup(targetModelID)
 			mutated, count := cacheinject.MaybeInject(sanitized, targetEntry.SupportsPromptCaching, cfg.AutoCacheMinChars)
 			injectedCount.Store(int32(count))
 			return mutated, nil
@@ -269,7 +275,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 			BuildBodyForID: buildBody,
 		})
 		if dispErr != nil {
-			ticket.Rollback()
+			_ = ticket.Rollback()
 			writeProtocolError(w, outFmt, http.StatusServiceUnavailable, "ServiceUnavailableException", dispErr.Error(), 5)
 			return
 		}
@@ -292,7 +298,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	}
 
 	if dispRes.Response.StatusCode >= 400 {
-		ticket.Rollback()
+		_ = ticket.Rollback()
 		errBytes, _ := io.ReadAll(io.LimitReader(dispRes.Response.Body, 64*1024))
 		if outFmt == streamFormatBedrockBinary {
 			w.WriteHeader(dispRes.Response.StatusCode)
@@ -331,21 +337,31 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 			sum, _ = eventstream.StreamAndTap(w, flusher, dispRes.Response.Body, start, wantCapture)
 		}
 
-		if (sum.Interrupted || sum.ExceptionType != "") && !sum.HasExactUsage && sum.PayloadBytes == 0 {
-			ticket.Rollback()
+		if (sum.Interrupted || sum.ExceptionType != "") && !sum.HasExactUsage && !sum.StartedGeneration {
+			_ = ticket.Rollback()
 			return
 		}
 
 		finalUsage := sum.Usage
 		if !sum.HasExactUsage {
+			var estOut int64
+			if sum.ContentChunks > 0 || sum.GeneratedChars > 0 {
+				estOut = max64(max64(1, sum.ContentChunks), (sum.GeneratedChars+3)/4)
+			}
+			if reqMaxOut > 0 && estOut > reqMaxOut {
+				estOut = reqMaxOut
+			}
 			finalUsage = catalog.Usage{
 				InputTokens:  estUsage.InputTokens,
-				OutputTokens: max64(1, sum.PayloadBytes/4),
+				OutputTokens: estOut,
 			}
 		}
-		actualMicros := s.cat.CostMicros(dispRes.UsedModelID, finalUsage)
-		savedMicros := s.cat.CacheSavingsMicros(dispRes.UsedModelID, finalUsage)
-		ticket.Commit(actualMicros, savedMicros)
+		actualMicros := catSnap.CostMicros(dispRes.UsedModelID, finalUsage)
+		savedMicros := catSnap.CacheSavingsMicros(dispRes.UsedModelID, finalUsage)
+		if scopeCfg.ReservationMode == "hard_ceiling" && actualMicros > reservedMicros {
+			actualMicros = reservedMicros
+		}
+		_ = ticket.Commit(actualMicros, savedMicros)
 
 		if wantCapture && !sum.Interrupted && sum.ExceptionType == "" && sum.AssembledOutput != nil {
 			turn := map[string]any{
@@ -368,14 +384,21 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	// 5B. Non-streaming response
 	respBytes, readErr := io.ReadAll(dispRes.Response.Body)
 	if readErr != nil {
-		ticket.Commit(s.cat.CostMicros(dispRes.UsedModelID, catalog.Usage{InputTokens: estUsage.InputTokens}), 0)
+		inMicros := catSnap.CostMicros(dispRes.UsedModelID, catalog.Usage{InputTokens: estUsage.InputTokens})
+		if scopeCfg.ReservationMode == "hard_ceiling" && inMicros > reservedMicros {
+			inMicros = reservedMicros
+		}
+		_ = ticket.Commit(inMicros, 0)
 		return
 	}
 
 	finalUsage := extractNonStreamUsage(op, dispRes.Response.Header, respBytes, estUsage)
-	actualMicros := s.cat.CostMicros(dispRes.UsedModelID, finalUsage)
-	savedMicros := s.cat.CacheSavingsMicros(dispRes.UsedModelID, finalUsage)
-	ticket.Commit(actualMicros, savedMicros)
+	actualMicros := catSnap.CostMicros(dispRes.UsedModelID, finalUsage)
+	savedMicros := catSnap.CacheSavingsMicros(dispRes.UsedModelID, finalUsage)
+	if scopeCfg.ReservationMode == "hard_ceiling" && actualMicros > reservedMicros {
+		actualMicros = reservedMicros
+	}
+	_ = ticket.Commit(actualMicros, savedMicros)
 
 	if s.capture != nil && op == "converse" {
 		var parsed map[string]any
@@ -689,28 +712,140 @@ func buildStubUpstreamResponse(region, modelID, op string, est catalog.Usage) *r
 	}
 }
 
-func (s *Server) estimatePreFlightUsage(cfg config.Config, rawBody []byte, isConverse bool) catalog.Usage {
+func (s *Server) computePreFlightReservation(
+	cfg config.Config,
+	scopeCfg config.ScopeConfig,
+	catSnap *catalog.Snapshot,
+	modelID string,
+	rawBody []byte,
+	isConverse bool,
+) (estUsage catalog.Usage, reservedMicros int64, enforcedMaxOut int64, err error) {
+	var probe struct {
+		InferenceConfig *struct {
+			MaxTokens *int64 `json:"maxTokens"`
+		} `json:"inferenceConfig"`
+	}
+	var reqMaxTokens int64
+	hasExplicitMaxTokens := false
+	if isConverse && json.Unmarshal(rawBody, &probe) == nil && probe.InferenceConfig != nil && probe.InferenceConfig.MaxTokens != nil {
+		reqMaxTokens = *probe.InferenceConfig.MaxTokens
+		hasExplicitMaxTokens = true
+	}
+
+	if scopeCfg.ReservationMode == "hard_ceiling" {
+		if !isConverse {
+			return catalog.Usage{}, 0, 0, fmt.Errorf("hard_ceiling reservation_mode requires Converse, OpenAI, or Anthropic structured requests (raw InvokeModel payloads cannot bound output tokens)")
+		}
+		if !hasExplicitMaxTokens || reqMaxTokens <= 0 {
+			return catalog.Usage{}, 0, 0, fmt.Errorf("hard_ceiling reservation_mode requires an explicit positive maxTokens / max_tokens output limit")
+		}
+		if cfg.ReserveMaxOutputTokens > 0 && reqMaxTokens > cfg.ReserveMaxOutputTokens {
+			return catalog.Usage{}, 0, 0, fmt.Errorf("hard_ceiling reservation_mode: requested maxTokens (%d) exceeds reserve_max_output_tokens ceiling (%d)", reqMaxTokens, cfg.ReserveMaxOutputTokens)
+		}
+		if badField := findUnsupportedHardCeilingContent(rawBody); badField != "" {
+			return catalog.Usage{}, 0, 0, fmt.Errorf("hard_ceiling reservation_mode does not support opaque %q blocks whose token expansion cannot be bounded pre-flight", badField)
+		}
+
+		ring, ok := cfg.ResidencyRings[scopeCfg.Ring]
+		if !ok || len(ring.Targets) == 0 {
+			return catalog.Usage{}, 0, 0, fmt.Errorf("hard_ceiling reservation_mode: scope ring %q has no targets", scopeCfg.Ring)
+		}
+
+		hasExplicitCachePoint := bytes.Contains(rawBody, []byte(`"cachePoint"`))
+		var worstInRate, worstOutRate int64
+		for _, tc := range ring.Targets {
+			targetModel := catalog.RewriteModelID(modelID, tc.ModelRewrite)
+			entry, known := catSnap.Lookup(targetModel)
+			if !known {
+				return catalog.Usage{}, 0, 0, fmt.Errorf("hard_ceiling reservation_mode requires explicit pricing for all failover target models (unknown model %q)", targetModel)
+			}
+			inCandidate := entry.Rate.InputMicrosPerM
+			if entry.Rate.CacheReadMicrosPerM > inCandidate {
+				inCandidate = entry.Rate.CacheReadMicrosPerM
+			}
+			if (entry.SupportsPromptCaching || hasExplicitCachePoint) && entry.Rate.CacheWriteMicrosPerM > inCandidate {
+				inCandidate = entry.Rate.CacheWriteMicrosPerM
+			}
+			if inCandidate > worstInRate {
+				worstInRate = inCandidate
+			}
+			if entry.Rate.OutputMicrosPerM > worstOutRate {
+				worstOutRate = entry.Rate.OutputMicrosPerM
+			}
+		}
+
+		// 1 token per UTF-8 byte + 64 framing tokens is a strict upper bound for BPE text tokenization.
+		upperInput := int64(len(rawBody)) + 64
+		est := catalog.Usage{
+			InputTokens:  upperInput,
+			OutputTokens: reqMaxTokens,
+		}
+		worstRate := catalog.RateMicros{
+			InputMicrosPerM:      worstInRate,
+			OutputMicrosPerM:     worstOutRate,
+			CacheReadMicrosPerM:  worstInRate,
+			CacheWriteMicrosPerM: worstInRate,
+		}
+		return est, catalog.CostMicrosWithRate(worstRate, est), reqMaxTokens, nil
+	}
+
+	// Default "estimate" mode (preserves fast 3-bytes/token heuristic and ReserveMaxOutputTokens cap).
 	estInput := int64((len(rawBody) + 3) / 3)
 	if estInput < 1 {
 		estInput = 1
 	}
 	maxOut := cfg.ReserveMaxOutputTokens
-	if isConverse {
-		var probe struct {
-			InferenceConfig *struct {
-				MaxTokens int64 `json:"maxTokens"`
-			} `json:"inferenceConfig"`
-		}
-		if json.Unmarshal(rawBody, &probe) == nil && probe.InferenceConfig != nil && probe.InferenceConfig.MaxTokens > 0 {
-			if probe.InferenceConfig.MaxTokens < maxOut {
-				maxOut = probe.InferenceConfig.MaxTokens
-			}
+	if hasExplicitMaxTokens && reqMaxTokens > 0 {
+		enforcedMaxOut = reqMaxTokens
+		if reqMaxTokens < maxOut {
+			maxOut = reqMaxTokens
 		}
 	}
-	return catalog.Usage{
+	est := catalog.Usage{
 		InputTokens:  estInput,
 		OutputTokens: maxOut,
 	}
+	return est, catSnap.CostMicros(modelID, est), enforcedMaxOut, nil
+}
+
+func findUnsupportedHardCeilingContent(rawBody []byte) string {
+	var root map[string]any
+	if err := json.Unmarshal(rawBody, &root); err != nil {
+		return "invalid_json"
+	}
+	var scan func(v any) string
+	scan = func(v any) string {
+		switch node := v.(type) {
+		case map[string]any:
+			for k, child := range node {
+				switch k {
+				case "image", "document", "video", "audio", "s3Location":
+					return k
+				}
+				if hit := scan(child); hit != "" {
+					return hit
+				}
+			}
+		case []any:
+			for _, elem := range node {
+				if hit := scan(elem); hit != "" {
+					return hit
+				}
+			}
+		}
+		return ""
+	}
+	if msgs, ok := root["messages"]; ok {
+		if hit := scan(msgs); hit != "" {
+			return hit
+		}
+	}
+	if sys, ok := root["system"]; ok {
+		if hit := scan(sys); hit != "" {
+			return hit
+		}
+	}
+	return ""
 }
 
 func extractNonStreamUsage(op string, hdr http.Header, body []byte, fallback catalog.Usage) catalog.Usage {

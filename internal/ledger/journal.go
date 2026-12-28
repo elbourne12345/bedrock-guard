@@ -15,24 +15,58 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+)
+
+const (
+	// StrictOpRetention is how long conditional operation deduplication rows (op#<id>) live in DynamoDB via TTL.
+	StrictOpRetention = 48 * time.Hour
+	// StrictReplayHorizon is the maximum age of a pending adjustment eligible for replay (strictly inside StrictOpRetention
+	// with a 24-hour safety margin so stale journal entries can never replay after their op#<id> guard expires).
+	StrictReplayHorizon = 24 * time.Hour
 )
 
 var (
+	ErrExpiredAdjustmentReplay = errors.New("bedrock-guard: strict ledger adjustment exceeded replay horizon and was quarantined to prevent stale post-TTL replay")
+
 	idSeq         atomic.Uint64
 	journalFileMu sync.Mutex
 )
 
 // strictAdjustment represents a uniquely identified, idempotently replayable DynamoDB balance delta.
 type strictAdjustment struct {
-	ID          string `json:"id"`
-	Table       string `json:"table"`
-	PK          string `json:"pk"`
-	Scope       string `json:"scope,omitempty"`
-	RowEpoch    string `json:"rowEpoch,omitempty"`
-	Delta       int64  `json:"delta"`
-	Capped      bool   `json:"capped,omitempty"`
-	Attempts    int    `json:"attempts"`
-	VerifyEpoch bool   `json:"-"` // Set on entries loaded from disk journal until GetItem verifies row existence/epoch
+	ID            string `json:"id"`
+	OriginOpID    string `json:"originOpId,omitempty"`
+	Table         string `json:"table"`
+	PK            string `json:"pk"`
+	Scope         string `json:"scope,omitempty"`
+	RowEpoch      string `json:"rowEpoch,omitempty"`
+	Delta         int64  `json:"delta"`
+	Capped        bool   `json:"capped,omitempty"`
+	CreatedAtUnix int64  `json:"createdAtUnix,omitempty"`
+	ExpiresAtUnix int64  `json:"expiresAtUnix,omitempty"`
+	VerifyOrigin  bool   `json:"-"` // Set on entries loaded from disk journal until GetItem verifies table/row lineage
+	Persisted     bool   `json:"-"` // True once written to disk journal (avoids disk I/O on healthy settlements)
+}
+
+func newStrictAdjustment(id, originOpID, table, pk, scope, rowEpoch string, delta int64, capped bool, now time.Time) *strictAdjustment {
+	nowUTC := now.UTC()
+	return &strictAdjustment{
+		ID:            id,
+		OriginOpID:    originOpID,
+		Table:         table,
+		PK:            pk,
+		Scope:         scope,
+		RowEpoch:      rowEpoch,
+		Delta:         delta,
+		Capped:        capped,
+		CreatedAtUnix: nowUTC.Unix(),
+		ExpiresAtUnix: nowUTC.Add(StrictReplayHorizon).Unix(),
+	}
+}
+
+func (a *strictAdjustment) isExpired(now time.Time) bool {
+	return a.ExpiresAtUnix > 0 && now.UTC().Unix() >= a.ExpiresAtUnix
 }
 
 func (a *strictAdjustment) clone() *strictAdjustment {
@@ -159,12 +193,7 @@ func writeJournalMapLocked(path string, entries map[string]*strictAdjustment) er
 		Entries: make([]*strictAdjustment, 0, len(ids)),
 	}
 	for _, id := range ids {
-		cp := entries[id].clone()
-		if cp.Attempts < 1 {
-			// Any process recovering from disk journal must execute with conditional deduplication.
-			cp.Attempts = 1
-		}
-		payload.Entries = append(payload.Entries, cp)
+		payload.Entries = append(payload.Entries, entries[id].clone())
 	}
 
 	encoded, err := json.Marshal(payload)
@@ -259,10 +288,8 @@ func loadJournalEntries(path, table string) ([]*strictAdjustment, error) {
 	for _, e := range cur {
 		if e.Table == "" || e.Table == table {
 			cp := e.clone()
-			if cp.Attempts < 1 {
-				cp.Attempts = 1
-			}
-			cp.VerifyEpoch = true
+			cp.VerifyOrigin = true
+			cp.Persisted = true
 			out = append(out, cp)
 		}
 	}

@@ -25,8 +25,41 @@ type reviewFaultTable struct {
 	once             sync.Once
 }
 
+func isReservationTx(in *dynamodb.TransactWriteItemsInput) bool {
+	for _, ti := range in.TransactItems {
+		if ti.Update != nil {
+			if _, ok := ti.Update.ExpressionAttributeValues[":max_prior"]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (db *reviewFaultTable) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	isRes := isReservationTx(in)
+	if !isRes && db.started != nil {
+		db.once.Do(func() {
+			close(db.started)
+			select {
+			case <-db.release:
+			case <-ctx.Done():
+			}
+		})
+	}
+	out, err := db.mockDynamoTable.TransactWriteItems(ctx, in, opts...)
+	if err == nil && !isRes && db.lost.Swap(false) {
+		return nil, errors.New("ack lost after successful transaction")
+	}
+	if err == nil && !isRes && db.lostAnyAdj.Swap(false) {
+		return nil, errors.New("ack lost after retry transaction")
+	}
+	return out, err
+}
+
 func (db *reviewFaultTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
-	if in.ConditionExpression == nil && db.started != nil {
+	_, isReserve := in.ExpressionAttributeValues[":max_prior"]
+	if !isReserve && db.started != nil {
 		db.once.Do(func() {
 			close(db.started)
 			select {
@@ -36,10 +69,9 @@ func (db *reviewFaultTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateI
 		})
 	}
 	out, err := db.mockDynamoTable.UpdateItem(ctx, in, opts...)
-	if err == nil && in.ConditionExpression == nil && db.lost.Swap(false) {
+	if err == nil && !isReserve && db.lost.Swap(false) {
 		return nil, errors.New("ack lost after successful update")
 	}
-	_, isReserve := in.ExpressionAttributeValues[":max_prior"]
 	if err == nil && !isReserve && db.lostAnyAdj.Swap(false) {
 		return nil, errors.New("ack lost after conditional retry update")
 	}

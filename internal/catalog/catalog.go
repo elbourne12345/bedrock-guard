@@ -319,15 +319,30 @@ func NormalizeModelID(modelID string) string {
 	return id
 }
 
-// Lookup returns the ModelEntry and true if known, or a conservative fallback entry and false if unknown.
-func (c *Catalog) Lookup(modelID string) (ModelEntry, bool) {
+// Snapshot is an immutable, lock-free view of catalog pricing pinned for the lifetime of a single request
+// so mid-stream SIGHUP pricing reloads never cause reservation/settlement rate skew.
+type Snapshot struct {
+	data         *catalogSnapshot
+	fallbackRate RateMicros
+}
+
+// Snapshot captures the currently active immutable pricing snapshot.
+func (c *Catalog) Snapshot() *Snapshot {
 	if c == nil {
+		return &Snapshot{}
+	}
+	return &Snapshot{
+		data:         c.snap.Load(),
+		fallbackRate: c.fallbackRate,
+	}
+}
+
+// Lookup returns the ModelEntry and true if known in this snapshot, or a conservative fallback entry and false if unknown.
+func (s *Snapshot) Lookup(modelID string) (ModelEntry, bool) {
+	if s == nil || s.data == nil {
 		return ModelEntry{}, false
 	}
-	snap := c.snap.Load()
-	if snap == nil {
-		return ModelEntry{}, false
-	}
+	snap := s.data
 	if entry, ok := snap.byID[modelID]; ok {
 		return entry, true
 	}
@@ -335,7 +350,6 @@ func (c *Catalog) Lookup(modelID string) (ModelEntry, bool) {
 	if entry, ok := snap.byID[norm]; ok {
 		return entry, true
 	}
-	// Prefix match without trailing version suffix if needed (iterate deterministic snapshot slice).
 	if colonIdx := strings.Index(norm, ":"); colonIdx > 0 {
 		base := norm[:colonIdx]
 		for _, entry := range snap.models {
@@ -348,8 +362,54 @@ func (c *Catalog) Lookup(modelID string) (ModelEntry, bool) {
 		ModelID:     norm,
 		DisplayName: modelID,
 		Lifecycle:   Lifecycle{Status: "unknown"},
-		Rate:        c.fallbackRate,
+		Rate:        s.fallbackRate,
 	}, false
+}
+
+// CostMicrosWithRate computes exact integer micro-USD for a given RateMicros and token usage, rounding fractional micro-USD up.
+func CostMicrosWithRate(r RateMicros, u Usage) int64 {
+	var total int64
+	if u.InputTokens > 0 {
+		total = satAddInt64(total, mulCeilDivMillion128(u.InputTokens, r.InputMicrosPerM))
+	}
+	if u.OutputTokens > 0 {
+		total = satAddInt64(total, mulCeilDivMillion128(u.OutputTokens, r.OutputMicrosPerM))
+	}
+	if u.CacheReadInputTokens > 0 {
+		total = satAddInt64(total, mulCeilDivMillion128(u.CacheReadInputTokens, r.CacheReadMicrosPerM))
+	}
+	if u.CacheWriteInputTokens > 0 {
+		total = satAddInt64(total, mulCeilDivMillion128(u.CacheWriteInputTokens, r.CacheWriteMicrosPerM))
+	}
+	return total
+}
+
+// CostMicros computes exact integer micro-USD for a given model and token usage under this pinned snapshot.
+func (s *Snapshot) CostMicros(modelID string, u Usage) int64 {
+	entry, _ := s.Lookup(modelID)
+	return CostMicrosWithRate(entry.Rate, u)
+}
+
+// CacheSavingsMicros returns how many micro-USD were saved on cache reads compared to uncached input tokens under this snapshot.
+func (s *Snapshot) CacheSavingsMicros(modelID string, u Usage) int64 {
+	if u.CacheReadInputTokens <= 0 {
+		return 0
+	}
+	entry, _ := s.Lookup(modelID)
+	r := entry.Rate
+	if r.InputMicrosPerM <= r.CacheReadMicrosPerM {
+		return 0
+	}
+	diff := r.InputMicrosPerM - r.CacheReadMicrosPerM
+	return mulFloorDivMillion128(u.CacheReadInputTokens, diff)
+}
+
+// Lookup returns the ModelEntry and true if known, or a conservative fallback entry and false if unknown.
+func (c *Catalog) Lookup(modelID string) (ModelEntry, bool) {
+	if c == nil {
+		return ModelEntry{}, false
+	}
+	return c.Snapshot().Lookup(modelID)
 }
 
 // RewriteModelID applies target failover rewriting ("keep", "strip_prefix", or "prefix:eu" / "prefix:us" / "prefix:global").
@@ -427,36 +487,18 @@ func satAddInt64(a, b int64) int64 {
 
 // CostMicros computes exact integer micro-USD for a given model and token usage, rounding fractional micro-USD up.
 func (c *Catalog) CostMicros(modelID string, u Usage) int64 {
-	entry, _ := c.Lookup(modelID)
-	r := entry.Rate
-	var total int64
-	if u.InputTokens > 0 {
-		total = satAddInt64(total, mulCeilDivMillion128(u.InputTokens, r.InputMicrosPerM))
+	if c == nil {
+		return 0
 	}
-	if u.OutputTokens > 0 {
-		total = satAddInt64(total, mulCeilDivMillion128(u.OutputTokens, r.OutputMicrosPerM))
-	}
-	if u.CacheReadInputTokens > 0 {
-		total = satAddInt64(total, mulCeilDivMillion128(u.CacheReadInputTokens, r.CacheReadMicrosPerM))
-	}
-	if u.CacheWriteInputTokens > 0 {
-		total = satAddInt64(total, mulCeilDivMillion128(u.CacheWriteInputTokens, r.CacheWriteMicrosPerM))
-	}
-	return total
+	return c.Snapshot().CostMicros(modelID, u)
 }
 
 // CacheSavingsMicros returns how many micro-USD were saved on cache reads compared to uncached input tokens.
 func (c *Catalog) CacheSavingsMicros(modelID string, u Usage) int64 {
-	if u.CacheReadInputTokens <= 0 {
+	if c == nil {
 		return 0
 	}
-	entry, _ := c.Lookup(modelID)
-	r := entry.Rate
-	if r.InputMicrosPerM <= r.CacheReadMicrosPerM {
-		return 0
-	}
-	diff := r.InputMicrosPerM - r.CacheReadMicrosPerM
-	return mulFloorDivMillion128(u.CacheReadInputTokens, diff)
+	return c.Snapshot().CacheSavingsMicros(modelID, u)
 }
 
 // USDToMicros converts a float USD limit (from config/env) into integer micro-USD, saturating at math.MaxInt64.
