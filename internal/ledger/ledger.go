@@ -185,13 +185,16 @@ type MemoryLedger struct {
 	seededKeys             map[string]bool            // Keys that have completed at least one confirmed remote balance read
 	mixedVersionConflicts  atomic.Int64               // Cumulative distinct same-(epoch,rev) balance changes observed from legacy unversioned writers
 
-	strictPending   map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
-	quarantined     map[string]*strictAdjustment // Expired (>=24h) WAL entries preserved in .quarantine.json awaiting manual reconciliation
-	quarantineErr   error                        // Persistent alert surfaced across flushes & restarts while quarantined entries remain unresolved
-	unpersistedKeys map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
-	keySyncErrs     map[string]error             // Unresolved per-key DynamoDB/journal sync errors
-	lastSyncErr     error                        // Most recent unresolved sync error across any key
-	closeErr        error                        // Any error encountered while flushing during Close()
+	strictPending        map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
+	quarantined          map[string]*strictAdjustment // Expired (>=24h) WAL entries preserved in .quarantine.json awaiting manual reconciliation
+	quarantinedByScope   map[string]int               // Per-scope unresolved quarantine entry counts
+	quarantinedUnscoped  int                          // Count of quarantined entries whose scope could not be classified
+	quarantineStorageErr error                        // Unscoped storage failure reading or writing .quarantine.json
+	quarantineErr        error                        // Concise aggregate quarantine error surfaced via Err()
+	unpersistedKeys      map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
+	keySyncErrs          map[string]error             // Unresolved per-key DynamoDB/journal sync errors
+	lastSyncErr          error                        // Most recent unresolved sync error across any key
+	closeErr             error                        // Any error encountered while flushing during Close()
 
 	ddbClient   DynamoAPI
 	ddbTable    string
@@ -242,6 +245,7 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		seededKeys:             make(map[string]bool),
 		strictPending:          make(map[string]*strictAdjustment),
 		quarantined:            make(map[string]*strictAdjustment),
+		quarantinedByScope:     make(map[string]int),
 		unpersistedKeys:        make(map[string]bool),
 		keySyncErrs:            make(map[string]error),
 		stopCh:                 make(chan struct{}),
@@ -261,6 +265,13 @@ func (m *MemoryLedger) QuarantinedAdjustments() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.quarantined)
+}
+
+func formatScopedExpiredErr(scope string) error {
+	if scope != "" {
+		return fmt.Errorf("%w (scope %q awaiting manual reconciliation)", ErrExpiredAdjustmentReplay, scope)
+	}
+	return fmt.Errorf("%w (awaiting manual reconciliation)", ErrExpiredAdjustmentReplay)
 }
 
 func (m *MemoryLedger) prepareQuarantineCopy(src *strictAdjustment, now time.Time) *strictAdjustment {
@@ -287,27 +298,96 @@ func (m *MemoryLedger) prepareQuarantineCopy(src *strictAdjustment, now time.Tim
 	return cp
 }
 
+func (m *MemoryLedger) entryScopeLocked(e *strictAdjustment) string {
+	if e == nil {
+		return ""
+	}
+	if e.Scope != "" {
+		return e.Scope
+	}
+	if wm, ok := m.lookupKeyWindowLocked(e.PK); ok {
+		return wm.scope
+	}
+	return ""
+}
+
+func (m *MemoryLedger) rebuildQuarantineCountsLocked() {
+	m.quarantinedByScope = make(map[string]int)
+	m.quarantinedUnscoped = 0
+	for _, e := range m.quarantined {
+		sc := m.entryScopeLocked(e)
+		if sc != "" {
+			m.quarantinedByScope[sc]++
+		} else {
+			m.quarantinedUnscoped++
+		}
+	}
+	m.refreshQuarantineErrLocked()
+}
+
 func (m *MemoryLedger) refreshQuarantineErrLocked() {
-	if len(m.quarantined) == 0 {
-		m.quarantineErr = nil
-		return
+	var parts []error
+	if m.quarantineStorageErr != nil {
+		parts = append(parts, m.quarantineStorageErr)
 	}
-	ids := make([]string, 0, len(m.quarantined))
-	for id := range m.quarantined {
-		ids = append(ids, id)
+	if len(m.quarantined) > 0 {
+		parts = append(parts, fmt.Errorf(
+			"%w (%d unresolved expired adjustment(s) awaiting manual reconciliation)",
+			ErrExpiredAdjustmentReplay,
+			len(m.quarantined),
+		))
 	}
-	sort.Strings(ids)
-	first := m.quarantined[ids[0]]
-	m.quarantineErr = fmt.Errorf(
-		"%w: %d unresolved expired journal entry(ies) preserved in %q for manual DynamoDB reconciliation (first id=%s opKey=%s pk=%s delta=%d)",
-		ErrExpiredAdjustmentReplay,
-		len(m.quarantined),
-		QuarantineJournalPath(m.journalPath),
-		first.ID,
-		first.OpKey,
-		first.PK,
-		first.Delta,
-	)
+	m.quarantineErr = errors.Join(parts...)
+}
+
+func (m *MemoryLedger) scopeSyncErrorMsgLocked(scope, hKey, dKey string) string {
+	if e := m.keySyncErrs[hKey]; e != nil {
+		return e.Error()
+	}
+	if e := m.keySyncErrs[dKey]; e != nil {
+		return e.Error()
+	}
+	if len(m.keySyncErrs) > 0 {
+		otherKeys := make([]string, 0, len(m.keySyncErrs))
+		for k := range m.keySyncErrs {
+			if wm, ok := m.lookupKeyWindowLocked(k); ok && wm.scope == scope {
+				otherKeys = append(otherKeys, k)
+			}
+		}
+		if len(otherKeys) > 0 {
+			sort.Strings(otherKeys)
+			return m.keySyncErrs[otherKeys[0]].Error()
+		}
+	} else if m.lastSyncErr != nil {
+		return m.lastSyncErr.Error()
+	}
+	if m.quarantineStorageErr != nil {
+		return m.quarantineStorageErr.Error()
+	}
+	if cnt := m.quarantinedByScope[scope]; cnt > 0 {
+		return fmt.Sprintf("%s (%d unresolved expired adjustment(s) awaiting manual reconciliation)", ErrExpiredAdjustmentReplay.Error(), cnt)
+	}
+	if m.quarantinedUnscoped > 0 {
+		return fmt.Sprintf("%s (%d unscoped unresolved expired adjustment(s) awaiting manual reconciliation)", ErrExpiredAdjustmentReplay.Error(), m.quarantinedUnscoped)
+	}
+	return ""
+}
+
+func (m *MemoryLedger) redactKeyLabelLocked(pk string) (scope, windowKind, label string) {
+	if wm, ok := m.lookupKeyWindowLocked(pk); ok {
+		if wm.kind == 's' {
+			return wm.scope, "s", wm.scope + "|s|[redacted]"
+		}
+		return wm.scope, string(wm.kind), pk
+	}
+	return "", "", "[unclassified]"
+}
+
+func (m *MemoryLedger) redactKeyLabel(pk string) string {
+	m.mu.Lock()
+	_, _, lbl := m.redactKeyLabelLocked(pk)
+	m.mu.Unlock()
+	return lbl
 }
 
 func (m *MemoryLedger) loadQuarantineOnStartup() {
@@ -318,14 +398,16 @@ func (m *MemoryLedger) loadQuarantineOnStartup() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
-		m.quarantineErr = fmt.Errorf("load quarantine journal: %w", err)
+		m.quarantineStorageErr = sanitizeStorageErr("load quarantine journal", err)
+		m.refreshQuarantineErrLocked()
 		return
 	}
+	m.quarantineStorageErr = nil
 	m.quarantined = make(map[string]*strictAdjustment, len(entries))
 	for _, e := range entries {
 		m.quarantined[e.ID] = e
 	}
-	m.refreshQuarantineErrLocked()
+	m.rebuildQuarantineCountsLocked()
 }
 
 func (m *MemoryLedger) syncQuarantineFromDisk() {
@@ -333,7 +415,7 @@ func (m *MemoryLedger) syncQuarantineFromDisk() {
 		return
 	}
 	m.mu.Lock()
-	hadQuarantine := len(m.quarantined) > 0 || m.quarantineErr != nil
+	hadQuarantine := len(m.quarantined) > 0 || m.quarantineStorageErr != nil || m.quarantineErr != nil
 	m.mu.Unlock()
 	if !hadQuarantine {
 		return
@@ -1242,13 +1324,15 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 
 		// Enforce bounded replay horizon strictly inside DynamoDB op#<id> TTL retention.
 		if snapAdj.isExpired(now) {
-			expErr := fmt.Errorf("%w (id=%s pk=%s)", ErrExpiredAdjustmentReplay, snapAdj.ID, snapAdj.PK)
 			qCopy := m.prepareQuarantineCopy(snapAdj, now)
+			expErr := formatScopedExpiredErr(qCopy.Scope)
 			if qErr := upsertQuarantineEntries(m.journalPath, []*strictAdjustment{qCopy}, now); qErr != nil {
-				joined := errors.Join(expErr, fmt.Errorf("persist quarantine journal: %w", qErr))
+				storageErr := sanitizeStorageErr("persist quarantine journal", qErr)
+				joined := errors.Join(expErr, storageErr)
 				m.mu.Lock()
+				m.quarantineStorageErr = storageErr
+				m.refreshQuarantineErrLocked()
 				m.keySyncErrs[snapAdj.PK] = joined
-				m.lastSyncErr = joined
 				m.mu.Unlock()
 				errs = append(errs, joined)
 				m.unlockKey(candidate.PK)
@@ -1264,16 +1348,15 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 			if !m.hasPendingForKeyLocked(snapAdj.PK) {
 				delete(m.keySyncErrs, snapAdj.PK)
 			}
+			m.quarantineStorageErr = nil
 			m.quarantined[qCopy.ID] = qCopy
-			m.refreshQuarantineErrLocked()
-			qPath := QuarantineJournalPath(m.journalPath)
+			m.rebuildQuarantineCountsLocked()
+			totalQuarantined := len(m.quarantined)
 			m.mu.Unlock()
 			slog.Error("quarantined expired strict WAL ledger adjustment past 24h replay horizon; manual DynamoDB reconciliation required",
-				"quarantine_path", qPath,
-				"id", qCopy.ID,
-				"op_key", qCopy.OpKey,
-				"pk", qCopy.PK,
-				"delta_micros", qCopy.Delta,
+				"scope", qCopy.Scope,
+				"window_kind", qCopy.WindowKind,
+				"quarantined_total", totalQuarantined,
 			)
 			if wasPersisted {
 				removedIDs = append(removedIDs, snapAdj.ID)
@@ -1517,8 +1600,15 @@ func (m *MemoryLedger) Snapshot() []ScopeStatus {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]ScopeStatus, 0, len(m.scopeLimits))
-	for scope, lim := range m.scopeLimits {
+	scopes := make([]string, 0, len(m.scopeLimits))
+	for scope := range m.scopeLimits {
+		scopes = append(scopes, scope)
+	}
+	sort.Strings(scopes)
+
+	out := make([]ScopeStatus, 0, len(scopes))
+	for _, scope := range scopes {
+		lim := m.scopeLimits[scope]
 		hKey := scope + "|h|" + hourBucket
 		dKey := scope + "|d|" + dayBucket
 		var hSpent, dSpent int64
@@ -1530,7 +1620,6 @@ func (m *MemoryLedger) Snapshot() []ScopeStatus {
 			dSpent = m.daily[dKey]
 		}
 		var pendingMicros int64
-		var syncErrMsg string
 		if m.ddbStrict {
 			pendingMicros = m.sumPendingStrictLocked(hKey)
 			if pendingMicros == 0 {
@@ -1539,15 +1628,7 @@ func (m *MemoryLedger) Snapshot() []ScopeStatus {
 		} else {
 			pendingMicros = satAdd(m.sumAsyncBatchesLocked(hKey), m.pendingDelta[hKey])
 		}
-		if e := m.keySyncErrs[hKey]; e != nil {
-			syncErrMsg = e.Error()
-		} else if e := m.keySyncErrs[dKey]; e != nil {
-			syncErrMsg = e.Error()
-		} else if m.lastSyncErr != nil {
-			syncErrMsg = m.lastSyncErr.Error()
-		} else if m.quarantineErr != nil {
-			syncErrMsg = m.quarantineErr.Error()
-		}
+		syncErrMsg := m.scopeSyncErrorMsgLocked(scope, hKey, dKey)
 		out = append(out, ScopeStatus{
 			Scope:                scope,
 			HourBucket:           hourBucket,
@@ -1726,8 +1807,7 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			continue
 		}
 		if b.isExpired(now) {
-			expErr := fmt.Errorf("%w (id=%s pk=%s)", ErrExpiredAdjustmentReplay, b.ID, b.PK)
-			wasPersisted, qErr := m.quarantineExpiredAsyncBatch(b, now, expErr)
+			wasPersisted, expErr, qErr := m.quarantineExpiredAsyncBatch(b, now)
 			if qErr != nil {
 				failedPKs[b.PK] = true
 				errs = append(errs, qErr)
@@ -1745,7 +1825,7 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 		if err != nil {
 			failedPKs[b.PK] = true
 			m.finishFailedAsyncBatchAttempt(b.ID, b.PK, confirmedNotApplied, err)
-			errs = append(errs, fmt.Errorf("%s: %w", b.PK, err))
+			errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(b.PK), err))
 			continue
 		}
 
@@ -1755,13 +1835,13 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			removedIDs = append(removedIDs, b.ID)
 		}
 		if gErr != nil {
-			errs = append(errs, fmt.Errorf("%s balance read: %w", b.PK, gErr))
+			errs = append(errs, fmt.Errorf("%s balance read: %w", m.redactKeyLabel(b.PK), gErr))
 		}
 	}
 
 	if len(removedIDs) > 0 {
 		if rErr := removeJournalEntries(m.journalPath, removedIDs); rErr != nil {
-			rWrap := fmt.Errorf("clean async ledger journal: %w", rErr)
+			rWrap := sanitizeStorageErr("clean async ledger journal", rErr)
 			m.mu.Lock()
 			m.lastSyncErr = rWrap
 			m.mu.Unlock()
@@ -1817,15 +1897,18 @@ func (m *MemoryLedger) finishFailedAsyncBatchAttempt(id, pk string, confirmedNot
 	m.mu.Unlock()
 }
 
-func (m *MemoryLedger) quarantineExpiredAsyncBatch(b *strictAdjustment, now time.Time, expErr error) (bool, error) {
+func (m *MemoryLedger) quarantineExpiredAsyncBatch(b *strictAdjustment, now time.Time) (bool, error, error) {
 	qCopy := m.prepareQuarantineCopy(b, now)
+	expErr := formatScopedExpiredErr(qCopy.Scope)
 	if qErr := upsertQuarantineEntries(m.journalPath, []*strictAdjustment{qCopy}, now); qErr != nil {
-		joined := errors.Join(expErr, fmt.Errorf("persist quarantine journal: %w", qErr))
+		storageErr := sanitizeStorageErr("persist quarantine journal", qErr)
+		joined := errors.Join(expErr, storageErr)
 		m.mu.Lock()
+		m.quarantineStorageErr = storageErr
+		m.refreshQuarantineErrLocked()
 		m.keySyncErrs[b.PK] = joined
-		m.lastSyncErr = joined
 		m.mu.Unlock()
-		return false, joined
+		return false, expErr, joined
 	}
 
 	wasPersisted := false
@@ -1846,20 +1929,19 @@ func (m *MemoryLedger) quarantineExpiredAsyncBatch(b *strictAdjustment, now time
 	if !m.hasAsyncBatchForKeyLocked(b.PK) && !m.unpersistedKeys[b.PK] && !m.staleReadKeys[b.PK] {
 		delete(m.keySyncErrs, b.PK)
 	}
+	m.quarantineStorageErr = nil
 	m.quarantined[qCopy.ID] = qCopy
-	m.refreshQuarantineErrLocked()
+	m.rebuildQuarantineCountsLocked()
+	totalQuarantined := len(m.quarantined)
 	m.syncLocalMirrorLocked(b.PK)
-	qPath := QuarantineJournalPath(m.journalPath)
 	m.mu.Unlock()
 
 	slog.Error("quarantined expired async WAL ledger batch past 24h replay horizon; manual DynamoDB reconciliation required",
-		"quarantine_path", qPath,
-		"id", qCopy.ID,
-		"op_key", qCopy.OpKey,
-		"pk", qCopy.PK,
-		"delta_micros", qCopy.Delta,
+		"scope", qCopy.Scope,
+		"window_kind", qCopy.WindowKind,
+		"quarantined_total", totalQuarantined,
 	)
-	return wasPersisted, nil
+	return wasPersisted, expErr, nil
 }
 
 func (m *MemoryLedger) retireAsyncEpochLocked(pk, ep string) {
@@ -1875,7 +1957,9 @@ func (m *MemoryLedger) retireAsyncEpochLocked(pk, ep string) {
 }
 
 type mixedVersionConflictAlert struct {
-	pk           string
+	scope        string
+	windowKind   string
+	keyLabel     string
 	epoch        string
 	rev          int64
 	prevObserved int64
@@ -1888,7 +1972,9 @@ func logMixedVersionConflict(a *mixedVersionConflictAlert) {
 		return
 	}
 	slog.Warn("detected mixed-version DynamoDB bucket mutation without rev increment; retaining conservative higher spend floor until versioned write reconciles",
-		"pk", a.pk,
+		"scope", a.scope,
+		"window_kind", a.windowKind,
+		"bucket_key", a.keyLabel,
 		"epoch", a.epoch,
 		"rev", a.rev,
 		"prev_observed_spent_micros", a.prevObserved,
@@ -1990,8 +2076,11 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 					if readSeq > m.asyncPublishedReadSeq[pk] {
 						m.asyncPublishedReadSeq[pk] = readSeq
 					}
+					sc, wk, lbl := m.redactKeyLabelLocked(pk)
 					alert := &mixedVersionConflictAlert{
-						pk:           pk,
+						scope:        sc,
+						windowKind:   wk,
+						keyLabel:     lbl,
 						epoch:        m.asyncRemoteEpoch[pk],
 						rev:          curRev,
 						prevObserved: lastObs,

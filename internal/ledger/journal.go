@@ -158,15 +158,30 @@ func ensureNotSymlink(path string) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return err
+		return sanitizeStorageErr("stat ledger journal", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink ledger journal path %q", path)
+		return errors.New("refusing symlink ledger journal target")
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("ledger journal path %q is not a regular file", path)
+		return errors.New("ledger journal target is not a regular file")
 	}
 	return nil
+}
+
+func sanitizeStorageErr(prefix string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return fmt.Errorf("%s (%s): %w", prefix, pathErr.Op, pathErr.Err)
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return fmt.Errorf("%s (%s): %w", prefix, linkErr.Op, linkErr.Err)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 func readJournalMapLocked(path string) (map[string]*strictAdjustment, error) {
