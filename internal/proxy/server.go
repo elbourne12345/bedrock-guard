@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -46,10 +47,12 @@ type Server struct {
 	capture   *capture.Sink
 	mcp       *mcpstatus.Handler
 
-	totalRequests      atomic.Int64
-	cacheInjectedCount atomic.Int64
-	legacyMu           sync.Mutex
-	legacyHits         map[string]int64
+	totalRequests           atomic.Int64
+	cacheInjectedCount      atomic.Int64
+	hardCeilingBreaches     atomic.Int64
+	hardCeilingExcessMicros atomic.Int64
+	legacyMu                sync.Mutex
+	legacyHits              map[string]int64
 }
 
 func NewServer(
@@ -107,11 +110,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rawPath == "/status":
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"budgets":      s.BudgetSnapshot(),
-			"regions":      s.HealthSnapshot(),
-			"legacyModels": s.LegacyUsageSnapshot(),
-			"failovers":    s.router.TotalFailovers(),
-			"loopTrips":    s.loopGuard.TrippedTotal(),
+			"budgets":               s.BudgetSnapshot(),
+			"regions":               s.HealthSnapshot(),
+			"legacyModels":          s.LegacyUsageSnapshot(),
+			"failovers":             s.router.TotalFailovers(),
+			"loopTrips":             s.loopGuard.TrippedTotal(),
+			"hardCeilingBreaches":   s.hardCeilingBreaches.Load(),
+			"hardCeilingExcessUsd":  float64(s.hardCeilingExcessMicros.Load()) / float64(catalog.MicrosPerUSD),
 		})
 		return
 	case rawPath == "/metrics":
@@ -239,6 +244,11 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 		},
 	})
 	if rej != nil {
+		if rej.Uncertain {
+			w.Header().Set("X-Bedrock-Guard-Block-Reason", "ledger_uncertain")
+			writeProtocolError(w, outFmt, http.StatusServiceUnavailable, "ServiceUnavailableException", rej.Error(), rej.RetryAfterSec)
+			return
+		}
 		w.Header().Set("X-Bedrock-Guard-Block-Reason", "budget_exceeded")
 		writeProtocolError(w, outFmt, http.StatusTooManyRequests, "ThrottlingException", rej.Error(), rej.RetryAfterSec)
 		return
@@ -359,7 +369,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 		actualMicros := catSnap.CostMicros(dispRes.UsedModelID, finalUsage)
 		savedMicros := catSnap.CacheSavingsMicros(dispRes.UsedModelID, finalUsage)
 		if scopeCfg.ReservationMode == "hard_ceiling" && actualMicros > reservedMicros {
-			actualMicros = reservedMicros
+			s.recordHardCeilingBreach(scopeName, dispRes.UsedModelID, reservedMicros, actualMicros)
 		}
 		_ = ticket.Commit(actualMicros, savedMicros)
 
@@ -386,7 +396,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	if readErr != nil {
 		inMicros := catSnap.CostMicros(dispRes.UsedModelID, catalog.Usage{InputTokens: estUsage.InputTokens})
 		if scopeCfg.ReservationMode == "hard_ceiling" && inMicros > reservedMicros {
-			inMicros = reservedMicros
+			s.recordHardCeilingBreach(scopeName, dispRes.UsedModelID, reservedMicros, inMicros)
 		}
 		_ = ticket.Commit(inMicros, 0)
 		return
@@ -396,7 +406,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	actualMicros := catSnap.CostMicros(dispRes.UsedModelID, finalUsage)
 	savedMicros := catSnap.CacheSavingsMicros(dispRes.UsedModelID, finalUsage)
 	if scopeCfg.ReservationMode == "hard_ceiling" && actualMicros > reservedMicros {
-		actualMicros = reservedMicros
+		s.recordHardCeilingBreach(scopeName, dispRes.UsedModelID, reservedMicros, actualMicros)
 	}
 	_ = ticket.Commit(actualMicros, savedMicros)
 
@@ -899,6 +909,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter) {
 	fmt.Fprintf(&sb, "# TYPE bedrock_guard_cache_points_injected_total counter\n")
 	fmt.Fprintf(&sb, "bedrock_guard_cache_points_injected_total %d\n", s.cacheInjectedCount.Load())
 
+	fmt.Fprintf(&sb, "# HELP bedrock_guard_hard_ceiling_breaches_total Total requests whose observed cost exceeded their hard_ceiling pre-flight reservation.\n")
+	fmt.Fprintf(&sb, "# TYPE bedrock_guard_hard_ceiling_breaches_total counter\n")
+	fmt.Fprintf(&sb, "bedrock_guard_hard_ceiling_breaches_total %d\n", s.hardCeilingBreaches.Load())
+
+	fmt.Fprintf(&sb, "# HELP bedrock_guard_hard_ceiling_excess_usd_total Cumulative observed USD above hard_ceiling pre-flight reservations.\n")
+	fmt.Fprintf(&sb, "# TYPE bedrock_guard_hard_ceiling_excess_usd_total counter\n")
+	fmt.Fprintf(&sb, "bedrock_guard_hard_ceiling_excess_usd_total %.6f\n", float64(s.hardCeilingExcessMicros.Load())/float64(catalog.MicrosPerUSD))
+
 	budgets := s.BudgetSnapshot()
 	sort.Slice(budgets, func(i, j int) bool { return budgets[i].Scope < budgets[j].Scope })
 	for _, b := range budgets {
@@ -921,6 +939,22 @@ func (s *Server) handleMetrics(w http.ResponseWriter) {
 		fmt.Fprintf(&sb, "bedrock_guard_legacy_model_requests_total{model_id=%q,status=%q} %d\n", l.ModelID, l.Status, l.Requests)
 	}
 	_, _ = w.Write([]byte(sb.String()))
+}
+
+func (s *Server) recordHardCeilingBreach(scope, modelID string, reservedMicros, observedMicros int64) {
+	excess := observedMicros - reservedMicros
+	if excess <= 0 {
+		return
+	}
+	s.hardCeilingBreaches.Add(1)
+	s.hardCeilingExcessMicros.Add(excess)
+	slog.Warn("hard_ceiling reservation exceeded by observed cost",
+		"scope", scope,
+		"model", modelID,
+		"reserved_micros", reservedMicros,
+		"observed_micros", observedMicros,
+		"excess_micros", excess,
+	)
 }
 
 func (s *Server) recordLegacyHit(modelID string) {

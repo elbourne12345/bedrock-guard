@@ -24,12 +24,13 @@ import (
 // retryWire exercises the real AWS Go SDK v2 DynamoDB client and standard retry loop over an in-memory
 // HTTP transport without contacting AWS, injecting post-commit HTTP 500 ambiguous write outcomes.
 type retryWire struct {
-	mu     sync.Mutex
-	phase  string
-	fired  bool
-	rows   map[string]int64
-	epochs map[string]string
-	ops    map[string]bool
+	mu      sync.Mutex
+	phase   string
+	fired   bool
+	rows    map[string]int64
+	epochs  map[string]string
+	ops     map[string]bool
+	opKinds map[string]string
 }
 
 type wireAttr struct {
@@ -40,10 +41,11 @@ type wireAttr struct {
 
 func newRetryWire(phase string) *retryWire {
 	return &retryWire{
-		phase:  phase,
-		rows:   make(map[string]int64),
-		epochs: make(map[string]string),
-		ops:    make(map[string]bool),
+		phase:   phase,
+		rows:    make(map[string]int64),
+		epochs:  make(map[string]string),
+		ops:     make(map[string]bool),
+		opKinds: make(map[string]string),
 	}
 }
 
@@ -84,6 +86,9 @@ func (d *retryWire) Do(r *http.Request) (*http.Response, error) {
 		k := q.Key["pk"].S
 		if strings.HasPrefix(k, "op#") {
 			if d.ops[k] {
+				if kind := d.opKinds[k]; kind != "" {
+					return respond(200, fmt.Sprintf(`{"Item":{"pk":{"S":%q},"kind":{"S":%q}}}`, k, kind))
+				}
 				return respond(200, fmt.Sprintf(`{"Item":{"pk":{"S":%q}}}`, k))
 			}
 			return respond(200, `{}`)
@@ -163,7 +168,9 @@ func (d *retryWire) Do(r *http.Request) (*http.Response, error) {
 		// Commit transaction atomically.
 		for _, ti := range q.TransactItems {
 			if ti.Put != nil {
-				d.ops[ti.Put.Item["pk"].S] = true
+				opPK := ti.Put.Item["pk"].S
+				d.ops[opPK] = true
+				d.opKinds[opPK] = ti.Put.Item["kind"].S
 			} else if ti.Update != nil {
 				k := ti.Update.Key["pk"].S
 				v := ti.Update.ExpressionAttributeValues

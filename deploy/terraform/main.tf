@@ -57,7 +57,7 @@ resource "aws_dynamodb_table" "ledger" {
   }
 
   ttl {
-    attribute_name = "expires_at"
+    attribute_name = "ttl"
     enabled        = true
   }
 
@@ -74,4 +74,14 @@ output "resolved_container_image" {
 output "ledger_table_name" {
   value       = aws_dynamodb_table.ledger.name
   description = "DynamoDB table name to pass to BG_DYNAMODB_TABLE."
+}
+
+output "ledger_required_iam_actions" {
+  value = [
+    "dynamodb:PutItem",
+    "dynamodb:UpdateItem",
+    "dynamodb:GetItem",
+    "dynamodb:ConditionCheckItem",
+  ]
+  description = "Table-scoped DynamoDB IAM actions required on aws_dynamodb_table.ledger.arn for TransactWriteItems deduplication."
 }

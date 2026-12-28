@@ -50,6 +50,15 @@ export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
 ./bedrock-guard healthcheck                           # Zero-shell distroless container health probe
 ```
 
+## Reservation Modes & Distributed DynamoDB Requirements
+
+- **`reservation_mode: "estimate"` (default):** Uses a fast 3-bytes/token input estimate capped at `reserve_max_output_tokens`, then settles exact micro-USD cost from Bedrock's response `usage` / `metadata` frame (persisting failed adjustments to a local `0600` crash-recovery WAL journal).
+- **`reservation_mode: "hard_ceiling"` (`BG_RESERVATION_MODE=hard_ceiling`):** Designed for stateless multi-host Fargate/EKS deployments requiring a strict pre-flight upper bound where `actual <= reserved` even across failover and prompt-cache writes:
+  - Requires structured Converse, OpenAI (`/v1/chat/completions`), or Anthropic (`/v1/messages`) requests with an explicit positive output token limit (`inferenceConfig.maxTokens`, OpenAI `max_tokens` / `max_completion_tokens`, or Anthropic `max_tokens` `<= reserve_max_output_tokens`).
+  - Explicitly rejects (`400 ValidationException`, `$0.00` budget impact) raw `InvokeModel` payloads, missing/oversized output limits, opaque multimodal/S3 blocks (`image`, `document`, `video`, `audio`, `s3Location`), and residency rings containing unpriced target models.
+  - Reserves worst-case input (`1 token/byte + 64`) and output tokens across the highest `(Input, CacheRead, CacheWrite)` and `Output` rates in the scope's failover ring, while still committing full observed cost and emitting `bedrock_guard_hard_ceiling_breaches_total` / `hardCeilingBreaches` alerts if observed cost ever exceeds the reservation.
+- **DynamoDB Ledger Table (`state.backend: "dynamodb"`):** Partition key `pk` (`S`), TTL attribute `ttl` (`N`), and table-scoped task IAM permissions `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:GetItem`, and `dynamodb:ConditionCheckItem` (configured automatically in [`deploy/cloudformation/fargate.yaml`](deploy/cloudformation/fargate.yaml)).
+
 ## Deployment Packages
 
 - **1-Click AWS CloudFormation (ECS Fargate + DynamoDB):** [`deploy/cloudformation/fargate.yaml`](deploy/cloudformation/fargate.yaml)

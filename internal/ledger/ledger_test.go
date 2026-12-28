@@ -19,6 +19,7 @@ import (
 type mockDynamoItem struct {
 	spent      int64
 	epoch      string
+	kind       string
 	appliedAdj map[string]bool
 }
 
@@ -68,6 +69,9 @@ func encodeMockItemAttrs(pk string, it *mockDynamoItem) map[string]types.Attribu
 	}
 	if it.epoch != "" {
 		attrs["epoch"] = &types.AttributeValueMemberS{Value: it.epoch}
+	}
+	if it.kind != "" {
+		attrs["kind"] = &types.AttributeValueMemberS{Value: it.kind}
 	}
 	if len(it.appliedAdj) > 0 {
 		ss := make([]string, 0, len(it.appliedAdj))
@@ -207,7 +211,11 @@ func (db *mockDynamoTable) TransactWriteItems(_ context.Context, in *dynamodb.Tr
 	for _, ti := range in.TransactItems {
 		if ti.Put != nil {
 			pk := ti.Put.Item["pk"].(*types.AttributeValueMemberS).Value
-			db.items[pk] = &mockDynamoItem{appliedAdj: make(map[string]bool)}
+			var kind string
+			if kAttr, ok := ti.Put.Item["kind"].(*types.AttributeValueMemberS); ok {
+				kind = kAttr.Value
+			}
+			db.items[pk] = &mockDynamoItem{kind: kind, appliedAdj: make(map[string]bool)}
 		} else if ti.Update != nil {
 			pk := ti.Update.Key["pk"].(*types.AttributeValueMemberS).Value
 			deltaStr := ti.Update.ExpressionAttributeValues[":d"].(*types.AttributeValueMemberN).Value

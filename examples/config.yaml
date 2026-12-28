@@ -33,6 +33,7 @@ scopes:
   team-support-agent:
     ring: "uk_eu_strict"
     match_token_env: "BG_KEY_SUPPORT"
+    reservation_mode: "estimate" # Or "hard_ceiling" for stateless hosts requiring enforced worst-case pre-flight bounds
     hourly_usd: 10.00
     daily_usd: 80.00
     allowed_models:

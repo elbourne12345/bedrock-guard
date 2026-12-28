@@ -47,9 +47,19 @@ type Rejection struct {
 	CurrentMicros  int64
 	ReservedMicros int64
 	RetryAfterSec  int
+	Uncertain      bool  // True when DynamoDB write/read outcome was unavailable/uncertain rather than a confirmed cap breach
+	Cause          error // Underlying DynamoDB transport/read error when Uncertain == true
 }
 
 func (r *Rejection) Error() string {
+	if r.Uncertain {
+		return fmt.Sprintf(
+			"bedrock-guard: %s budget reservation uncertain for scope %q (ledger unavailable: %v)",
+			r.Window,
+			r.Scope,
+			r.Cause,
+		)
+	}
 	return fmt.Sprintf(
 		"bedrock-guard: %s budget limit %s exceeded for scope %q (current %s + estimated %s)",
 		r.Window,
@@ -58,6 +68,10 @@ func (r *Rejection) Error() string {
 		catalog.FormatMicrosUSD(r.CurrentMicros),
 		catalog.FormatMicrosUSD(r.ReservedMicros),
 	)
+}
+
+func (r *Rejection) Unwrap() error {
+	return r.Cause
 }
 
 type ScopeStatus struct {
@@ -93,7 +107,8 @@ type Ticket struct {
 
 // Commit settles the reservation with exact observed micro-USD cost and optional prompt-cache savings.
 // Every strict adjustment executes via TransactWriteItems with a conditional operation record (op#<id>)
-// from Attempt 0 so both internal AWS SDK HTTP retries and ledger/journal replays converge at most once.
+// from Attempt 0 (plus consistent-read operation-record reconciliation on ambiguous transport errors)
+// so internal AWS SDK HTTP retries, FlushNow retries, and crash-journal replays converge at most once.
 func (t *Ticket) Commit(actualMicros, cacheSavedMicros int64) error {
 	if t == nil || t.ledger == nil {
 		return nil
@@ -128,27 +143,27 @@ type sessionEntry struct {
 }
 
 type MemoryLedger struct {
-	mu            sync.Mutex
-	flushMu       sync.Mutex // Serializes full-batch flush passes
-	keyLocksMu    sync.Mutex
-	keyLocks      map[string]chan struct{} // Per-key mutexes coordinating strict admissions and in-flight settlement writes
-	closeOnce     sync.Once
-	nowFn         func() time.Time
-	scopeLimits   map[string]Limits
-	hourly        map[string]int64 // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
-	daily         map[string]int64 // Pure-memory or strict-mode mirror: key = scope + "|d|" + YYYY-MM-DD
-	sessions      map[string]*sessionEntry
-	inFlight      map[string]int64
-	totalSpent    map[string]int64
-	cacheSaved    map[string]int64
-	rejected      map[string]int64
-	pendingDelta  map[string]int64 // Unflushed local delta in async DynamoDB mode
-	flushingDelta map[string]int64 // In-flight flush delta in async DynamoDB mode
-	remoteSynced  map[string]int64 // Latest authoritative DynamoDB balance observed in async mode
-	trackedKeys   map[string]bool  // Active keys polled in async mode so delayed refunds propagate to idle replicas
-	seededKeys    map[string]bool  // Keys that have completed initial remote balance seed
+	mu           sync.Mutex
+	flushMu      sync.Mutex // Serializes full-batch flush passes
+	keyLocksMu   sync.Mutex
+	keyLocks     map[string]chan struct{} // Per-key mutexes coordinating strict admissions and in-flight settlement writes
+	closeOnce    sync.Once
+	nowFn        func() time.Time
+	scopeLimits  map[string]Limits
+	hourly       map[string]int64 // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
+	daily        map[string]int64 // Pure-memory or strict-mode mirror: key = scope + "|d|" + YYYY-MM-DD
+	sessions     map[string]*sessionEntry
+	inFlight     map[string]int64
+	totalSpent   map[string]int64
+	cacheSaved   map[string]int64
+	rejected     map[string]int64
+	pendingDelta map[string]int64     // Unsealed new local delta in async DynamoDB mode
+	asyncBatches []*strictAdjustment  // Sealed immutable async batches with stable op#<id> across SDK and app retries
+	remoteSynced map[string]int64     // Latest authoritative DynamoDB balance observed in async mode
+	trackedKeys  map[string]bool      // Active keys polled in async mode so delayed refunds propagate to idle replicas
+	seededKeys   map[string]bool      // Keys that have completed initial remote balance seed
 
-	strictPending   map[string]*strictAdjustment // Active & failed strict adjustments keyed by durable adjustment ID
+	strictPending   map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
 	unpersistedKeys map[string]bool              // Keys whose surcharge failed both DynamoDB and local disk journal (fail-closed)
 	keySyncErrs     map[string]error             // Unresolved per-key DynamoDB/journal sync errors
 	lastSyncErr     error                        // Most recent unresolved sync error across any key
@@ -185,7 +200,6 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		cacheSaved:      make(map[string]int64),
 		rejected:        make(map[string]int64),
 		pendingDelta:    make(map[string]int64),
-		flushingDelta:   make(map[string]int64),
 		remoteSynced:    make(map[string]int64),
 		trackedKeys:     make(map[string]bool),
 		seededKeys:      make(map[string]bool),
@@ -211,9 +225,7 @@ func NewWithDynamo(cfg config.Config, ddb DynamoAPI, nowFn func() time.Time) *Me
 	}
 
 	seedCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	if m.ddbStrict {
-		m.loadStrictJournalOnStartup(seedCtx)
-	}
+	m.loadJournalOnStartup(seedCtx)
 	m.seedConfiguredScopes(seedCtx)
 	cancel()
 
@@ -232,7 +244,7 @@ func ddbNowOrDefault(nowFn func() time.Time) func() time.Time {
 	return func() time.Time { return time.Now().UTC() }
 }
 
-func (m *MemoryLedger) loadStrictJournalOnStartup(ctx context.Context) {
+func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 	entries, err := loadJournalEntries(m.journalPath, m.ddbTable)
 	if err != nil {
 		m.mu.Lock()
@@ -244,11 +256,25 @@ func (m *MemoryLedger) loadStrictJournalOnStartup(ctx context.Context) {
 		return
 	}
 	m.mu.Lock()
+	hasStrict := false
+	hasAsync := false
 	for _, e := range entries {
-		m.strictPending[e.ID] = e
+		if e.Kind == "async" && !m.ddbStrict {
+			m.asyncBatches = append(m.asyncBatches, e)
+			hasAsync = true
+		} else if m.ddbStrict && e.Kind != "async" {
+			m.strictPending[e.ID] = e
+			hasStrict = true
+		}
 	}
 	m.mu.Unlock()
-	_ = m.flushStrictPending(ctx)
+
+	if hasStrict {
+		_ = m.flushStrictPending(ctx)
+	}
+	if hasAsync {
+		_ = m.flushPendingToDynamo(ctx)
+	}
 }
 
 func (m *MemoryLedger) seedConfiguredScopes(ctx context.Context) {
@@ -373,6 +399,9 @@ func (m *MemoryLedger) importNewJournalEntries() {
 	}
 	m.mu.Lock()
 	for _, e := range entries {
+		if e.Kind == "async" {
+			continue
+		}
 		if _, exists := m.strictPending[e.ID]; !exists {
 			m.strictPending[e.ID] = e
 		}
@@ -651,8 +680,27 @@ func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveReques
 	}
 }
 
+func (m *MemoryLedger) sumAsyncBatchesLocked(pk string) int64 {
+	var total int64
+	for _, b := range m.asyncBatches {
+		if b.PK == pk {
+			total = satAdd(total, b.Delta)
+		}
+	}
+	return total
+}
+
+func (m *MemoryLedger) hasAsyncBatchForKeyLocked(pk string) bool {
+	for _, b := range m.asyncBatches {
+		if b.PK == pk {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *MemoryLedger) effectiveAsyncLocked(pk string) int64 {
-	return maxZero(satAdd(satAdd(m.remoteSynced[pk], m.flushingDelta[pk]), m.pendingDelta[pk]))
+	return maxZero(satAdd(satAdd(m.remoteSynced[pk], m.sumAsyncBatchesLocked(pk)), m.pendingDelta[pk]))
 }
 
 func (m *MemoryLedger) addLocalSessionLocked(sKey string, reserve int64, now time.Time) {
@@ -673,7 +721,6 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 	now := m.nowFn().UTC()
 
 	if t.strictDynamo && m.ddbClient != nil {
-		var newAdjs []*strictAdjustment
 		m.mu.Lock()
 		m.inFlight[t.scope] = maxZero(satSub(m.inFlight[t.scope], t.reservedMicros))
 		if actualMicros > 0 {
@@ -687,11 +734,9 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 			dAdj := newStrictAdjustment("adj|"+t.id+"|d", t.reserveOpIDs[t.dayKey], m.ddbTable, t.dayKey, t.scope, t.rowEpochs[t.dayKey], delta, t.cappedKeys[t.dayKey], now)
 			m.strictPending[hAdj.ID] = hAdj
 			m.strictPending[dAdj.ID] = dAdj
-			newAdjs = append(newAdjs, hAdj.clone(), dAdj.clone())
 			if t.sessionKey != "" {
 				sAdj := newStrictAdjustment("adj|"+t.id+"|s", t.reserveOpIDs[t.sessionKey], m.ddbTable, t.sessionKey, t.scope, t.rowEpochs[t.sessionKey], delta, t.cappedKeys[t.sessionKey], now)
 				m.strictPending[sAdj.ID] = sAdj
-				newAdjs = append(newAdjs, sAdj.clone())
 			}
 			m.hourly[t.hourKey] = maxZero(satAdd(m.hourly[t.hourKey], delta))
 			m.daily[t.dayKey] = maxZero(satAdd(m.daily[t.dayKey], delta))
@@ -742,7 +787,7 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 func (m *MemoryLedger) sumPendingStrictLocked(pk string) int64 {
 	var total int64
 	for _, adj := range m.strictPending {
-		if adj.PK == pk && !adj.VerifyOrigin {
+		if adj.PK == pk && !adj.VerifyOrigin && adj.Kind != "compensate_reserve" {
 			total = satAdd(total, adj.Delta)
 		}
 	}
@@ -752,7 +797,7 @@ func (m *MemoryLedger) sumPendingStrictLocked(pk string) int64 {
 func (m *MemoryLedger) pendingPositiveStrictLocked(pk string) int64 {
 	var pos int64
 	for _, adj := range m.strictPending {
-		if adj.PK == pk && !adj.VerifyOrigin && adj.Delta > 0 {
+		if adj.PK == pk && !adj.VerifyOrigin && adj.Kind != "compensate_reserve" && adj.Delta > 0 {
 			pos = satAdd(pos, adj.Delta)
 		}
 	}
@@ -773,7 +818,7 @@ func (m *MemoryLedger) hasUnverifiedOrUnpersistedForKeyLocked(pk string) bool {
 		return true
 	}
 	for _, adj := range m.strictPending {
-		if adj.PK == pk && adj.VerifyOrigin {
+		if adj.PK == pk && (adj.VerifyOrigin || adj.Kind == "compensate_reserve") {
 			return true
 		}
 	}
@@ -794,9 +839,6 @@ func (m *MemoryLedger) flushStrictPending(ctx context.Context) error {
 	return m.flushStrictPendingLocked(ctx)
 }
 
-// flushStrictPendingLocked drains queued strict adjustments one key at a time under flushMu + lockKey(pk).
-// Adjustments execute via TransactWriteItems with conditional operation records (op#<id>) and bounded replay
-// horizons so duplicate wire retries, FlushNow retries, and post-crash replays converge at most once.
 func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 	m.mu.Lock()
 	if len(m.strictPending) == 0 {
@@ -851,14 +893,38 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 		// Enforce bounded replay horizon strictly inside DynamoDB op#<id> TTL retention.
 		if snapAdj.isExpired(now) {
 			expErr := fmt.Errorf("%w (id=%s pk=%s)", ErrExpiredAdjustmentReplay, snapAdj.ID, snapAdj.PK)
+			wasPersisted := snapAdj.Persisted
 			m.mu.Lock()
+			if live, ok := m.strictPending[snapAdj.ID]; ok && live.Persisted {
+				wasPersisted = true
+			}
 			delete(m.strictPending, snapAdj.ID)
 			delete(m.unpersistedKeys, snapAdj.PK)
 			m.keySyncErrs[snapAdj.PK] = expErr
 			m.lastSyncErr = expErr
 			m.mu.Unlock()
-			removedIDs = append(removedIDs, snapAdj.ID)
+			if wasPersisted {
+				removedIDs = append(removedIDs, snapAdj.ID)
+			}
 			errs = append(errs, expErr)
+			m.unlockKey(candidate.PK)
+			continue
+		}
+
+		// Uncertain reservation compensation: check whether op#<OriginOpID> actually landed before reads/writes failed.
+		if snapAdj.Kind == "compensate_reserve" {
+			err := m.reconcileUncertainReserve(ctx, snapAdj, bucketTTL, opTTL)
+			if err != nil {
+				m.persistFailedStrictAdj(snapAdj, err)
+				errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, err))
+				m.unlockKey(candidate.PK)
+				continue
+			}
+			curVal, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK)
+			wasPersisted := m.completeStrictAdj(snapAdj, curVal, gErr == nil && found)
+			if wasPersisted {
+				removedIDs = append(removedIDs, snapAdj.ID)
+			}
 			m.unlockKey(candidate.PK)
 			continue
 		}
@@ -876,34 +942,18 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 				continue
 			}
 			if stale || alreadyApplied {
+				var curVal int64
+				hasCur := false
 				if alreadyApplied {
 					if cur, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK); gErr == nil && found {
-						m.mu.Lock()
-						delete(m.strictPending, snapAdj.ID)
-						delete(m.unpersistedKeys, snapAdj.PK)
-						if !m.hasPendingForKeyLocked(snapAdj.PK) {
-							delete(m.keySyncErrs, snapAdj.PK)
-						}
-						m.setLocalMirrorLocked(snapAdj.PK, maxZero(satAdd(cur, m.sumPendingStrictLocked(snapAdj.PK))))
-						if len(m.strictPending) == 0 && len(m.keySyncErrs) == 0 {
-							m.lastSyncErr = nil
-						}
-						m.mu.Unlock()
-						removedIDs = append(removedIDs, snapAdj.ID)
-						m.unlockKey(candidate.PK)
-						continue
+						curVal = cur
+						hasCur = true
 					}
 				}
-				m.mu.Lock()
-				delete(m.strictPending, snapAdj.ID)
-				if !m.hasPendingForKeyLocked(snapAdj.PK) {
-					delete(m.keySyncErrs, snapAdj.PK)
+				wasPersisted := m.completeStrictAdj(snapAdj, curVal, hasCur)
+				if wasPersisted || snapAdj.VerifyOrigin {
+					removedIDs = append(removedIDs, snapAdj.ID)
 				}
-				if len(m.strictPending) == 0 && len(m.keySyncErrs) == 0 {
-					m.lastSyncErr = nil
-				}
-				m.mu.Unlock()
-				removedIDs = append(removedIDs, snapAdj.ID)
 				m.unlockKey(candidate.PK)
 				continue
 			}
@@ -917,59 +967,14 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 
 		err := m.transactStrictAdjustment(ctx, snapAdj, bucketTTL, opTTL)
 		if err != nil {
-			m.mu.Lock()
-			var persistCopy *strictAdjustment
-			if live, ok := m.strictPending[snapAdj.ID]; ok && !live.Persisted {
-				persistCopy = live.clone()
-			}
-			m.keySyncErrs[snapAdj.PK] = err
-			m.lastSyncErr = err
-			m.mu.Unlock()
-
-			if persistCopy != nil {
-				if jErr := upsertJournalEntries(m.journalPath, []*strictAdjustment{persistCopy}); jErr != nil {
-					err = errors.Join(err, fmt.Errorf("persist ledger journal: %w", jErr))
-					m.mu.Lock()
-					if persistCopy.Delta > 0 {
-						m.unpersistedKeys[snapAdj.PK] = true
-					}
-					m.keySyncErrs[snapAdj.PK] = err
-					m.lastSyncErr = err
-					m.mu.Unlock()
-				} else {
-					m.mu.Lock()
-					if live, ok := m.strictPending[snapAdj.ID]; ok {
-						live.Persisted = true
-					}
-					m.mu.Unlock()
-				}
-			}
-			errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, err))
+			joinedErr := m.persistFailedStrictAdj(snapAdj, err)
+			errs = append(errs, fmt.Errorf("%s: %w", snapAdj.PK, joinedErr))
 			m.unlockKey(candidate.PK)
 			continue
 		}
 
-		// Reconcile local mirror with authoritative DynamoDB balance after commit/dedup convergence.
 		curVal, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK)
-		wasPersisted := snapAdj.Persisted
-		m.mu.Lock()
-		if live, ok := m.strictPending[snapAdj.ID]; ok && live.Persisted {
-			wasPersisted = true
-		}
-		delete(m.strictPending, snapAdj.ID)
-		delete(m.unpersistedKeys, snapAdj.PK)
-		if !m.hasPendingForKeyLocked(snapAdj.PK) {
-			delete(m.keySyncErrs, snapAdj.PK)
-		}
-		if gErr == nil && found {
-			effective := maxZero(satAdd(curVal, m.sumPendingStrictLocked(snapAdj.PK)))
-			m.setLocalMirrorLocked(snapAdj.PK, effective)
-		}
-		if len(m.strictPending) == 0 && len(m.keySyncErrs) == 0 {
-			m.lastSyncErr = nil
-		}
-		m.mu.Unlock()
-
+		wasPersisted := m.completeStrictAdj(snapAdj, curVal, gErr == nil && found)
 		if wasPersisted {
 			removedIDs = append(removedIDs, snapAdj.ID)
 		}
@@ -982,15 +987,121 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+func (m *MemoryLedger) persistFailedStrictAdj(snapAdj *strictAdjustment, err error) error {
+	m.mu.Lock()
+	var persistCopy *strictAdjustment
+	if live, ok := m.strictPending[snapAdj.ID]; ok && !live.Persisted {
+		persistCopy = live.clone()
+	}
+	m.keySyncErrs[snapAdj.PK] = err
+	m.lastSyncErr = err
+	m.mu.Unlock()
+
+	if persistCopy != nil {
+		if jErr := upsertJournalEntries(m.journalPath, []*strictAdjustment{persistCopy}); jErr != nil {
+			err = errors.Join(err, fmt.Errorf("persist ledger journal: %w", jErr))
+			m.mu.Lock()
+			if persistCopy.Delta > 0 || persistCopy.Kind == "compensate_reserve" {
+				m.unpersistedKeys[snapAdj.PK] = true
+			}
+			m.keySyncErrs[snapAdj.PK] = err
+			m.lastSyncErr = err
+			m.mu.Unlock()
+		} else {
+			m.mu.Lock()
+			if live, ok := m.strictPending[snapAdj.ID]; ok {
+				live.Persisted = true
+			}
+			m.mu.Unlock()
+		}
+	}
+	return err
+}
+
+func (m *MemoryLedger) completeStrictAdj(snapAdj *strictAdjustment, curVal int64, updateMirror bool) bool {
+	wasPersisted := snapAdj.Persisted
+	m.mu.Lock()
+	if live, ok := m.strictPending[snapAdj.ID]; ok && live.Persisted {
+		wasPersisted = true
+	}
+	delete(m.strictPending, snapAdj.ID)
+	delete(m.unpersistedKeys, snapAdj.PK)
+	if !m.hasPendingForKeyLocked(snapAdj.PK) {
+		delete(m.keySyncErrs, snapAdj.PK)
+	}
+	if updateMirror {
+		effective := maxZero(satAdd(curVal, m.sumPendingStrictLocked(snapAdj.PK)))
+		m.setLocalMirrorLocked(snapAdj.PK, effective)
+	}
+	if len(m.strictPending) == 0 && len(m.keySyncErrs) == 0 {
+		m.lastSyncErr = nil
+	}
+	m.mu.Unlock()
+	return wasPersisted
+}
+
+// reconcileUncertainReserve resolves a reservation whose write AND consistent-read responses both failed:
+// - If op#<OriginOpID> committed ("reserve"), applies compensating -reserve once via op#<adj.ID>.
+// - If op#<OriginOpID> did not commit, writes an atomic "aborted" tombstone on op#<OriginOpID> without touching spent_micros.
+func (m *MemoryLedger) reconcileUncertainReserve(ctx context.Context, adj *strictAdjustment, bucketTTL, opTTL int64) error {
+	if adj.OriginOpID == "" {
+		return nil
+	}
+	opPK := "op#" + adj.OriginOpID
+	opMeta, gErr := m.getDynamoItemMeta(ctx, opPK)
+	if gErr != nil {
+		return gErr
+	}
+	if opMeta.Found {
+		if opMeta.Kind == "aborted" {
+			return nil
+		}
+		// Origin reservation genuinely landed in DynamoDB before the outage; compensate -reserve once.
+		return m.transactStrictAdjustment(ctx, adj, bucketTTL, opTTL)
+	}
+
+	// Origin reservation record is absent: atomically tombstone op#<OriginOpID> as "aborted" so no late duplicate can commit.
+	_, err := m.ddbClient.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{
+				Put: &types.Put{
+					TableName:           aws.String(m.ddbTable),
+					ConditionExpression: aws.String("attribute_not_exists(pk)"),
+					Item: map[string]types.AttributeValue{
+						"pk":        &types.AttributeValueMemberS{Value: opPK},
+						"kind":      &types.AttributeValueMemberS{Value: "aborted"},
+						"target_pk": &types.AttributeValueMemberS{Value: adj.PK},
+						"ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(opTTL, 10)},
+					},
+				},
+			},
+		},
+	})
+	if err == nil {
+		return nil
+	}
+
+	// Re-check via consistent GetItem in case the tombstone committed behind an HTTP 500 or lost a race with the origin op.
+	recheck, rErr := m.getDynamoItemMeta(ctx, opPK)
+	if rErr != nil {
+		return errors.Join(err, rErr)
+	}
+	if recheck.Found {
+		if recheck.Kind == "aborted" {
+			return nil
+		}
+		return m.transactStrictAdjustment(ctx, adj, bucketTTL, opTTL)
+	}
+	return err
+}
+
 func (m *MemoryLedger) verifyJournalLineage(ctx context.Context, adj *strictAdjustment) (stale bool, alreadyApplied bool, err error) {
-	// 1. If the adjustment's own op#<adj.ID> record already exists in DynamoDB, it already landed before crash!
 	if opMeta, opErr := m.getDynamoItemMeta(ctx, "op#"+adj.ID); opErr != nil {
 		return false, false, opErr
-	} else if opMeta.Found {
+	} else if opMeta.Found && opMeta.Kind != "aborted" {
 		return false, true, nil
 	}
 
-	// 2. Check the bucket item itself (plus optional origin reservation op#<OriginOpID>).
 	meta, gErr := m.getDynamoItemMeta(ctx, adj.PK)
 	if gErr != nil {
 		return false, false, gErr
@@ -1009,7 +1120,7 @@ func (m *MemoryLedger) verifyJournalLineage(ctx context.Context, adj *strictAdju
 		if origErr != nil {
 			return false, false, origErr
 		}
-		if !origMeta.Found && meta.Epoch != "" {
+		if (!origMeta.Found || origMeta.Kind == "aborted") && meta.Epoch != "" {
 			return true, false, nil
 		}
 	}
@@ -1050,11 +1161,13 @@ func (m *MemoryLedger) Snapshot() []ScopeStatus {
 			if pendingMicros == 0 {
 				pendingMicros = m.sumPendingStrictLocked(dKey)
 			}
-			if e := m.keySyncErrs[hKey]; e != nil {
-				syncErrMsg = e.Error()
-			} else if e := m.keySyncErrs[dKey]; e != nil {
-				syncErrMsg = e.Error()
-			}
+		} else {
+			pendingMicros = satAdd(m.sumAsyncBatchesLocked(hKey), m.pendingDelta[hKey])
+		}
+		if e := m.keySyncErrs[hKey]; e != nil {
+			syncErrMsg = e.Error()
+		} else if e := m.keySyncErrs[dKey]; e != nil {
+			syncErrMsg = e.Error()
 		} else if m.lastSyncErr != nil {
 			syncErrMsg = m.lastSyncErr.Error()
 		}
@@ -1110,6 +1223,9 @@ func (m *MemoryLedger) backgroundFlushLoop(interval time.Duration) {
 	}
 }
 
+// flushPendingToDynamo seals new non-zero pendingDelta entries into immutable asyncBatches (keeping any older
+// unresolved batch separate with its original operation ID) and executes each batch via TransactWriteItems
+// (Put op#async|<id> + Update bucket) so both AWS SDK HTTP retries and later application flushes are idempotent.
 func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
@@ -1119,14 +1235,31 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	daySuffix := "|d|" + now.Format("2006-01-02")
 
 	m.mu.Lock()
-	batch := make(map[string]int64, len(m.pendingDelta))
-	for k, v := range m.pendingDelta {
-		if v != 0 {
-			batch[k] = v
-			m.flushingDelta[k] = satAdd(m.flushingDelta[k], v)
+	if len(m.pendingDelta) > 0 {
+		newKeys := make([]string, 0, len(m.pendingDelta))
+		for k, v := range m.pendingDelta {
+			if v != 0 {
+				newKeys = append(newKeys, k)
+			}
 		}
+		sort.Strings(newKeys)
+		for _, k := range newKeys {
+			v := m.pendingDelta[k]
+			batch := newStrictAdjustmentWithKind("async", "async|"+newCompactID(), "", m.ddbTable, k, "", "", v, false, now)
+			m.asyncBatches = append(m.asyncBatches, batch)
+		}
+		m.pendingDelta = make(map[string]int64)
 	}
-	m.pendingDelta = make(map[string]int64)
+
+	batches := make([]*strictAdjustment, len(m.asyncBatches))
+	for i, b := range m.asyncBatches {
+		batches[i] = b.clone()
+	}
+
+	touchedPKs := make(map[string]bool, len(batches))
+	for _, b := range batches {
+		touchedPKs[b.PK] = true
+	}
 
 	var pollKeys []string
 	for k := range m.trackedKeys {
@@ -1134,42 +1267,110 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			delete(m.trackedKeys, k)
 			continue
 		}
-		if _, inBatch := batch[k]; !inBatch {
+		if !touchedPKs[k] {
 			pollKeys = append(pollKeys, k)
 		}
 	}
 	m.mu.Unlock()
 
-	ttl := now.Add(7 * 24 * time.Hour).Unix()
+	bucketTTL := now.Add(7 * 24 * time.Hour).Unix()
+	opTTL := now.Add(StrictOpRetention).Unix()
+	failedPKs := make(map[string]bool)
+	var removedIDs []string
 	var errs []error
-	for pk, delta := range batch {
-		globalVal, err := m.addDynamoDeltaAsync(ctx, pk, delta, ttl)
-		m.mu.Lock()
-		m.flushingDelta[pk] = satSub(m.flushingDelta[pk], delta)
-		if m.flushingDelta[pk] == 0 {
-			delete(m.flushingDelta, pk)
-		}
-		if err != nil {
-			m.pendingDelta[pk] = satAdd(m.pendingDelta[pk], delta)
-			m.keySyncErrs[pk] = err
-			m.lastSyncErr = err
-			errs = append(errs, fmt.Errorf("%s: %w", pk, err))
-			m.mu.Unlock()
+
+	for _, b := range batches {
+		if failedPKs[b.PK] {
+			// Preserve per-key FIFO ordering while an earlier immutable batch on b.PK remains unresolved.
 			continue
 		}
-		delete(m.keySyncErrs, pk)
-		m.remoteSynced[pk] = maxZero(globalVal)
-		m.syncLocalMirrorLocked(pk)
-		if len(m.keySyncErrs) == 0 {
-			m.lastSyncErr = nil
+		if b.isExpired(now) {
+			expErr := fmt.Errorf("%w (id=%s pk=%s)", ErrExpiredAdjustmentReplay, b.ID, b.PK)
+			wasPersisted := m.removeAsyncBatch(b.ID, b.PK, 0, false)
+			m.mu.Lock()
+			m.keySyncErrs[b.PK] = expErr
+			m.lastSyncErr = expErr
+			m.mu.Unlock()
+			if wasPersisted {
+				removedIDs = append(removedIDs, b.ID)
+			}
+			errs = append(errs, expErr)
+			continue
 		}
-		m.mu.Unlock()
+
+		err := m.transactStrictAdjustment(ctx, b, bucketTTL, opTTL)
+		if err != nil {
+			failedPKs[b.PK] = true
+			m.mu.Lock()
+			var persistCopy *strictAdjustment
+			for _, live := range m.asyncBatches {
+				if live.ID == b.ID && !live.Persisted {
+					persistCopy = live.clone()
+					break
+				}
+			}
+			m.keySyncErrs[b.PK] = err
+			m.lastSyncErr = err
+			m.mu.Unlock()
+
+			if persistCopy != nil {
+				if jErr := upsertJournalEntries(m.journalPath, []*strictAdjustment{persistCopy}); jErr == nil {
+					m.mu.Lock()
+					for _, live := range m.asyncBatches {
+						if live.ID == b.ID {
+							live.Persisted = true
+							break
+						}
+					}
+					m.mu.Unlock()
+				}
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", b.PK, err))
+			continue
+		}
+
+		curVal, found, gErr := m.getDynamoBalance(ctx, b.PK)
+		wasPersisted := m.removeAsyncBatch(b.ID, b.PK, curVal, gErr == nil && found)
+		if wasPersisted {
+			removedIDs = append(removedIDs, b.ID)
+		}
 	}
 
+	if len(removedIDs) > 0 {
+		_ = removeJournalEntries(m.journalPath, removedIDs)
+	}
 	if len(pollKeys) > 0 {
 		m.refreshRemoteKeys(ctx, pollKeys)
 	}
 	return errors.Join(errs...)
+}
+
+func (m *MemoryLedger) removeAsyncBatch(id, pk string, curVal int64, hasRemote bool) bool {
+	wasPersisted := false
+	m.mu.Lock()
+	next := m.asyncBatches[:0]
+	for _, live := range m.asyncBatches {
+		if live.ID == id {
+			if live.Persisted {
+				wasPersisted = true
+			}
+			continue
+		}
+		next = append(next, live)
+	}
+	m.asyncBatches = next
+	if hasRemote {
+		m.remoteSynced[pk] = maxZero(curVal)
+	}
+	if !m.hasAsyncBatchForKeyLocked(pk) {
+		delete(m.keySyncErrs, pk)
+	}
+	m.syncLocalMirrorLocked(pk)
+	if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 {
+		m.lastSyncErr = nil
+	}
+	m.mu.Unlock()
+	return wasPersisted
 }
 
 func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) {
@@ -1201,6 +1402,15 @@ type strictWindowSpec struct {
 	limit  int64
 	retry  int
 }
+
+type reserveTxStatus int
+
+const (
+	reserveCommitted reserveTxStatus = iota
+	reserveCapDenied
+	reserveFailedPreCommit
+	reserveUncertain
+)
 
 func (m *MemoryLedger) strictDynamoReserve(
 	ctx context.Context,
@@ -1284,9 +1494,10 @@ func (m *MemoryLedger) strictDynamoReserve(
 				Scope:          req.Scope,
 				Window:         spec.window,
 				LimitMicros:    spec.limit,
-				CurrentMicros:  spec.limit,
 				ReservedMicros: reserve,
 				RetryAfterSec:  1,
+				Uncertain:      true,
+				Cause:          ctx.Err(),
 			}
 		}
 
@@ -1306,6 +1517,8 @@ func (m *MemoryLedger) strictDynamoReserve(
 				CurrentMicros:  maxZero(satAdd(cur, pendingPos)),
 				ReservedMicros: reserve,
 				RetryAfterSec:  1,
+				Uncertain:      true,
+				Cause:          errors.New("unreconciled ledger operations pending recovery"),
 			}
 		}
 
@@ -1324,10 +1537,16 @@ func (m *MemoryLedger) strictDynamoReserve(
 		}
 
 		maxPrior := spec.limit - pendingPos - reserve
-		ok, curVal, rowEpoch := m.transactStrictReserve(ctx, opID, spec.pk, reserve, maxPrior, bucketTTL, opTTL, freshEpoch)
+		status, curVal, rowEpoch, txErr := m.transactStrictReserve(ctx, opID, spec.pk, reserve, maxPrior, bucketTTL, opTTL, freshEpoch)
 		m.unlockKey(spec.pk)
 
-		if !ok {
+		switch status {
+		case reserveCommitted:
+			reserveOpIDs[spec.pk] = opID
+			rowEpochs[spec.pk] = rowEpoch
+			applied = append(applied, appliedKey{tag: spec.tag, pk: spec.pk, opID: opID, epoch: rowEpoch})
+
+		case reserveCapDenied:
 			rollbackApplied()
 			m.updateStrictMirror(spec.pk, maxZero(curVal))
 			return nil, nil, nil, &Rejection{
@@ -1338,10 +1557,35 @@ func (m *MemoryLedger) strictDynamoReserve(
 				ReservedMicros: reserve,
 				RetryAfterSec:  spec.retry,
 			}
+
+		case reserveFailedPreCommit:
+			rollbackApplied()
+			return nil, nil, nil, &Rejection{
+				Scope:          req.Scope,
+				Window:         spec.window,
+				LimitMicros:    spec.limit,
+				ReservedMicros: reserve,
+				RetryAfterSec:  1,
+				Uncertain:      true,
+				Cause:          txErr,
+			}
+
+		default: // reserveUncertain: both TransactWriteItems and GetItem(op#<opID>) failed; retain durable compensation!
+			if reserve != 0 {
+				compAdj := newStrictAdjustmentWithKind("compensate_reserve", "comp|"+ticketID+"|"+spec.tag, opID, m.ddbTable, spec.pk, req.Scope, "", -reserve, true, now)
+				m.recordFailedAuxAdjustment(compAdj, txErr)
+			}
+			rollbackApplied()
+			return nil, nil, nil, &Rejection{
+				Scope:          req.Scope,
+				Window:         spec.window,
+				LimitMicros:    spec.limit,
+				ReservedMicros: reserve,
+				RetryAfterSec:  1,
+				Uncertain:      true,
+				Cause:          txErr,
+			}
 		}
-		reserveOpIDs[spec.pk] = opID
-		rowEpochs[spec.pk] = rowEpoch
-		applied = append(applied, appliedKey{tag: spec.tag, pk: spec.pk, opID: opID, epoch: rowEpoch})
 	}
 
 	// Phase 2: All limited windows succeeded; record spend in any unlimited tracking windows with operation deduplication.
@@ -1350,14 +1594,18 @@ func (m *MemoryLedger) strictDynamoReserve(
 		reserveOpIDs[spec.pk] = opID
 		if reserve != 0 {
 			if m.lockKey(ctx, spec.pk) {
-				ok, _, rowEpoch := m.transactStrictReserve(ctx, opID, spec.pk, reserve, math.MaxInt64, bucketTTL, opTTL, freshEpoch)
+				status, _, rowEpoch, txErr := m.transactStrictReserve(ctx, opID, spec.pk, reserve, math.MaxInt64, bucketTTL, opTTL, freshEpoch)
 				m.unlockKey(spec.pk)
-				if ok {
+				switch status {
+				case reserveCommitted:
 					rowEpochs[spec.pk] = rowEpoch
 					m.addStrictMirrorDelta(spec.pk, reserve)
-				} else {
+				case reserveFailedPreCommit, reserveCapDenied:
 					uAdj := newStrictAdjustment("u|"+ticketID+"|"+spec.tag, "", m.ddbTable, spec.pk, req.Scope, "", reserve, false, now)
-					m.recordFailedAuxAdjustment(uAdj, errors.New("unlimited reservation tracking write failed"))
+					m.recordFailedAuxAdjustment(uAdj, txErr)
+				default: // reserveUncertain: reuse opID so retry is deduplicated if Wire Attempt 1 secretly landed!
+					uAdj := newStrictAdjustment(opID, "", m.ddbTable, spec.pk, req.Scope, "", reserve, false, now)
+					m.recordFailedAuxAdjustment(uAdj, txErr)
 				}
 			} else {
 				uAdj := newStrictAdjustment("u|"+ticketID+"|"+spec.tag, "", m.ddbTable, spec.pk, req.Scope, "", reserve, false, now)
@@ -1389,10 +1637,12 @@ func (m *MemoryLedger) recordFailedAuxAdjustment(adj *strictAdjustment, err erro
 	jErr := upsertJournalEntries(m.journalPath, []*strictAdjustment{adj})
 	if jErr != nil {
 		err = errors.Join(err, fmt.Errorf("persist ledger journal: %w", jErr))
+	} else {
+		adj.Persisted = true
 	}
 	m.mu.Lock()
 	m.strictPending[adj.ID] = adj
-	if jErr != nil && adj.Delta > 0 {
+	if jErr != nil && (adj.Delta > 0 || adj.Kind == "compensate_reserve") {
 		m.unpersistedKeys[adj.PK] = true
 	}
 	m.keySyncErrs[adj.PK] = err
@@ -1407,21 +1657,15 @@ func (m *MemoryLedger) updateStrictMirror(pk string, val int64) {
 	m.mu.Unlock()
 }
 
-// transactStrictReserve atomically records conditional operation record op#<opID> alongside the conditional
-// capacity check on bucket pk in a single DynamoDB TransactWriteItems request.
-//
-// If an ambiguous HTTP 5xx/timeout occurs after the transaction committed and the AWS SDK retryer resends
-// the identical request, TransactItems[0] (Put op#<opID>) fails with ConditionalCheckFailed — proving this
-// exact reservation already succeeded even if spent_micros is now at the cap (> maxPrior).
 func (m *MemoryLedger) transactStrictReserve(
 	ctx context.Context,
 	opID, pk string,
 	delta, maxPrior, bucketTTL, opTTL int64,
 	freshEpoch string,
-) (ok bool, curVal int64, rowEpoch string) {
+) (status reserveTxStatus, curVal int64, rowEpoch string, txErr error) {
 	if maxPrior < 0 {
 		cur, _, _ := m.getDynamoBalance(ctx, pk)
-		return false, cur, ""
+		return reserveCapDenied, cur, "", nil
 	}
 	_, err := m.ddbClient.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
@@ -1462,12 +1706,11 @@ func (m *MemoryLedger) transactStrictReserve(
 		},
 	})
 	if err == nil {
-		return true, 0, ""
+		return reserveCommitted, 0, "", nil
 	}
 
 	var tce *types.TransactionCanceledException
 	if errors.As(err, &tce) && len(tce.CancellationReasons) > 0 {
-		// Item 0 ConditionalCheckFailed means op#<opID> was ALREADY committed on an earlier wire attempt!
 		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
 			var v int64
 			var ep string
@@ -1478,26 +1721,42 @@ func (m *MemoryLedger) transactStrictReserve(
 				v = meta.Spent
 				ep = meta.Epoch
 			}
-			return true, v, ep
+			return reserveCommitted, v, ep, nil
 		}
-		// Item 0 None + Item 1 ConditionalCheckFailed means genuine budget cap denial (neither item committed).
-		if len(tce.CancellationReasons) > 1 && len(tce.CancellationReasons[1].Item) > 0 {
-			if v, parsed := parseSpentAttr(tce.CancellationReasons[1].Item); parsed {
-				return false, v, parseEpochAttr(tce.CancellationReasons[1].Item)
+		if len(tce.CancellationReasons) > 1 && aws.ToString(tce.CancellationReasons[1].Code) == "ConditionalCheckFailed" {
+			var v int64
+			var ep string
+			if len(tce.CancellationReasons[1].Item) > 0 {
+				if parsedV, parsed := parseSpentAttr(tce.CancellationReasons[1].Item); parsed {
+					v = parsedV
+					ep = parseEpochAttr(tce.CancellationReasons[1].Item)
+				}
+			} else if cur, found, gErr := m.getDynamoBalance(ctx, pk); gErr == nil && found {
+				v = cur
+			} else {
+				v = satAdd(maxPrior, 1)
 			}
+			return reserveCapDenied, v, ep, nil
 		}
 	}
 
-	if cur, found, gErr := m.getDynamoBalance(ctx, pk); gErr == nil && found {
-		return false, cur, ""
+	// Ambiguous non-cancellation error (e.g., all SDK retries returned HTTP 500):
+	// Reconcile by querying the exact operation record op#<opID> with ConsistentRead=true!
+	opMeta, gErr := m.getDynamoItemMeta(ctx, "op#"+opID)
+	if gErr == nil {
+		if opMeta.Found && opMeta.Kind != "aborted" {
+			return reserveCommitted, 0, "", nil
+		}
+		return reserveFailedPreCommit, 0, "", err
 	}
-	return false, satAdd(maxPrior, 1), ""
+	return reserveUncertain, 0, "", errors.Join(err, gErr)
 }
 
-// transactStrictAdjustment atomically writes conditional operation record op#<adj.ID> and applies ADD spent_micros :d
-// on the bucket item from the very first wire attempt (Attempt 0), keeping bucket item size O(1) (~60 bytes) while
-// deduplicating both internal AWS SDK wire retries and subsequent FlushNow / crash-journal replays.
 func (m *MemoryLedger) transactStrictAdjustment(ctx context.Context, adj *strictAdjustment, bucketTTL, opTTL int64) error {
+	kind := adj.Kind
+	if kind == "" {
+		kind = "settle"
+	}
 	_, err := m.ddbClient.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{
@@ -1506,7 +1765,7 @@ func (m *MemoryLedger) transactStrictAdjustment(ctx context.Context, adj *strict
 					ConditionExpression: aws.String("attribute_not_exists(pk)"),
 					Item: map[string]types.AttributeValue{
 						"pk":        &types.AttributeValueMemberS{Value: "op#" + adj.ID},
-						"kind":      &types.AttributeValueMemberS{Value: "settle"},
+						"kind":      &types.AttributeValueMemberS{Value: kind},
 						"target_pk": &types.AttributeValueMemberS{Value: adj.PK},
 						"delta":     &types.AttributeValueMemberN{Value: strconv.FormatInt(adj.Delta, 10)},
 						"ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(opTTL, 10)},
@@ -1538,40 +1797,22 @@ func (m *MemoryLedger) transactStrictAdjustment(ctx context.Context, adj *strict
 	var tce *types.TransactionCanceledException
 	if errors.As(err, &tce) && len(tce.CancellationReasons) > 0 {
 		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
-			// Operation record op#<adj.ID> already committed on an earlier wire attempt or prior flush.
 			return nil
 		}
 	}
-	return err
-}
 
-func (m *MemoryLedger) addDynamoDeltaAsync(ctx context.Context, pk string, delta, ttl int64) (int64, error) {
-	out, err := m.ddbClient.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName: aws.String(m.ddbTable),
-		Key: map[string]types.AttributeValue{
-			"pk": &types.AttributeValueMemberS{Value: pk},
-		},
-		UpdateExpression: aws.String("ADD spent_micros :d SET #ttl = :ttl"),
-		ExpressionAttributeNames: map[string]string{
-			"#ttl": "ttl",
-		},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":d":   &types.AttributeValueMemberN{Value: strconv.FormatInt(delta, 10)},
-			":ttl": &types.AttributeValueMemberN{Value: strconv.FormatInt(ttl, 10)},
-		},
-		ReturnValues: types.ReturnValueUpdatedNew,
-	})
-	if err != nil {
-		return 0, err
+	// Reconcile ambiguous transport/5xx errors by checking the exact operation record op#<adj.ID> with ConsistentRead=true.
+	if opMeta, gErr := m.getDynamoItemMeta(ctx, "op#"+adj.ID); gErr == nil && opMeta.Found && opMeta.Kind != "aborted" {
+		return nil
 	}
-	v, _ := parseSpentAttr(out.Attributes)
-	return v, nil
+	return err
 }
 
 type dynamoItemMeta struct {
 	Found bool
 	Spent int64
 	Epoch string
+	Kind  string
 }
 
 func (m *MemoryLedger) getDynamoItemMeta(ctx context.Context, pk string) (dynamoItemMeta, error) {
@@ -1593,6 +1834,7 @@ func (m *MemoryLedger) getDynamoItemMeta(ctx context.Context, pk string) (dynamo
 		Found: true,
 		Spent: v,
 		Epoch: parseEpochAttr(out.Item),
+		Kind:  parseKindAttr(out.Item),
 	}, nil
 }
 
@@ -1624,6 +1866,16 @@ func parseEpochAttr(attrs map[string]types.AttributeValue) string {
 		return ""
 	}
 	if attr, ok := attrs["epoch"].(*types.AttributeValueMemberS); ok {
+		return attr.Value
+	}
+	return ""
+}
+
+func parseKindAttr(attrs map[string]types.AttributeValue) string {
+	if attrs == nil {
+		return ""
+	}
+	if attr, ok := attrs["kind"].(*types.AttributeValueMemberS); ok {
 		return attr.Value
 	}
 	return ""

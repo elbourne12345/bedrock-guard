@@ -33,9 +33,14 @@ var (
 	journalFileMu sync.Mutex
 )
 
-// strictAdjustment represents a uniquely identified, idempotently replayable DynamoDB balance delta.
+// strictAdjustment represents a uniquely identified, idempotently replayable DynamoDB balance operation.
+// Kind values:
+// - "settle" (default): strict settlement adjustment or known reservation rollback
+// - "async": immutable sealed async flush batch delta
+// - "compensate_reserve": uncertain strict reservation whose write & read responses both failed; tombstones or compensates on recovery
 type strictAdjustment struct {
 	ID            string `json:"id"`
+	Kind          string `json:"kind,omitempty"`
 	OriginOpID    string `json:"originOpId,omitempty"`
 	Table         string `json:"table"`
 	PK            string `json:"pk"`
@@ -50,9 +55,14 @@ type strictAdjustment struct {
 }
 
 func newStrictAdjustment(id, originOpID, table, pk, scope, rowEpoch string, delta int64, capped bool, now time.Time) *strictAdjustment {
+	return newStrictAdjustmentWithKind("settle", id, originOpID, table, pk, scope, rowEpoch, delta, capped, now)
+}
+
+func newStrictAdjustmentWithKind(kind, id, originOpID, table, pk, scope, rowEpoch string, delta int64, capped bool, now time.Time) *strictAdjustment {
 	nowUTC := now.UTC()
 	return &strictAdjustment{
 		ID:            id,
+		Kind:          kind,
 		OriginOpID:    originOpID,
 		Table:         table,
 		PK:            pk,

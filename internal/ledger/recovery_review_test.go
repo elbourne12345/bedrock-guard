@@ -21,6 +21,7 @@ type reviewFaultTable struct {
 	*mockDynamoTable
 	lost             atomic.Bool
 	lostAnyAdj       atomic.Bool // Also supports losing acks on conditional retry attempts
+	failNextOpGet    atomic.Bool // Simulates transport drop also failing the immediate GetItem probe so deferred FlushNow recovery is tested
 	started, release chan struct{}
 	once             sync.Once
 }
@@ -49,12 +50,21 @@ func (db *reviewFaultTable) TransactWriteItems(ctx context.Context, in *dynamodb
 	}
 	out, err := db.mockDynamoTable.TransactWriteItems(ctx, in, opts...)
 	if err == nil && !isRes && db.lost.Swap(false) {
+		db.failNextOpGet.Store(true)
 		return nil, errors.New("ack lost after successful transaction")
 	}
 	if err == nil && !isRes && db.lostAnyAdj.Swap(false) {
+		db.failNextOpGet.Store(true)
 		return nil, errors.New("ack lost after retry transaction")
 	}
 	return out, err
+}
+
+func (db *reviewFaultTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if db.failNextOpGet.Swap(false) {
+		return nil, errors.New("read unavailable during transport drop")
+	}
+	return db.mockDynamoTable.GetItem(ctx, in, opts...)
 }
 
 func (db *reviewFaultTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {

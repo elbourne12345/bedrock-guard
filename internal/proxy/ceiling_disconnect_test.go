@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -511,3 +512,372 @@ func TestMidStreamClientDisconnectBeforeMetadataWithConcurrentPricingReload(t *t
 		t.Fatalf("expected positive settled spend for post-generation disconnects before metadata, got %+v", snap[0])
 	}
 }
+
+func TestHardCeilingBreachRecordsObservedCostAndAlert(t *testing.T) {
+	// Simulate an upstream model returning anomalous token usage larger than the pre-flight hard_ceiling reservation
+	// (e.g., provider-side tokenizer discrepancy or unexpected system/cache billing).
+	// Verify observed spend is NOT silently clamped to reservedMicros, and breach metrics/status counters fire.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/converse-stream") {
+			w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+			w.WriteHeader(http.StatusOK)
+			enc := awseventstream.NewEncoder()
+			_ = writeEventFrame(w, enc, "messageStart", map[string]any{"role": "assistant"})
+			_ = writeEventFrame(w, enc, "contentBlockDelta", map[string]any{
+				"contentBlockIndex": 0,
+				"delta":             map[string]any{"text": "unexpectedly large usage"},
+			})
+			_ = writeEventFrame(w, enc, "messageStop", map[string]any{"stopReason": "end_turn"})
+			_ = writeEventFrame(w, enc, "metadata", map[string]any{
+				"usage": map[string]any{"inputTokens": 40000, "outputTokens": 10000},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"output":{"message":{"role":"assistant","content":[{"text":"unexpectedly large usage"}]}},
+			"stopReason":"end_turn",
+			"usage":{"inputTokens":40000,"outputTokens":10000}
+		}`))
+	}))
+	defer upstream.Close()
+
+	cat, err := catalog.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixedClock := func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) }
+	sharedDB := newSharedTxTable()
+
+	cfg := config.DefaultConfig()
+	cfg.AllowUnsignedIngress = true
+	cfg.ReserveMaxOutputTokens = 256
+	cfg.State = config.StateConfig{
+		Backend:         "dynamodb",
+		Table:           "ceiling-breach-test",
+		FlushIntervalMS: 0,
+		JournalPath:     t.TempDir() + "/wal.json",
+	}
+	cfg.ResidencyRings = map[string]config.RingConfig{
+		"default": {
+			CooldownOn429: 10 * time.Second,
+			TTFTTimeout:   5 * time.Second,
+			Targets: []config.TargetConfig{
+				{Region: "eu-west-2", ModelRewrite: "keep", EndpointURL: upstream.URL},
+			},
+		},
+	}
+	cfg.Scopes = map[string]config.ScopeConfig{
+		"default": {
+			Ring:            "default",
+			ReservationMode: "hard_ceiling",
+			HourlyUSD:       1.0,
+			DailyUSD:        1.0,
+		},
+	}
+
+	rtr, err := router.New(context.Background(), cfg, router.Options{
+		CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATESTKEY123456789", "testsecretkey1234567890", ""),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ldg := ledger.NewWithDynamo(cfg, sharedDB, fixedClock)
+	defer func() { _ = ldg.Close() }()
+	gw := httptest.NewServer(proxy.NewServer(cfg, cat, rtr, ldg, loopguard.New(nil), nil))
+	defer gw.Close()
+
+	// 1. Non-streaming Converse with maxTokens=32 (small pre-flight ceiling), upstream reports 40k in / 10k out.
+	body := `{"inferenceConfig":{"maxTokens":32},"messages":[{"role":"user","content":[{"text":"hi"}]}]}`
+	resp1, err := http.Post(gw.URL+"/model/amazon.nova-2-lite-v1:0/converse", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on non-stream call, got %d", resp1.StatusCode)
+	}
+
+	// 2. Streaming ConverseStream with maxTokens=32, upstream reports 40k in / 10k out.
+	resp2, err := http.Post(gw.URL+"/model/amazon.nova-2-lite-v1:0/converse-stream", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on stream call, got %d", resp2.StatusCode)
+	}
+
+	expectedSingleMicros := cat.CostMicros("amazon.nova-2-lite-v1:0", catalog.Usage{
+		InputTokens:  40000,
+		OutputTokens: 10000,
+	})
+	expectedTotalMicros := 2 * expectedSingleMicros
+	gotSpent := sharedDB.getSpent("default|h|2026-01-01T12")
+	if gotSpent != expectedTotalMicros {
+		t.Fatalf("expected full observed spend %d micro-USD committed (not clamped), got %d", expectedTotalMicros, gotSpent)
+	}
+
+	// Verify /status exposes hardCeilingBreaches == 2 and positive hardCeilingExcessUsd.
+	stResp, err := http.Get(gw.URL + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		HardCeilingBreaches  int64   `json:"hardCeilingBreaches"`
+		HardCeilingExcessUSD float64 `json:"hardCeilingExcessUsd"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+		_ = stResp.Body.Close()
+		t.Fatal(err)
+	}
+	_ = stResp.Body.Close()
+	if st.HardCeilingBreaches != 2 || st.HardCeilingExcessUSD <= 0 {
+		t.Fatalf("expected 2 hard_ceiling breach alerts and positive excess USD in /status, got %+v", st)
+	}
+
+	// Verify /metrics exposes Prometheus counters for operator alerting.
+	mResp, err := http.Get(gw.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mBytes, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	metricsText := string(mBytes)
+	if !strings.Contains(metricsText, "bedrock_guard_hard_ceiling_breaches_total 2\n") {
+		t.Fatalf("expected bedrock_guard_hard_ceiling_breaches_total 2 in /metrics, got:\n%s", metricsText)
+	}
+}
+
+type ttftCancelProbeTransport struct {
+	base         http.RoundTripper
+	hop0Host     string
+	hop0Canceled *atomic.Int64
+}
+
+func (p *ttftCancelProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := p.base.RoundTrip(req)
+	if err != nil && req.URL.Host == p.hop0Host && errors.Is(req.Context().Err(), context.Canceled) {
+		p.hop0Canceled.Add(1)
+	}
+	return resp, err
+}
+
+func TestMultiHopTTFTFailoverSingleAuthLoopDecisionAndSingleSettlement(t *testing.T) {
+	// Hop 0: hangs before writing headers until TTFTTimeout cancels the client attempt context.
+	var hop0Hits, hop0Canceled atomic.Int64
+	releaseHop0 := make(chan struct{})
+	hop0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hop0Hits.Add(1)
+		select {
+		case <-releaseHop0:
+		case <-r.Context().Done():
+		}
+	}))
+	defer hop0.Close()
+	defer close(releaseHop0)
+
+	// Hop 1: immediately throttles with 429.
+	var hop1Hits atomic.Int64
+	hop1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hop1Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"message":"ThrottlingException: Rate exceeded"}`))
+	}))
+	defer hop1.Close()
+
+	// Hop 2: succeeds with Claude Sonnet 4.6 pricing (supporting both Converse JSON and ConverseStream EventStream).
+	var hop2Hits atomic.Int64
+	hop2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hop2Hits.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/converse-stream") {
+			w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+			w.WriteHeader(http.StatusOK)
+			enc := awseventstream.NewEncoder()
+			_ = writeEventFrame(w, enc, "messageStart", map[string]any{"role": "assistant"})
+			_ = writeEventFrame(w, enc, "contentBlockDelta", map[string]any{
+				"contentBlockIndex": 0,
+				"delta":             map[string]any{"text": "recovered on hop 2"},
+			})
+			_ = writeEventFrame(w, enc, "messageStop", map[string]any{"stopReason": "end_turn"})
+			_ = writeEventFrame(w, enc, "metadata", map[string]any{
+				"usage": map[string]any{"inputTokens": 100, "outputTokens": 50},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"output":{"message":{"role":"assistant","content":[{"text":"recovered on hop 2"}]}},
+			"stopReason":"end_turn",
+			"usage":{"inputTokens":100,"outputTokens":50}
+		}`))
+	}))
+	defer hop2.Close()
+
+	cat, err := catalog.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixedClock := func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) }
+	sharedDB := newSharedTxTable()
+
+	cfg := config.DefaultConfig()
+	cfg.AllowUnsignedIngress = false
+	cfg.ReserveMaxOutputTokens = 256
+	cfg.State = config.StateConfig{
+		Backend:         "dynamodb",
+		Table:           "multihop-ttft-ledger",
+		FlushIntervalMS: 0,
+		JournalPath:     t.TempDir() + "/wal.json",
+	}
+	cfg.ResidencyRings = map[string]config.RingConfig{
+		"three-hop": {
+			CooldownOn429: 5 * time.Millisecond,
+			TTFTTimeout:   60 * time.Millisecond,
+			Targets: []config.TargetConfig{
+				{Region: "eu-west-2", ModelRewrite: "keep", EndpointURL: hop0.URL},
+				{Region: "eu-central-1", ModelRewrite: "prefix:eu", EndpointURL: hop1.URL},
+				{Region: "us-east-1", ModelRewrite: "model:anthropic.claude-sonnet-4-6-20260601-v1:0", EndpointURL: hop2.URL},
+			},
+		},
+	}
+	cfg.Scopes = map[string]config.ScopeConfig{
+		"prod-agent": {
+			MatchToken:      "bgk_multihop_secret",
+			Ring:            "three-hop",
+			ReservationMode: "hard_ceiling",
+			HourlyUSD:       10.0,
+			DailyUSD:        10.0,
+			LoopBreaker: config.LoopBreakerConfig{
+				MaxIdenticalToolCycles: 4,
+				MaxTurnsPer60s:         2, // Exact 2 logical turns allowed per 60s window!
+			},
+		},
+	}
+
+	hop0Host := strings.TrimPrefix(hop0.URL, "http://")
+	rtr, err := router.New(context.Background(), cfg, router.Options{
+		CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATESTKEY123456789", "testsecretkey1234567890", ""),
+		HTTPTransport: &ttftCancelProbeTransport{
+			base:         http.DefaultTransport,
+			hop0Host:     hop0Host,
+			hop0Canceled: &hop0Canceled,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ldg := ledger.NewWithDynamo(cfg, sharedDB, fixedClock)
+	defer func() { _ = ldg.Close() }()
+	lg := loopguard.New(nil)
+	gw := httptest.NewServer(proxy.NewServer(cfg, cat, rtr, ldg, lg, nil))
+	defer gw.Close()
+
+	// Pre-check: unauthenticated call is rejected once at ingress with 0 upstream hops and 0 ledger operations.
+	unauthReq, _ := http.NewRequest(http.MethodPost, gw.URL+"/model/amazon.nova-2-lite-v1:0/converse",
+		strings.NewReader(`{"inferenceConfig":{"maxTokens":64},"messages":[{"role":"user","content":[{"text":"hi"}]}]}`))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusForbidden || hop0Hits.Load() != 0 {
+		t.Fatalf("expected 403 pre-flight with 0 upstream hits, got status=%d hop0=%d", unauthResp.StatusCode, hop0Hits.Load())
+	}
+
+	// Logical Request 1 (Non-streaming Converse): traverses Hop 0 (TTFT cancel) -> Hop 1 (429) -> Hop 2 (200).
+	req1, _ := http.NewRequest(http.MethodPost, gw.URL+"/model/amazon.nova-2-lite-v1:0/converse",
+		strings.NewReader(`{"inferenceConfig":{"maxTokens":64},"messages":[{"role":"user","content":[{"text":"turn 1"}]}]}`))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Authorization", "Bearer bgk_multihop_secret")
+	req1.Header.Set("X-Bedrock-Session-Id", "sess-multihop")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on logical request 1 after 3-hop failover, got %d", resp1.StatusCode)
+	}
+	if resp1.Header.Get("X-Bedrock-Guard-Failover") != "true" || resp1.Header.Get("X-Bedrock-Guard-Region") != "us-east-1" {
+		t.Fatalf("unexpected failover headers on request 1: %+v", resp1.Header)
+	}
+
+	// Wait past 5ms circuit cooldown so Logical Request 2 also traverses all 3 hops.
+	time.Sleep(12 * time.Millisecond)
+
+	// Logical Request 2 (Streaming OpenAI SSE): traverses Hop 0 (TTFT cancel) -> Hop 1 (429) -> Hop 2 (200 SSE).
+	req2, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"amazon.nova-2-lite-v1:0","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"turn 2"}]}`))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Authorization", "Bearer bgk_multihop_secret")
+	req2.Header.Set("X-Bedrock-Session-Id", "sess-multihop")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseBytes, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(sseBytes), "[DONE]") {
+		t.Fatalf("expected 200 complete SSE on logical request 2, got status=%d body=%q", resp2.StatusCode, string(sseBytes))
+	}
+
+	if hop0Hits.Load() != 2 || hop0Canceled.Load() != 2 || hop1Hits.Load() != 2 || hop2Hits.Load() != 2 || rtr.TotalFailovers() != 4 {
+		t.Fatalf("expected 2 attempts across all 3 hops with 2 TTFT cancellations and 4 failovers, got hop0=%d (canceled=%d) hop1=%d hop2=%d failovers=%d",
+			hop0Hits.Load(), hop0Canceled.Load(), hop1Hits.Load(), hop2Hits.Load(), rtr.TotalFailovers())
+	}
+
+	// Verify EXACT ONE reserve + EXACT ONE settlement per logical request across all 3 windows (hourly, daily, session):
+	// 2 logical requests x 3 windows (h, d, s) x 2 phases (reserve, settle) = 12 op# records total across 6 upstream target hits.
+	sharedDB.mu.Lock()
+	totalOpRecords := len(sharedDB.ops)
+	sharedDB.mu.Unlock()
+	if totalOpRecords != 12 {
+		t.Fatalf("expected exact 12 DynamoDB op# records (2 logical requests x [hourly+daily+session] x [reserve+settle]), got %d", totalOpRecords)
+	}
+
+	expectedSonnetTurnMicros := cat.CostMicros("anthropic.claude-sonnet-4-6-20260601-v1:0", catalog.Usage{
+		InputTokens:  100,
+		OutputTokens: 50,
+	})
+	gotHourly := sharedDB.getSpent("prod-agent|h|2026-01-01T12")
+	gotDaily := sharedDB.getSpent("prod-agent|d|2026-01-01")
+	gotSession := sharedDB.getSpent("prod-agent|s|sess-multihop")
+	if gotHourly != 2*expectedSonnetTurnMicros || gotDaily != 2*expectedSonnetTurnMicros || gotSession != 2*expectedSonnetTurnMicros {
+		t.Fatalf("expected exact 2 settled Sonnet 4.6 turns (%d micros), got hourly=%d daily=%d session=%d",
+			2*expectedSonnetTurnMicros, gotHourly, gotDaily, gotSession)
+	}
+	snap := ldg.Snapshot()
+	if len(snap) != 1 || snap[0].InFlightUSD != 0 {
+		t.Fatalf("expected 0 InFlightUSD after 2 multi-hop requests, got %+v", snap)
+	}
+
+	// Logical Request 3 on the same session MUST now trip LoopGuard's MaxTurnsPer60s=2 velocity cap pre-flight,
+	// proving LoopGuard evaluated once per logical request (not once per internal failover hop) and blocked Request 3 with 0 extra ledger writes!
+	req3, _ := http.NewRequest(http.MethodPost, gw.URL+"/model/amazon.nova-2-lite-v1:0/converse",
+		strings.NewReader(`{"inferenceConfig":{"maxTokens":64},"messages":[{"role":"user","content":[{"text":"turn 3"}]}]}`))
+	req3.Header.Set("Content-Type", "application/json")
+	req3.Header.Set("Authorization", "Bearer bgk_multihop_secret")
+	req3.Header.Set("X-Bedrock-Session-Id", "sess-multihop")
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusTooManyRequests || resp3.Header.Get("X-Bedrock-Guard-Block-Reason") != "loop_breaker" {
+		t.Fatalf("expected 3rd logical request to trip loop_breaker (429), got status=%d reason=%q",
+			resp3.StatusCode, resp3.Header.Get("X-Bedrock-Guard-Block-Reason"))
+	}
+	sharedDB.mu.Lock()
+	afterBlockOps := len(sharedDB.ops)
+	sharedDB.mu.Unlock()
+	if afterBlockOps != 12 || hop0Hits.Load() != 2 {
+		t.Fatalf("expected 0 upstream hits and 0 ledger writes when loop_breaker blocks pre-flight, got ops=%d hop0=%d", afterBlockOps, hop0Hits.Load())
+	}
+}
+

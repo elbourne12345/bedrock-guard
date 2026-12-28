@@ -49,7 +49,7 @@ Resources:
         - AttributeName: pk
           KeyType: HASH
       TimeToLiveSpecification:
-        AttributeName: expires_at
+        AttributeName: ttl
         Enabled: true
       SSESpecification:
         SSEEnabled: true
@@ -106,8 +106,10 @@ Resources:
               - Sid: SharedBudgetLedgerSync
                 Effect: Allow
                 Action:
+                  - dynamodb:PutItem
                   - dynamodb:UpdateItem
                   - dynamodb:GetItem
+                  - dynamodb:ConditionCheckItem
                 Resource: !GetAtt BudgetLedgerTable.Arn
 
   ProxySecurityGroup:
