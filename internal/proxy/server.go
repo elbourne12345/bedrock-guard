@@ -115,9 +115,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"legacyModels":          s.LegacyUsageSnapshot(),
 			"failovers":             s.router.TotalFailovers(),
 			"loopTrips":             s.loopGuard.TrippedTotal(),
-			"hardCeilingBreaches":         s.hardCeilingBreaches.Load(),
-			"hardCeilingExcessUsd":        float64(s.hardCeilingExcessMicros.Load()) / float64(catalog.MicrosPerUSD),
-			"ledgerMixedVersionConflicts": s.ledger.MixedVersionConflicts(),
+			"hardCeilingBreaches":                  s.hardCeilingBreaches.Load(),
+			"hardCeilingExcessUsd":                 float64(s.hardCeilingExcessMicros.Load()) / float64(catalog.MicrosPerUSD),
+			"ledgerMixedVersionConflicts":          s.ledger.MixedVersionConflicts(),
+			"ledgerActiveMixedVersionConflictKeys": s.ledger.ActiveMixedVersionConflictKeys(),
 		})
 		return
 	case rawPath == "/metrics":
@@ -918,9 +919,13 @@ func (s *Server) handleMetrics(w http.ResponseWriter) {
 	fmt.Fprintf(&sb, "# TYPE bedrock_guard_hard_ceiling_excess_usd_total counter\n")
 	fmt.Fprintf(&sb, "bedrock_guard_hard_ceiling_excess_usd_total %.6f\n", float64(s.hardCeilingExcessMicros.Load())/float64(catalog.MicrosPerUSD))
 
-	fmt.Fprintf(&sb, "# HELP bedrock_guard_ledger_mixed_version_conflicts_total Total detected DynamoDB bucket spend mutations without rev increment during rolling upgrades.\n")
+	fmt.Fprintf(&sb, "# HELP bedrock_guard_ledger_mixed_version_conflicts_total Cumulative distinct DynamoDB bucket spend changes observed at an unchanged (epoch, rev) during mixed-version rollouts.\n")
 	fmt.Fprintf(&sb, "# TYPE bedrock_guard_ledger_mixed_version_conflicts_total counter\n")
 	fmt.Fprintf(&sb, "bedrock_guard_ledger_mixed_version_conflicts_total %d\n", s.ledger.MixedVersionConflicts())
+
+	fmt.Fprintf(&sb, "# HELP bedrock_guard_ledger_active_mixed_version_conflict_keys Current number of DynamoDB bucket keys holding a conservative spend floor due to an unreconciled mixed-version write.\n")
+	fmt.Fprintf(&sb, "# TYPE bedrock_guard_ledger_active_mixed_version_conflict_keys gauge\n")
+	fmt.Fprintf(&sb, "bedrock_guard_ledger_active_mixed_version_conflict_keys %d\n", s.ledger.ActiveMixedVersionConflictKeys())
 
 	budgets := s.BudgetSnapshot()
 	sort.Slice(budgets, func(i, j int) bool { return budgets[i].Scope < budgets[j].Scope })

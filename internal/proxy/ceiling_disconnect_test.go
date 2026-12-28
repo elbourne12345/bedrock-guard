@@ -881,3 +881,175 @@ func TestMultiHopTTFTFailoverSingleAuthLoopDecisionAndSingleSettlement(t *testin
 	}
 }
 
+
+type versionedConflictTable struct {
+	mu     sync.Mutex
+	spent  map[string]int64
+	rev    map[string]int64
+	epoch  map[string]string
+	ops    map[string]bool
+}
+
+func newVersionedConflictTable() *versionedConflictTable {
+	return &versionedConflictTable{
+		spent: make(map[string]int64),
+		rev:   make(map[string]int64),
+		epoch: make(map[string]string),
+		ops:   make(map[string]bool),
+	}
+}
+
+func (t *versionedConflictTable) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, ti := range in.TransactItems {
+		if ti.Put != nil {
+			opPK := ti.Put.Item["pk"].(*types.AttributeValueMemberS).Value
+			t.ops[opPK] = true
+		} else if ti.Update != nil {
+			pk := ti.Update.Key["pk"].(*types.AttributeValueMemberS).Value
+			d, _ := strconv.ParseInt(ti.Update.ExpressionAttributeValues[":d"].(*types.AttributeValueMemberN).Value, 10, 64)
+			t.spent[pk] += d
+			if rc, ok := ti.Update.ExpressionAttributeValues[":rev_inc"]; ok {
+				inc, _ := strconv.ParseInt(rc.(*types.AttributeValueMemberN).Value, 10, 64)
+				t.rev[pk] += inc
+			}
+			if ep, ok := ti.Update.ExpressionAttributeValues[":epoch"]; ok && t.epoch[pk] == "" {
+				t.epoch[pk] = ep.(*types.AttributeValueMemberS).Value
+			}
+		}
+	}
+	return &dynamodb.TransactWriteItemsOutput{}, nil
+}
+
+func (t *versionedConflictTable) UpdateItem(_ context.Context, _ *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	return &dynamodb.UpdateItemOutput{}, nil
+}
+
+func (t *versionedConflictTable) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	pk := in.Key["pk"].(*types.AttributeValueMemberS).Value
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if strings.HasPrefix(pk, "op#") {
+		if t.ops[pk] {
+			return &dynamodb.GetItemOutput{Item: map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk}}}, nil
+		}
+		return &dynamodb.GetItemOutput{}, nil
+	}
+	cur, ok := t.spent[pk]
+	if !ok {
+		return &dynamodb.GetItemOutput{}, nil
+	}
+	item := map[string]types.AttributeValue{
+		"pk":           &types.AttributeValueMemberS{Value: pk},
+		"spent_micros": &types.AttributeValueMemberN{Value: strconv.FormatInt(cur, 10)},
+	}
+	if rv := t.rev[pk]; rv > 0 {
+		item["rev"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(rv, 10)}
+	}
+	if ep := t.epoch[pk]; ep != "" {
+		item["epoch"] = &types.AttributeValueMemberS{Value: ep}
+	}
+	return &dynamodb.GetItemOutput{Item: item}, nil
+}
+
+func TestMixedVersionConflictMetricsAndStatusGauge(t *testing.T) {
+	vdb := newVersionedConflictTable()
+	cfg := config.DefaultConfig()
+	cfg.UpstreamMode = "stub"
+	cfg.State.Backend = "dynamodb"
+	cfg.State.Table = "conflict-metrics"
+	cfg.State.JournalPath = t.TempDir() + "/journal"
+	cfg.State.FlushIntervalMS = 60000
+
+	now := func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+	cat, err := catalog.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	led := ledger.NewWithDynamo(cfg, vdb, now)
+	defer func() { _ = led.Close() }()
+	rtr, err := router.New(context.Background(), cfg, router.Options{
+		CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATESTKEY123456789", "testsecretkey1234567890", ""),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lg := loopguard.New(now)
+	srv := proxy.NewServer(cfg, cat, rtr, led, lg, nil)
+	gw := httptest.NewServer(srv)
+	defer gw.Close()
+
+	ctx := context.Background()
+	tk, rej := led.Reserve(ctx, ledger.ReserveRequest{
+		Scope:          "default",
+		ReservedMicros: 27,
+		Limits:         ledger.Limits{HourlyMicros: 100, DailyMicros: 100},
+	})
+	if rej != nil {
+		t.Fatal(rej)
+	}
+	if err := tk.Commit(27, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := led.FlushNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate one legacy refund (27 -> 7) on the hourly bucket without rev increment, followed by 5 read-only polls.
+	hKey := "default|h|2026-01-01T00"
+	vdb.mu.Lock()
+	vdb.spent[hKey] = 7
+	vdb.mu.Unlock()
+	for range 6 {
+		if err := led.FlushNow(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkTelemetry := func(wantTotal int64, wantActive int) {
+		t.Helper()
+		stResp, err := http.Get(gw.URL + "/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st struct {
+			Conflicts int64 `json:"ledgerMixedVersionConflicts"`
+			Active    int   `json:"ledgerActiveMixedVersionConflictKeys"`
+		}
+		if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+			_ = stResp.Body.Close()
+			t.Fatal(err)
+		}
+		_ = stResp.Body.Close()
+		if st.Conflicts != wantTotal || st.Active != wantActive {
+			t.Fatalf("/status: got conflicts=%d active=%d, want conflicts=%d active=%d", st.Conflicts, st.Active, wantTotal, wantActive)
+		}
+
+		mResp, err := http.Get(gw.URL + "/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mBytes, _ := io.ReadAll(mResp.Body)
+		_ = mResp.Body.Close()
+		text := string(mBytes)
+		wantCounter := "bedrock_guard_ledger_mixed_version_conflicts_total " + strconv.FormatInt(wantTotal, 10) + "\n"
+		wantGauge := "bedrock_guard_ledger_active_mixed_version_conflict_keys " + strconv.Itoa(wantActive) + "\n"
+		if !strings.Contains(text, "# TYPE bedrock_guard_ledger_active_mixed_version_conflict_keys gauge\n") ||
+			!strings.Contains(text, wantCounter) || !strings.Contains(text, wantGauge) {
+			t.Fatalf("/metrics mismatch (want %q and %q):\n%s", wantCounter, wantGauge, text)
+		}
+	}
+
+	checkTelemetry(1, 1)
+
+	// Reconcile via versioned write (rev 1 -> 2): active gauge drops to 0 while cumulative counter remains 1.
+	vdb.mu.Lock()
+	vdb.spent[hKey] = 8
+	vdb.rev[hKey]++
+	vdb.mu.Unlock()
+	if err := led.FlushNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkTelemetry(1, 0)
+}

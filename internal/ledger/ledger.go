@@ -158,22 +158,24 @@ type MemoryLedger struct {
 	totalSpent   map[string]int64
 	cacheSaved   map[string]int64
 	rejected     map[string]int64
-	pendingDelta          map[string]int64             // Unsealed new local delta in async DynamoDB mode
-	asyncBatches          []*strictAdjustment          // Sealed immutable async batches with stable op#<id> across SDK and app retries
-	remoteSynced          map[string]int64             // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
-	asyncRemoteEpoch      map[string]string            // Authoritative DynamoDB bucket epoch currently published in remoteSynced
-	asyncRemoteRev        map[string]int64             // Authoritative DynamoDB bucket revision within asyncRemoteEpoch
-	asyncRetiredEpochs    map[string]map[string]bool   // Superseded bucket epochs per key (prevents zombie reads from resurrecting old epochs)
-	asyncConflictKeys     map[string]bool              // Keys holding a conservative floor after detecting an unversioned mixed-writer spend change
-	asyncReadFloor        map[string]int64             // Conservative local spend floor retained across failed post-write reads or mixed-writer conflicts
-	staleReadKeys         map[string]bool              // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
-	asyncKeyGen           map[string]uint64            // Monotonic per-key mutation generation preventing stale GetItem responses from overwriting newer local writes
-	asyncReadSeqNext      map[string]uint64            // Monotonic per-key read ticket counter assigned before issuing GetItem balance reads
-	asyncPublishedReadSeq map[string]uint64            // Highest per-key read sequence published to remoteSynced (fallback when mock omits rev)
-	asyncWriteInFlight    map[string]int               // Count of active in-flight async batch writes per key
-	trackedKeys           map[string]bool              // Active keys polled in async mode so delayed refunds propagate to idle replicas
-	seededKeys            map[string]bool              // Keys that have completed at least one confirmed remote balance read
-	mixedVersionConflicts atomic.Int64                 // Total detected same-(epoch,rev) balance mismatches from legacy unversioned writers
+	pendingDelta           map[string]int64           // Unsealed new local delta in async DynamoDB mode
+	asyncBatches           []*strictAdjustment        // Sealed immutable async batches with stable op#<id> across SDK and app retries
+	remoteSynced           map[string]int64           // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
+	asyncLastObservedSpent map[string]int64           // Latest raw DynamoDB spent_micros observed at (asyncRemoteEpoch, asyncRemoteRev), tracked separately from retained floor
+	asyncRemoteEpoch       map[string]string          // Authoritative DynamoDB bucket epoch currently published in remoteSynced
+	asyncRemoteRev         map[string]int64           // Authoritative DynamoDB bucket revision within asyncRemoteEpoch
+	asyncRetiredEpochs     map[string]map[string]bool // Superseded bucket epochs per key (prevents zombie reads from resurrecting old epochs)
+	asyncConflictKeys      map[string]bool            // Keys holding a conservative floor after detecting an unversioned mixed-writer spend change
+	asyncConflictGen       map[string]uint64          // Monotonic per-key conflict generation preventing pre-conflict in-flight reads from double-counting
+	asyncReadFloor         map[string]int64           // Conservative local spend floor retained across failed post-write reads or mixed-writer conflicts
+	staleReadKeys          map[string]bool            // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
+	asyncKeyGen            map[string]uint64          // Monotonic per-key mutation generation preventing stale GetItem responses from overwriting newer local writes
+	asyncReadSeqNext       map[string]uint64          // Monotonic per-key read ticket counter assigned before issuing GetItem balance reads
+	asyncPublishedReadSeq  map[string]uint64          // Highest per-key read sequence published to remoteSynced (fallback when mock omits rev)
+	asyncWriteInFlight     map[string]int             // Count of active in-flight async batch writes per key
+	trackedKeys            map[string]bool            // Active keys polled in async mode so delayed refunds propagate to idle replicas
+	seededKeys             map[string]bool            // Keys that have completed at least one confirmed remote balance read
+	mixedVersionConflicts  atomic.Int64               // Cumulative distinct same-(epoch,rev) balance changes observed from legacy unversioned writers
 
 	strictPending   map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
 	unpersistedKeys map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
@@ -201,45 +203,48 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		}
 	}
 	return &MemoryLedger{
-		nowFn:                 nowFn,
-		keyLocks:              make(map[string]chan struct{}),
-		scopeLimits:           limits,
-		hourly:                make(map[string]int64),
-		daily:                 make(map[string]int64),
-		sessions:              make(map[string]*sessionEntry),
-		inFlight:              make(map[string]int64),
-		totalSpent:            make(map[string]int64),
-		cacheSaved:            make(map[string]int64),
-		rejected:              make(map[string]int64),
-		pendingDelta:          make(map[string]int64),
-		remoteSynced:          make(map[string]int64),
-		asyncRemoteEpoch:      make(map[string]string),
-		asyncRemoteRev:        make(map[string]int64),
-		asyncRetiredEpochs:    make(map[string]map[string]bool),
-		asyncConflictKeys:     make(map[string]bool),
-		asyncReadFloor:        make(map[string]int64),
-		staleReadKeys:         make(map[string]bool),
-		asyncKeyGen:           make(map[string]uint64),
-		asyncReadSeqNext:      make(map[string]uint64),
-		asyncPublishedReadSeq: make(map[string]uint64),
-		asyncWriteInFlight:    make(map[string]int),
-		trackedKeys:           make(map[string]bool),
-		seededKeys:            make(map[string]bool),
-		strictPending:         make(map[string]*strictAdjustment),
-		unpersistedKeys:       make(map[string]bool),
-		keySyncErrs:           make(map[string]error),
-		stopCh:                make(chan struct{}),
+		nowFn:                  nowFn,
+		keyLocks:               make(map[string]chan struct{}),
+		scopeLimits:            limits,
+		hourly:                 make(map[string]int64),
+		daily:                  make(map[string]int64),
+		sessions:               make(map[string]*sessionEntry),
+		inFlight:               make(map[string]int64),
+		totalSpent:             make(map[string]int64),
+		cacheSaved:             make(map[string]int64),
+		rejected:               make(map[string]int64),
+		pendingDelta:           make(map[string]int64),
+		remoteSynced:           make(map[string]int64),
+		asyncLastObservedSpent: make(map[string]int64),
+		asyncRemoteEpoch:       make(map[string]string),
+		asyncRemoteRev:         make(map[string]int64),
+		asyncRetiredEpochs:     make(map[string]map[string]bool),
+		asyncConflictKeys:      make(map[string]bool),
+		asyncConflictGen:       make(map[string]uint64),
+		asyncReadFloor:         make(map[string]int64),
+		staleReadKeys:          make(map[string]bool),
+		asyncKeyGen:            make(map[string]uint64),
+		asyncReadSeqNext:       make(map[string]uint64),
+		asyncPublishedReadSeq:  make(map[string]uint64),
+		asyncWriteInFlight:     make(map[string]int),
+		trackedKeys:            make(map[string]bool),
+		seededKeys:             make(map[string]bool),
+		strictPending:          make(map[string]*strictAdjustment),
+		unpersistedKeys:        make(map[string]bool),
+		keySyncErrs:            make(map[string]error),
+		stopCh:                 make(chan struct{}),
 	}
 }
 
-// MixedVersionConflicts returns the total number of detected mixed-version bucket conflicts where
-// spent_micros changed under an unchanged nonzero (epoch, rev) during a rolling upgrade.
+// MixedVersionConflicts returns the cumulative number of distinct observed DynamoDB bucket spend changes
+// under an unchanged nonzero (epoch, rev) during a rolling upgrade. As a monotonic counter, repeated
+// read-only polls of the same unchanged balance do not re-increment it, and reconciliation does not reset it.
 func (m *MemoryLedger) MixedVersionConflicts() int64 {
 	return m.mixedVersionConflicts.Load()
 }
 
-// ActiveMixedVersionConflictKeys returns the number of bucket keys currently holding a conservative
-// mixed-version spend floor awaiting reconciliation by a versioned write.
+// ActiveMixedVersionConflictKeys returns the current number of bucket keys holding a conservative
+// mixed-version spend floor awaiting reconciliation by a versioned write or window rollover.
 func (m *MemoryLedger) ActiveMixedVersionConflictKeys() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1588,12 +1593,12 @@ func (m *MemoryLedger) retireAsyncEpochLocked(pk, ep string) {
 }
 
 type mixedVersionConflictAlert struct {
-	pk       string
-	epoch    string
-	rev      int64
-	prev     int64
-	observed int64
-	floor    int64
+	pk           string
+	epoch        string
+	rev          int64
+	prevObserved int64
+	observed     int64
+	floor        int64
 }
 
 func logMixedVersionConflict(a *mixedVersionConflictAlert) {
@@ -1604,7 +1609,7 @@ func logMixedVersionConflict(a *mixedVersionConflictAlert) {
 		"pk", a.pk,
 		"epoch", a.epoch,
 		"rev", a.rev,
-		"prev_spent_micros", a.prev,
+		"prev_observed_spent_micros", a.prevObserved,
 		"observed_spent_micros", a.observed,
 		"retained_floor_micros", a.floor,
 	)
@@ -1612,10 +1617,11 @@ func logMixedVersionConflict(a *mixedVersionConflictAlert) {
 
 // tryPublishAsyncMetaLocked publishes a bucket GetItem snapshot iff its server-side (epoch, rev) supersedes
 // (or confirms a staleReadKeys floor at) the replica's current observed revision, falling back to readSeq
-// ordering only for minimal test mocks that omit rev. If spent_micros differs at an unchanged nonzero (epoch, rev)
-// (a legacy writer mutating spend during a rolling upgrade without incrementing rev), it records the conflict
-// and retains the conservative higher spend floor until a versioned mutation advances rev.
-func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta, readSeq uint64, reqObservedEpoch string, reqObservedRev int64) (bool, *mixedVersionConflictAlert) {
+// ordering only for minimal test mocks that omit rev. If spent_micros changes relative to asyncLastObservedSpent
+// at an unchanged nonzero (epoch, rev) (a legacy writer mutating spend during a rolling upgrade without
+// incrementing rev), it counts the distinct observed change once and retains the conservative higher spend floor
+// until a versioned mutation advances rev or the bucket rolls over.
+func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta, readSeq uint64, reqObservedEpoch string, reqObservedRev int64, reqObservedConflictGen uint64) (bool, *mixedVersionConflictAlert) {
 	curEpoch := m.asyncRemoteEpoch[pk]
 	curRev := m.asyncRemoteRev[pk]
 
@@ -1625,6 +1631,7 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 				m.asyncPublishedReadSeq[pk] = readSeq
 				m.seededKeys[pk] = true
 				m.remoteSynced[pk] = 0
+				m.asyncLastObservedSpent[pk] = 0
 				delete(m.staleReadKeys, pk)
 				delete(m.asyncReadFloor, pk)
 				delete(m.asyncConflictKeys, pk)
@@ -1642,6 +1649,7 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 			m.asyncPublishedReadSeq[pk] = readSeq
 			m.seededKeys[pk] = true
 			m.remoteSynced[pk] = 0
+			m.asyncLastObservedSpent[pk] = 0
 			delete(m.staleReadKeys, pk)
 			delete(m.asyncReadFloor, pk)
 			delete(m.asyncConflictKeys, pk)
@@ -1661,19 +1669,24 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 				return false, nil
 			}
 			if meta.Rev == curRev {
+				lastObs := m.asyncLastObservedSpent[pk]
 				prevSynced := m.remoteSynced[pk]
-				if obsSpent != prevSynced {
-					// Inconsistent snapshot at the same nonzero (epoch, rev): a legacy peer mutated spent_micros
-					// without incrementing rev. Retain the higher floor and report the conflict until rev advances.
+				higher := prevSynced
+				if f := m.asyncReadFloor[pk]; f > higher {
+					higher = f
+				}
+				if obsSpent > higher {
+					higher = obsSpent
+				}
+				if obsSpent != lastObs {
+					// Ignore an already-in-flight pre-conflict read arriving out of order with an older <= floor balance.
+					if reqObservedConflictGen < m.asyncConflictGen[pk] && obsSpent <= higher {
+						return false, nil
+					}
+					// Distinct unversioned spend mutation observed at the same nonzero (epoch, rev).
 					m.mixedVersionConflicts.Add(1)
-					higher := prevSynced
-					if f := m.asyncReadFloor[pk]; f > higher {
-						higher = f
-					}
-					if obsSpent > higher {
-						higher = obsSpent
-					}
-					shouldLog := !m.asyncConflictKeys[pk] || higher > prevSynced
+					m.asyncConflictGen[pk]++
+					m.asyncLastObservedSpent[pk] = obsSpent
 					m.asyncConflictKeys[pk] = true
 					m.remoteSynced[pk] = higher
 					m.asyncReadFloor[pk] = higher
@@ -1685,26 +1698,33 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 					if readSeq > m.asyncPublishedReadSeq[pk] {
 						m.asyncPublishedReadSeq[pk] = readSeq
 					}
-					var alert *mixedVersionConflictAlert
-					if shouldLog {
-						alert = &mixedVersionConflictAlert{
-							pk:       pk,
-							epoch:    m.asyncRemoteEpoch[pk],
-							rev:      curRev,
-							prev:     prevSynced,
-							observed: obsSpent,
-							floor:    higher,
-						}
+					alert := &mixedVersionConflictAlert{
+						pk:           pk,
+						epoch:        m.asyncRemoteEpoch[pk],
+						rev:          curRev,
+						prevObserved: lastObs,
+						observed:     obsSpent,
+						floor:        higher,
 					}
 					return true, alert
 				}
-				if !m.staleReadKeys[pk] {
-					m.seededKeys[pk] = true
-					if readSeq > m.asyncPublishedReadSeq[pk] {
-						m.asyncPublishedReadSeq[pk] = readSeq
-					}
-					return false, nil
+				// obsSpent == lastObs at unchanged (epoch, rev): no new legacy mutation occurred.
+				m.seededKeys[pk] = true
+				if readSeq > m.asyncPublishedReadSeq[pk] {
+					m.asyncPublishedReadSeq[pk] = readSeq
 				}
+				if m.staleReadKeys[pk] {
+					delete(m.staleReadKeys, pk)
+					if m.asyncConflictKeys[pk] {
+						m.remoteSynced[pk] = higher
+						m.asyncReadFloor[pk] = higher
+					} else {
+						m.remoteSynced[pk] = obsSpent
+						delete(m.asyncReadFloor, pk)
+					}
+					return true, nil
+				}
+				return false, nil
 			}
 			if meta.Epoch != "" {
 				m.asyncRemoteEpoch[pk] = meta.Epoch
@@ -1723,6 +1743,7 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 		}
 		m.seededKeys[pk] = true
 		m.remoteSynced[pk] = obsSpent
+		m.asyncLastObservedSpent[pk] = obsSpent
 		delete(m.staleReadKeys, pk)
 		delete(m.asyncReadFloor, pk)
 		delete(m.asyncConflictKeys, pk)
@@ -1730,12 +1751,14 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 	}
 
 	if curRev == 0 && readSeq > m.asyncPublishedReadSeq[pk] {
+		obsSpent := maxZero(meta.Spent)
 		m.asyncPublishedReadSeq[pk] = readSeq
 		if meta.Epoch != "" {
 			m.asyncRemoteEpoch[pk] = meta.Epoch
 		}
 		m.seededKeys[pk] = true
-		m.remoteSynced[pk] = maxZero(meta.Spent)
+		m.remoteSynced[pk] = obsSpent
+		m.asyncLastObservedSpent[pk] = obsSpent
 		delete(m.staleReadKeys, pk)
 		delete(m.asyncReadFloor, pk)
 		delete(m.asyncConflictKeys, pk)
@@ -1773,14 +1796,18 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta int64, m
 	if readErr == nil {
 		curEp := m.asyncRemoteEpoch[pk]
 		curRv := m.asyncRemoteRev[pk]
+		curCg := m.asyncConflictGen[pk]
 		var published bool
-		published, conflictAlert = m.tryPublishAsyncMetaLocked(pk, meta, postWriteSeq, curEp, curRv)
+		published, conflictAlert = m.tryPublishAsyncMetaLocked(pk, meta, postWriteSeq, curEp, curRv, curCg)
 		if !published {
 			m.asyncPublishedReadSeq[pk] = postWriteSeq
 			m.seededKeys[pk] = true
-			if meta.Found && (meta.Rev == 0 || meta.Rev >= m.asyncRemoteRev[pk]) {
-				m.remoteSynced[pk] = maxZero(meta.Spent)
-				if meta.Epoch != "" && m.asyncRemoteEpoch[pk] != "" && meta.Epoch != m.asyncRemoteEpoch[pk] && !m.asyncRetiredEpochs[pk][meta.Epoch] {
+			epochChanged := meta.Epoch != "" && m.asyncRemoteEpoch[pk] != "" && meta.Epoch != m.asyncRemoteEpoch[pk] && !m.asyncRetiredEpochs[pk][meta.Epoch]
+			if meta.Found && (meta.Rev == 0 || meta.Rev > m.asyncRemoteRev[pk] || epochChanged) {
+				obsSpent := maxZero(meta.Spent)
+				m.remoteSynced[pk] = obsSpent
+				m.asyncLastObservedSpent[pk] = obsSpent
+				if epochChanged {
 					m.retireAsyncEpochLocked(pk, m.asyncRemoteEpoch[pk])
 					m.asyncRemoteEpoch[pk] = meta.Epoch
 					m.asyncRemoteRev[pk] = meta.Rev
@@ -1794,6 +1821,7 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta int64, m
 				delete(m.asyncReadFloor, pk)
 			} else if !meta.Found && m.asyncRemoteRev[pk] == 0 {
 				m.remoteSynced[pk] = 0
+				m.asyncLastObservedSpent[pk] = 0
 				delete(m.asyncConflictKeys, pk)
 				delete(m.asyncReadFloor, pk)
 			}
@@ -1804,9 +1832,6 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta int64, m
 		}
 	} else {
 		m.asyncPublishedReadSeq[pk] = postWriteSeq
-		if m.asyncRemoteRev[pk] > 0 {
-			m.asyncRemoteRev[pk]++
-		}
 		prevFloor := m.remoteSynced[pk]
 		if f := m.asyncReadFloor[pk]; f > prevFloor {
 			prevFloor = f
@@ -1868,6 +1893,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 				opReadSeq := m.asyncReadSeqNext[pk]
 				opObsEp := m.asyncRemoteEpoch[pk]
 				opObsRv := m.asyncRemoteRev[pk]
+				opObsCg := m.asyncConflictGen[pk]
 				m.mu.Unlock()
 
 				balMeta, bErr := m.getDynamoItemMeta(ctx, pk)
@@ -1897,7 +1923,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 						if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
 							delete(m.unpersistedKeys, pk)
 						}
-						_, conflictAlert = m.tryPublishAsyncMetaLocked(pk, balMeta, opReadSeq, opObsEp, opObsRv)
+						_, conflictAlert = m.tryPublishAsyncMetaLocked(pk, balMeta, opReadSeq, opObsEp, opObsRv, opObsCg)
 						if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] && !m.staleReadKeys[pk] {
 							delete(m.keySyncErrs, pk)
 						}
@@ -1937,7 +1963,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 			}
 		}
 
-		// 2. Snapshot local write generation and observed (epoch, rev) before issuing GetItem(pk),
+		// 2. Snapshot local write generation and observed (epoch, rev, conflictGen) before issuing GetItem(pk),
 		// and publish ONLY if no concurrent local write intervened AND the returned (epoch, rev) is newer!
 		m.mu.Lock()
 		m.asyncReadSeqNext[pk]++
@@ -1946,6 +1972,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 		balHadWrite := m.asyncWriteInFlight[pk] > 0
 		reqObsEpoch := m.asyncRemoteEpoch[pk]
 		reqObsRev := m.asyncRemoteRev[pk]
+		reqObsCg := m.asyncConflictGen[pk]
 		m.mu.Unlock()
 
 		meta, err := m.getDynamoItemMeta(ctx, pk)
@@ -1966,7 +1993,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 		localWriteRaced := balHadWrite || m.asyncWriteInFlight[pk] > 0 || m.asyncKeyGen[pk] != balStartGen
 		if !localWriteRaced {
 			var published bool
-			published, conflictAlert = m.tryPublishAsyncMetaLocked(pk, meta, readSeq, reqObsEpoch, reqObsRev)
+			published, conflictAlert = m.tryPublishAsyncMetaLocked(pk, meta, readSeq, reqObsEpoch, reqObsRev, reqObsCg)
 			if published {
 				if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] && !m.staleReadKeys[pk] {
 					delete(m.keySyncErrs, pk)
