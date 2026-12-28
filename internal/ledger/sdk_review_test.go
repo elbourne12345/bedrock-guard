@@ -28,6 +28,7 @@ type retryWire struct {
 	phase   string
 	fired   bool
 	rows    map[string]int64
+	revs    map[string]int64
 	epochs  map[string]string
 	ops     map[string]bool
 	opKinds map[string]string
@@ -43,6 +44,7 @@ func newRetryWire(phase string) *retryWire {
 	return &retryWire{
 		phase:   phase,
 		rows:    make(map[string]int64),
+		revs:    make(map[string]int64),
 		epochs:  make(map[string]string),
 		ops:     make(map[string]bool),
 		opKinds: make(map[string]string),
@@ -51,8 +53,15 @@ func newRetryWire(phase string) *retryWire {
 
 func (d *retryWire) bucketJSONLocked(k string) string {
 	ep := d.epochs[k]
+	rev := d.revs[k]
+	if ep != "" && rev > 0 {
+		return fmt.Sprintf(`{"pk":{"S":%q},"spent_micros":{"N":"%d"},"rev":{"N":"%d"},"epoch":{"S":%q}}`, k, d.rows[k], rev, ep)
+	}
 	if ep != "" {
 		return fmt.Sprintf(`{"pk":{"S":%q},"spent_micros":{"N":"%d"},"epoch":{"S":%q}}`, k, d.rows[k], ep)
+	}
+	if rev > 0 {
+		return fmt.Sprintf(`{"pk":{"S":%q},"spent_micros":{"N":"%d"},"rev":{"N":"%d"}}`, k, d.rows[k], rev)
 	}
 	return fmt.Sprintf(`{"pk":{"S":%q},"spent_micros":{"N":"%d"}}`, k, d.rows[k])
 }
@@ -179,6 +188,11 @@ func (d *retryWire) Do(r *http.Request) (*http.Response, error) {
 					return nil, e
 				}
 				d.rows[k] += delta
+				if revAttr, hasRev := v[":rev_inc"]; hasRev && revAttr.N != "" {
+					if rInc, rErr := strconv.ParseInt(revAttr.N, 10, 64); rErr == nil {
+						d.revs[k] += rInc
+					}
+				}
 				if ep := v[":epoch"].S; ep != "" && d.epochs[k] == "" {
 					d.epochs[k] = ep
 				}

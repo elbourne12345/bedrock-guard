@@ -157,17 +157,20 @@ type MemoryLedger struct {
 	totalSpent   map[string]int64
 	cacheSaved   map[string]int64
 	rejected     map[string]int64
-	pendingDelta          map[string]int64    // Unsealed new local delta in async DynamoDB mode
-	asyncBatches          []*strictAdjustment // Sealed immutable async batches with stable op#<id> across SDK and app retries
-	remoteSynced          map[string]int64    // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
-	asyncReadFloor        map[string]int64    // Conservative local spend floor retained when a batch commits while post-write GetItem fails
-	staleReadKeys         map[string]bool     // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
-	asyncKeyGen           map[string]uint64   // Monotonic per-key mutation generation preventing stale GetItem responses from overwriting newer local writes
-	asyncReadSeqNext      map[string]uint64   // Monotonic per-key read ticket counter assigned before issuing GetItem balance reads
-	asyncPublishedReadSeq map[string]uint64   // Highest per-key read sequence published to remoteSynced (rejects older out-of-order peer reads)
-	asyncWriteInFlight    map[string]int      // Count of active in-flight async batch writes per key
-	trackedKeys           map[string]bool     // Active keys polled in async mode so delayed refunds propagate to idle replicas
-	seededKeys            map[string]bool     // Keys that have completed at least one confirmed remote balance read
+	pendingDelta          map[string]int64             // Unsealed new local delta in async DynamoDB mode
+	asyncBatches          []*strictAdjustment          // Sealed immutable async batches with stable op#<id> across SDK and app retries
+	remoteSynced          map[string]int64             // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
+	asyncRemoteEpoch      map[string]string            // Authoritative DynamoDB bucket epoch currently published in remoteSynced
+	asyncRemoteRev        map[string]int64             // Authoritative DynamoDB bucket revision within asyncRemoteEpoch
+	asyncRetiredEpochs    map[string]map[string]bool   // Superseded bucket epochs per key (prevents zombie reads from resurrecting old epochs)
+	asyncReadFloor        map[string]int64             // Conservative local spend floor retained when a batch commits while post-write GetItem fails
+	staleReadKeys         map[string]bool              // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
+	asyncKeyGen           map[string]uint64            // Monotonic per-key mutation generation preventing stale GetItem responses from overwriting newer local writes
+	asyncReadSeqNext      map[string]uint64            // Monotonic per-key read ticket counter assigned before issuing GetItem balance reads
+	asyncPublishedReadSeq map[string]uint64            // Highest per-key read sequence published to remoteSynced (fallback when mock omits rev)
+	asyncWriteInFlight    map[string]int               // Count of active in-flight async batch writes per key
+	trackedKeys           map[string]bool              // Active keys polled in async mode so delayed refunds propagate to idle replicas
+	seededKeys            map[string]bool              // Keys that have completed at least one confirmed remote balance read
 
 	strictPending   map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
 	unpersistedKeys map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
@@ -207,6 +210,9 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		rejected:              make(map[string]int64),
 		pendingDelta:          make(map[string]int64),
 		remoteSynced:          make(map[string]int64),
+		asyncRemoteEpoch:      make(map[string]string),
+		asyncRemoteRev:        make(map[string]int64),
+		asyncRetiredEpochs:    make(map[string]map[string]bool),
 		asyncReadFloor:        make(map[string]int64),
 		staleReadKeys:         make(map[string]bool),
 		asyncKeyGen:           make(map[string]uint64),
@@ -1460,8 +1466,8 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			continue
 		}
 
-		curVal, found, gErr := m.getDynamoBalance(ctx, b.PK)
-		wasPersisted := m.completeAsyncBatch(b.ID, b.PK, b.Delta, curVal, found, gErr)
+		meta, gErr := m.getDynamoItemMeta(ctx, b.PK)
+		wasPersisted := m.completeAsyncBatch(b.ID, b.PK, b.Delta, meta, gErr)
 		if wasPersisted {
 			removedIDs = append(removedIDs, b.ID)
 		}
@@ -1551,10 +1557,110 @@ func (m *MemoryLedger) quarantineExpiredAsyncBatch(id, pk string, expErr error) 
 	return wasPersisted
 }
 
+func (m *MemoryLedger) retireAsyncEpochLocked(pk, ep string) {
+	if ep == "" {
+		return
+	}
+	set, ok := m.asyncRetiredEpochs[pk]
+	if !ok {
+		set = make(map[string]bool)
+		m.asyncRetiredEpochs[pk] = set
+	}
+	set[ep] = true
+}
+
+// tryPublishAsyncMetaLocked publishes a bucket GetItem snapshot iff its server-side (epoch, rev) supersedes
+// (or confirms a staleReadKeys floor at) the replica's current observed revision, falling back to readSeq
+// ordering only for minimal test mocks that omit rev.
+func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta, readSeq uint64, reqObservedEpoch string, reqObservedRev int64) bool {
+	curEpoch := m.asyncRemoteEpoch[pk]
+	curRev := m.asyncRemoteRev[pk]
+
+	if !meta.Found {
+		if curRev == 0 && curEpoch == "" {
+			if readSeq > m.asyncPublishedReadSeq[pk] {
+				m.asyncPublishedReadSeq[pk] = readSeq
+				m.seededKeys[pk] = true
+				m.remoteSynced[pk] = 0
+				delete(m.staleReadKeys, pk)
+				delete(m.asyncReadFloor, pk)
+				return true
+			}
+			return false
+		}
+		if reqObservedRev == 0 && reqObservedEpoch == "" {
+			return false
+		}
+		if reqObservedEpoch == curEpoch && reqObservedRev == curRev && readSeq > m.asyncPublishedReadSeq[pk] {
+			m.retireAsyncEpochLocked(pk, curEpoch)
+			m.asyncRemoteEpoch[pk] = ""
+			m.asyncRemoteRev[pk] = 0
+			m.asyncPublishedReadSeq[pk] = readSeq
+			m.seededKeys[pk] = true
+			m.remoteSynced[pk] = 0
+			delete(m.staleReadKeys, pk)
+			delete(m.asyncReadFloor, pk)
+			return true
+		}
+		return false
+	}
+
+	if meta.Epoch != "" && m.asyncRetiredEpochs[pk][meta.Epoch] {
+		return false
+	}
+
+	if meta.Rev > 0 {
+		if curEpoch == "" || meta.Epoch == "" || meta.Epoch == curEpoch {
+			if meta.Rev < curRev {
+				return false
+			}
+			if meta.Rev == curRev && !m.staleReadKeys[pk] {
+				m.seededKeys[pk] = true
+				if readSeq > m.asyncPublishedReadSeq[pk] {
+					m.asyncPublishedReadSeq[pk] = readSeq
+				}
+				return false
+			}
+			if meta.Epoch != "" {
+				m.asyncRemoteEpoch[pk] = meta.Epoch
+			}
+			m.asyncRemoteRev[pk] = meta.Rev
+		} else {
+			if reqObservedEpoch != curEpoch {
+				return false
+			}
+			m.retireAsyncEpochLocked(pk, curEpoch)
+			m.asyncRemoteEpoch[pk] = meta.Epoch
+			m.asyncRemoteRev[pk] = meta.Rev
+		}
+		if readSeq > m.asyncPublishedReadSeq[pk] {
+			m.asyncPublishedReadSeq[pk] = readSeq
+		}
+		m.seededKeys[pk] = true
+		m.remoteSynced[pk] = maxZero(meta.Spent)
+		delete(m.staleReadKeys, pk)
+		delete(m.asyncReadFloor, pk)
+		return true
+	}
+
+	if curRev == 0 && readSeq > m.asyncPublishedReadSeq[pk] {
+		m.asyncPublishedReadSeq[pk] = readSeq
+		if meta.Epoch != "" {
+			m.asyncRemoteEpoch[pk] = meta.Epoch
+		}
+		m.seededKeys[pk] = true
+		m.remoteSynced[pk] = maxZero(meta.Spent)
+		delete(m.staleReadKeys, pk)
+		delete(m.asyncReadFloor, pk)
+		return true
+	}
+	return false
+}
+
 // completeAsyncBatch removes a committed async batch so it is never replayed, increments the per-key mutation
 // generation and published read sequence so any older in-flight GetItem is discarded, and either updates
-// remoteSynced from a confirmed GetItem balance read or preserves locally known spend plus a conservative floor.
-func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal int64, found bool, readErr error) bool {
+// remoteSynced (and epoch-scoped rev) from a confirmed GetItem or preserves a conservative local floor.
+func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta int64, meta dynamoItemMeta, readErr error) bool {
 	wasPersisted := false
 	m.mu.Lock()
 	if m.asyncWriteInFlight[pk] > 0 {
@@ -1562,7 +1668,7 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal 
 	}
 	m.asyncKeyGen[pk]++
 	m.asyncReadSeqNext[pk]++
-	m.asyncPublishedReadSeq[pk] = m.asyncReadSeqNext[pk]
+	postWriteSeq := m.asyncReadSeqNext[pk]
 	next := m.asyncBatches[:0]
 	for _, live := range m.asyncBatches {
 		if live.ID == id {
@@ -1577,18 +1683,38 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal 
 	}
 
 	if readErr == nil {
-		m.seededKeys[pk] = true
-		if found {
-			m.remoteSynced[pk] = maxZero(curVal)
-		} else {
-			m.remoteSynced[pk] = 0
+		curEp := m.asyncRemoteEpoch[pk]
+		curRv := m.asyncRemoteRev[pk]
+		// If post-write GetItem returned a newer or matching revision (or fresh row), publish it cleanly.
+		if !m.tryPublishAsyncMetaLocked(pk, meta, postWriteSeq, curEp, curRv) {
+			m.asyncPublishedReadSeq[pk] = postWriteSeq
+			m.seededKeys[pk] = true
+			if meta.Found && (meta.Rev == 0 || meta.Rev >= m.asyncRemoteRev[pk]) {
+				m.remoteSynced[pk] = maxZero(meta.Spent)
+				if meta.Epoch != "" && m.asyncRemoteEpoch[pk] != "" && meta.Epoch != m.asyncRemoteEpoch[pk] && !m.asyncRetiredEpochs[pk][meta.Epoch] {
+					m.retireAsyncEpochLocked(pk, m.asyncRemoteEpoch[pk])
+					m.asyncRemoteEpoch[pk] = meta.Epoch
+					m.asyncRemoteRev[pk] = meta.Rev
+				} else if meta.Rev > m.asyncRemoteRev[pk] {
+					if meta.Epoch != "" {
+						m.asyncRemoteEpoch[pk] = meta.Epoch
+					}
+					m.asyncRemoteRev[pk] = meta.Rev
+				}
+			} else if !meta.Found && m.asyncRemoteRev[pk] == 0 {
+				m.remoteSynced[pk] = 0
+			}
+			delete(m.staleReadKeys, pk)
+			delete(m.asyncReadFloor, pk)
 		}
-		delete(m.staleReadKeys, pk)
-		delete(m.asyncReadFloor, pk)
 		if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] {
 			delete(m.keySyncErrs, pk)
 		}
 	} else {
+		m.asyncPublishedReadSeq[pk] = postWriteSeq
+		if m.asyncRemoteRev[pk] > 0 {
+			m.asyncRemoteRev[pk]++
+		}
 		prevFloor := m.remoteSynced[pk]
 		if f := m.asyncReadFloor[pk]; f > prevFloor {
 			prevFloor = f
@@ -1614,9 +1740,9 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal 
 }
 
 // refreshRemoteKeys reconciles any uncertain attempted async batches on keys via ConsistentRead GetItem("op#<id>")
-// before querying bucket balances, and guards balance publication with both per-key mutation generations (asyncKeyGen)
-// and per-key monotonic read sequence tickets (asyncReadSeqNext / asyncPublishedReadSeq) so delayed GetItem responses
-// can never overwrite a newer local write OR a newer peer balance already observed by this replica.
+// before querying bucket balances, and orders bucket snapshots by authoritative DynamoDB (epoch, rev) revisions
+// (plus local asyncKeyGen write guards) so neither out-of-order responses nor inverted outbound GetItem requests
+// can overwrite a newer local or peer balance while genuine later refunds publish cleanly.
 func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (staleErr error, anyErr error) {
 	var staleErrs []error
 	var allErrs []error
@@ -1641,16 +1767,17 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 		for _, b := range attempted {
 			opMeta, gErr := m.getDynamoItemMeta(ctx, "op#"+b.ID)
 			if gErr != nil {
-				// Leave b.Attempted = true so uncertain negative deltas remain withheld.
 				break
 			}
 			if opMeta.Found && opMeta.Kind != "aborted" {
 				m.mu.Lock()
 				m.asyncReadSeqNext[pk]++
 				opReadSeq := m.asyncReadSeqNext[pk]
+				opObsEp := m.asyncRemoteEpoch[pk]
+				opObsRv := m.asyncRemoteRev[pk]
 				m.mu.Unlock()
 
-				curVal, found, bErr := m.getDynamoBalance(ctx, pk)
+				balMeta, bErr := m.getDynamoItemMeta(ctx, pk)
 				if bErr != nil {
 					break
 				}
@@ -1676,17 +1803,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 						if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
 							delete(m.unpersistedKeys, pk)
 						}
-						if opReadSeq > m.asyncPublishedReadSeq[pk] {
-							m.asyncPublishedReadSeq[pk] = opReadSeq
-							m.seededKeys[pk] = true
-							if found {
-								m.remoteSynced[pk] = maxZero(curVal)
-							} else {
-								m.remoteSynced[pk] = 0
-							}
-							delete(m.staleReadKeys, pk)
-							delete(m.asyncReadFloor, pk)
-						}
+						_ = m.tryPublishAsyncMetaLocked(pk, balMeta, opReadSeq, opObsEp, opObsRv)
 						if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] && !m.staleReadKeys[pk] {
 							delete(m.keySyncErrs, pk)
 						}
@@ -1705,7 +1822,6 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 					break
 				}
 			} else {
-				// ConsistentRead GetItem proved op#<b.ID> has NOT landed in DynamoDB.
 				aborted := false
 				m.mu.Lock()
 				if m.asyncWriteInFlight[pk] == 0 && m.asyncKeyGen[pk] == startGen {
@@ -1726,16 +1842,18 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 			}
 		}
 
-		// 2. Allocate a per-key monotonic read ticket right before issuing GetItem(pk), and publish ONLY if
-		// no concurrent local write intervened AND no newer read sequence has already been published!
+		// 2. Snapshot local write generation and observed (epoch, rev) before issuing GetItem(pk),
+		// and publish ONLY if no concurrent local write intervened AND the returned (epoch, rev) is newer!
 		m.mu.Lock()
 		m.asyncReadSeqNext[pk]++
 		readSeq := m.asyncReadSeqNext[pk]
 		balStartGen := m.asyncKeyGen[pk]
 		balHadWrite := m.asyncWriteInFlight[pk] > 0
+		reqObsEpoch := m.asyncRemoteEpoch[pk]
+		reqObsRev := m.asyncRemoteRev[pk]
 		m.mu.Unlock()
 
-		val, ok, err := m.getDynamoBalance(ctx, pk)
+		meta, err := m.getDynamoItemMeta(ctx, pk)
 		if err != nil {
 			wrapped := fmt.Errorf("%s balance read: %w", pk, err)
 			allErrs = append(allErrs, wrapped)
@@ -1749,23 +1867,16 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 			continue
 		}
 		m.mu.Lock()
-		stale := balHadWrite || m.asyncWriteInFlight[pk] > 0 || m.asyncKeyGen[pk] != balStartGen || readSeq <= m.asyncPublishedReadSeq[pk]
-		if !stale {
-			m.asyncPublishedReadSeq[pk] = readSeq
-			m.seededKeys[pk] = true
-			if ok {
-				m.remoteSynced[pk] = maxZero(val)
-			} else {
-				m.remoteSynced[pk] = 0
-			}
-			delete(m.staleReadKeys, pk)
-			delete(m.asyncReadFloor, pk)
-			if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] {
-				delete(m.keySyncErrs, pk)
-			}
-			m.syncLocalMirrorLocked(pk)
-			if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
-				m.lastSyncErr = nil
+		localWriteRaced := balHadWrite || m.asyncWriteInFlight[pk] > 0 || m.asyncKeyGen[pk] != balStartGen
+		if !localWriteRaced {
+			if m.tryPublishAsyncMetaLocked(pk, meta, readSeq, reqObsEpoch, reqObsRev) {
+				if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] && !m.staleReadKeys[pk] {
+					delete(m.keySyncErrs, pk)
+				}
+				m.syncLocalMirrorLocked(pk)
+				if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
+					m.lastSyncErr = nil
+				}
 			}
 		}
 		m.mu.Unlock()
@@ -2072,7 +2183,7 @@ func (m *MemoryLedger) transactStrictReserve(
 			{
 				Update: &types.Update{
 					TableName:           aws.String(m.ddbTable),
-					UpdateExpression:    aws.String("ADD spent_micros :d SET #ttl = :ttl, #epoch = if_not_exists(#epoch, :epoch)"),
+					UpdateExpression:    aws.String("ADD spent_micros :d, #rev :rev_inc SET #ttl = :ttl, #epoch = if_not_exists(#epoch, :epoch)"),
 					ConditionExpression: aws.String("attribute_not_exists(spent_micros) OR spent_micros <= :max_prior"),
 					Key: map[string]types.AttributeValue{
 						"pk": &types.AttributeValueMemberS{Value: pk},
@@ -2080,9 +2191,11 @@ func (m *MemoryLedger) transactStrictReserve(
 					ExpressionAttributeNames: map[string]string{
 						"#ttl":   "ttl",
 						"#epoch": "epoch",
+						"#rev":   "rev",
 					},
 					ExpressionAttributeValues: map[string]types.AttributeValue{
 						":d":         &types.AttributeValueMemberN{Value: strconv.FormatInt(delta, 10)},
+						":rev_inc":   &types.AttributeValueMemberN{Value: "1"},
 						":max_prior": &types.AttributeValueMemberN{Value: strconv.FormatInt(maxPrior, 10)},
 						":ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(bucketTTL, 10)},
 						":epoch":     &types.AttributeValueMemberS{Value: freshEpoch},
@@ -2149,6 +2262,10 @@ func (m *MemoryLedger) transactStrictAdjustmentStatus(ctx context.Context, adj *
 	if kind == "" {
 		kind = "settle"
 	}
+	freshEpoch := adj.RowEpoch
+	if freshEpoch == "" {
+		freshEpoch = newCompactID()
+	}
 	_, err = m.ddbClient.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{
@@ -2167,16 +2284,20 @@ func (m *MemoryLedger) transactStrictAdjustmentStatus(ctx context.Context, adj *
 			{
 				Update: &types.Update{
 					TableName:        aws.String(m.ddbTable),
-					UpdateExpression: aws.String("ADD spent_micros :d SET #ttl = :ttl"),
+					UpdateExpression: aws.String("ADD spent_micros :d, #rev :rev_inc SET #ttl = :ttl, #epoch = if_not_exists(#epoch, :epoch)"),
 					Key: map[string]types.AttributeValue{
 						"pk": &types.AttributeValueMemberS{Value: adj.PK},
 					},
 					ExpressionAttributeNames: map[string]string{
-						"#ttl": "ttl",
+						"#ttl":   "ttl",
+						"#epoch": "epoch",
+						"#rev":   "rev",
 					},
 					ExpressionAttributeValues: map[string]types.AttributeValue{
-						":d":   &types.AttributeValueMemberN{Value: strconv.FormatInt(adj.Delta, 10)},
-						":ttl": &types.AttributeValueMemberN{Value: strconv.FormatInt(bucketTTL, 10)},
+						":d":       &types.AttributeValueMemberN{Value: strconv.FormatInt(adj.Delta, 10)},
+						":rev_inc": &types.AttributeValueMemberN{Value: "1"},
+						":ttl":     &types.AttributeValueMemberN{Value: strconv.FormatInt(bucketTTL, 10)},
+						":epoch":   &types.AttributeValueMemberS{Value: freshEpoch},
 					},
 				},
 			},
@@ -2207,6 +2328,7 @@ func (m *MemoryLedger) transactStrictAdjustmentStatus(ctx context.Context, adj *
 type dynamoItemMeta struct {
 	Found bool
 	Spent int64
+	Rev   int64
 	Epoch string
 	Kind  string
 }
@@ -2229,6 +2351,7 @@ func (m *MemoryLedger) getDynamoItemMeta(ctx context.Context, pk string) (dynamo
 	return dynamoItemMeta{
 		Found: true,
 		Spent: v,
+		Rev:   parseRevAttr(out.Item),
 		Epoch: parseEpochAttr(out.Item),
 		Kind:  parseKindAttr(out.Item),
 	}, nil
@@ -2255,6 +2378,21 @@ func parseSpentAttr(attrs map[string]types.AttributeValue) (int64, bool) {
 		return 0, false
 	}
 	return v, true
+}
+
+func parseRevAttr(attrs map[string]types.AttributeValue) int64 {
+	if attrs == nil {
+		return 0
+	}
+	attr, ok := attrs["rev"].(*types.AttributeValueMemberN)
+	if !ok {
+		return 0
+	}
+	v, err := strconv.ParseInt(attr.Value, 10, 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
 }
 
 func parseEpochAttr(attrs map[string]types.AttributeValue) string {

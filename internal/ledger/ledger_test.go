@@ -18,6 +18,7 @@ import (
 
 type mockDynamoItem struct {
 	spent      int64
+	rev        int64
 	epoch      string
 	kind       string
 	appliedAdj map[string]bool
@@ -57,6 +58,7 @@ func (db *mockDynamoTable) setBalance(pk string, v int64) {
 		db.items[pk] = it
 	}
 	it.spent = v
+	it.rev++
 }
 
 func encodeMockItemAttrs(pk string, it *mockDynamoItem) map[string]types.AttributeValue {
@@ -66,6 +68,9 @@ func encodeMockItemAttrs(pk string, it *mockDynamoItem) map[string]types.Attribu
 	attrs := map[string]types.AttributeValue{
 		"pk":           &types.AttributeValueMemberS{Value: pk},
 		"spent_micros": &types.AttributeValueMemberN{Value: strconv.FormatInt(it.spent, 10)},
+	}
+	if it.rev > 0 {
+		attrs["rev"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(it.rev, 10)}
 	}
 	if it.epoch != "" {
 		attrs["epoch"] = &types.AttributeValueMemberS{Value: it.epoch}
@@ -131,6 +136,11 @@ func (db *mockDynamoTable) UpdateItem(_ context.Context, in *dynamodb.UpdateItem
 		db.items[pk] = it
 	}
 	it.spent += delta
+	if revAttr, ok := in.ExpressionAttributeValues[":rev_inc"].(*types.AttributeValueMemberN); ok {
+		if rInc, rErr := strconv.ParseInt(revAttr.Value, 10, 64); rErr == nil {
+			it.rev += rInc
+		}
+	}
 	if epAttr, ok := in.ExpressionAttributeValues[":epoch"].(*types.AttributeValueMemberS); ok && it.epoch == "" {
 		it.epoch = epAttr.Value
 	}
@@ -226,6 +236,11 @@ func (db *mockDynamoTable) TransactWriteItems(_ context.Context, in *dynamodb.Tr
 				db.items[pk] = it
 			}
 			it.spent += delta
+			if revAttr, ok := ti.Update.ExpressionAttributeValues[":rev_inc"].(*types.AttributeValueMemberN); ok {
+				if rInc, rErr := strconv.ParseInt(revAttr.Value, 10, 64); rErr == nil {
+					it.rev += rInc
+				}
+			}
 			if epAttr, ok := ti.Update.ExpressionAttributeValues[":epoch"].(*types.AttributeValueMemberS); ok && it.epoch == "" {
 				it.epoch = epAttr.Value
 			}
