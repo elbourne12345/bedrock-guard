@@ -1053,3 +1053,90 @@ func TestMixedVersionConflictMetricsAndStatusGauge(t *testing.T) {
 	}
 	checkTelemetry(1, 0)
 }
+
+func TestQuarantinedAdjustmentsMetricsAndStrictRestart(t *testing.T) {
+	shared := newSharedTxTable()
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.UpstreamMode = "stub"
+	cfg.State.Backend = "dynamodb"
+	cfg.State.Table = "strict-quarantine-metrics"
+	cfg.State.JournalPath = dir + "/journal"
+	cfg.State.FlushIntervalMS = 0 // strict DynamoDB mode
+
+	baseTime := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)
+	cat, err := catalog.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	led1 := ledger.NewWithDynamo(cfg, shared, func() time.Time { return baseTime })
+	tk, rej := led1.Reserve(context.Background(), ledger.ReserveRequest{
+		Scope:          "default",
+		ReservedMicros: 40,
+		Limits:         ledger.Limits{HourlyMicros: 100, DailyMicros: 100},
+	})
+	if rej != nil || tk == nil {
+		t.Fatalf("reserve failed: %v", rej)
+	}
+	shared.setFailSettle(true)
+	if err := tk.Commit(15, 0); err == nil {
+		t.Fatal("expected settlement outage error")
+	}
+	_ = led1.Close()
+	shared.setFailSettle(false)
+
+	// First restart at +24h (86,400s): moves strict hourly & daily settlement entries into 0600 .quarantine.json.
+	restart1 := baseTime.Add(86400 * time.Second)
+	led2 := ledger.NewWithDynamo(cfg, shared, func() time.Time { return restart1 })
+	if led2.QuarantinedAdjustments() != 2 || led2.Snapshot()[0].SyncError == "" {
+		t.Fatalf("first expired restart: expected 2 quarantined adjustments and non-empty SyncError, got count=%d err=%q",
+			led2.QuarantinedAdjustments(), led2.Snapshot()[0].SyncError)
+	}
+	_ = led2.Close()
+
+	// Second restart 1 minute later against the SAME table & directory: telemetry & SyncError MUST survive!
+	restart2 := restart1.Add(time.Minute)
+	led3 := ledger.NewWithDynamo(cfg, shared, func() time.Time { return restart2 })
+	defer func() { _ = led3.Close() }()
+
+	rtr, err := router.New(context.Background(), cfg, router.Options{
+		CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATESTKEY123456789", "testsecretkey1234567890", ""),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := httptest.NewServer(proxy.NewServer(cfg, cat, rtr, led3, loopguard.New(func() time.Time { return restart2 }), nil))
+	defer gw.Close()
+
+	stResp, err := http.Get(gw.URL + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Quarantined int `json:"ledgerQuarantinedAdjustments"`
+		Budgets     []struct {
+			SyncError string `json:"syncError"`
+		} `json:"budgets"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+		_ = stResp.Body.Close()
+		t.Fatal(err)
+	}
+	_ = stResp.Body.Close()
+	if st.Quarantined != 2 || len(st.Budgets) == 0 || st.Budgets[0].SyncError == "" {
+		t.Fatalf("/status after second restart: expected ledgerQuarantinedAdjustments=2 and non-empty syncError, got %+v", st)
+	}
+
+	mResp, err := http.Get(gw.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mBytes, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	text := string(mBytes)
+	if !strings.Contains(text, "# TYPE bedrock_guard_ledger_quarantined_adjustments gauge\n") ||
+		!strings.Contains(text, "bedrock_guard_ledger_quarantined_adjustments 2\n") {
+		t.Fatalf("expected bedrock_guard_ledger_quarantined_adjustments 2 in /metrics:\n%s", text)
+	}
+}

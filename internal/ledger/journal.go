@@ -39,23 +39,25 @@ var (
 // - "async": immutable sealed async flush batch delta
 // - "compensate_reserve": uncertain strict reservation whose write & read responses both failed; tombstones or compensates on recovery
 type strictAdjustment struct {
-	ID            string `json:"id"`
-	Seq           uint64 `json:"seq,omitempty"`
-	Kind          string `json:"kind,omitempty"`
-	OriginOpID    string `json:"originOpId,omitempty"`
-	Table         string `json:"table"`
-	PK            string `json:"pk"`
-	Scope         string `json:"scope,omitempty"`
-	WindowKind    string `json:"windowKind,omitempty"`
-	WindowBucket  string `json:"windowBucket,omitempty"`
-	RowEpoch      string `json:"rowEpoch,omitempty"`
-	Delta         int64  `json:"delta"`
-	Capped        bool   `json:"capped,omitempty"`
-	Attempted     bool   `json:"attempted,omitempty"` // True once an async batch may have been sent over the wire
-	CreatedAtUnix int64  `json:"createdAtUnix,omitempty"`
-	ExpiresAtUnix int64  `json:"expiresAtUnix,omitempty"`
-	VerifyOrigin  bool   `json:"-"` // Set on entries loaded from disk journal until GetItem verifies table/row lineage
-	Persisted     bool   `json:"-"` // True once written to disk journal (avoids disk I/O on healthy settlements)
+	ID                string `json:"id"`
+	OpKey             string `json:"opKey,omitempty"`
+	Seq               uint64 `json:"seq,omitempty"`
+	Kind              string `json:"kind,omitempty"`
+	OriginOpID        string `json:"originOpId,omitempty"`
+	Table             string `json:"table"`
+	PK                string `json:"pk"`
+	Scope             string `json:"scope,omitempty"`
+	WindowKind        string `json:"windowKind,omitempty"`
+	WindowBucket      string `json:"windowBucket,omitempty"`
+	RowEpoch          string `json:"rowEpoch,omitempty"`
+	Delta             int64  `json:"delta"`
+	Capped            bool   `json:"capped,omitempty"`
+	Attempted         bool   `json:"attempted,omitempty"` // True once an async batch may have been sent over the wire
+	CreatedAtUnix     int64  `json:"createdAtUnix,omitempty"`
+	ExpiresAtUnix     int64  `json:"expiresAtUnix,omitempty"`
+	QuarantinedAtUnix int64  `json:"quarantinedAtUnix,omitempty"`
+	VerifyOrigin      bool   `json:"-"` // Set on entries loaded from disk journal until GetItem verifies table/row lineage
+	Persisted         bool   `json:"-"` // True once written to disk journal (avoids disk I/O on healthy settlements)
 }
 
 func newStrictAdjustment(id, originOpID, table, pk, scope, rowEpoch string, delta int64, capped bool, now time.Time) *strictAdjustment {
@@ -66,6 +68,7 @@ func newStrictAdjustmentWithKind(kind, id, originOpID, table, pk, scope, rowEpoc
 	nowUTC := now.UTC()
 	return &strictAdjustment{
 		ID:            id,
+		OpKey:         "op#" + id,
 		Seq:           idSeq.Add(1),
 		Kind:          kind,
 		OriginOpID:    originOpID,
@@ -99,6 +102,16 @@ func newCompactID() string {
 func defaultJournalPath(table string) string {
 	sum := sha256.Sum256([]byte(table))
 	return filepath.Join(os.TempDir(), fmt.Sprintf("bedrock-guard-ledger-%x.journal.json", sum[:8]))
+}
+
+// QuarantineJournalPath returns the sibling 0600 non-replayable reconciliation file path
+// where expired (>= 24h StrictReplayHorizon) WAL entries are durably preserved before removal
+// from the active replay journal.
+func QuarantineJournalPath(journalPath string) string {
+	if journalPath == "" {
+		return ""
+	}
+	return journalPath + ".quarantine.json"
 }
 
 // exceedsLimit reports whether cur + reserve > limit without signed int64 overflow.
@@ -315,6 +328,71 @@ func loadJournalEntries(path, table string) ([]*strictAdjustment, error) {
 		if out[i].Capped != out[j].Capped {
 			return out[i].Capped
 		}
+		if out[i].Seq != out[j].Seq && out[i].Seq > 0 && out[j].Seq > 0 {
+			return out[i].Seq < out[j].Seq
+		}
+		if out[i].CreatedAtUnix != out[j].CreatedAtUnix {
+			return out[i].CreatedAtUnix < out[j].CreatedAtUnix
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func upsertQuarantineEntries(journalPath string, list []*strictAdjustment, now time.Time) error {
+	qPath := QuarantineJournalPath(journalPath)
+	if qPath == "" || len(list) == 0 {
+		return nil
+	}
+	journalFileMu.Lock()
+	defer journalFileMu.Unlock()
+
+	cur, err := readJournalMapLocked(qPath)
+	if err != nil {
+		return err
+	}
+	nowUnix := now.UTC().Unix()
+	for _, item := range list {
+		if item == nil || item.ID == "" {
+			continue
+		}
+		cp := item.clone()
+		if cp.OpKey == "" {
+			cp.OpKey = "op#" + cp.ID
+		}
+		if existing, ok := cur[cp.ID]; ok && existing.QuarantinedAtUnix > 0 {
+			cp.QuarantinedAtUnix = existing.QuarantinedAtUnix
+		} else if cp.QuarantinedAtUnix == 0 {
+			cp.QuarantinedAtUnix = nowUnix
+		}
+		cur[cp.ID] = cp
+	}
+	return writeJournalMapLocked(qPath, cur)
+}
+
+func loadQuarantineEntries(journalPath, table string) ([]*strictAdjustment, error) {
+	qPath := QuarantineJournalPath(journalPath)
+	if qPath == "" {
+		return nil, nil
+	}
+	journalFileMu.Lock()
+	defer journalFileMu.Unlock()
+
+	cur, err := readJournalMapLocked(qPath)
+	if err != nil {
+		return nil, err
+	}
+	var out []*strictAdjustment
+	for _, e := range cur {
+		if e.Table == "" || e.Table == table {
+			cp := e.clone()
+			if cp.OpKey == "" {
+				cp.OpKey = "op#" + cp.ID
+			}
+			out = append(out, cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
 		if out[i].Seq != out[j].Seq && out[i].Seq > 0 && out[j].Seq > 0 {
 			return out[i].Seq < out[j].Seq
 		}

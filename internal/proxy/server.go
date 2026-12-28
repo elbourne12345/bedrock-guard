@@ -119,6 +119,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"hardCeilingExcessUsd":                 float64(s.hardCeilingExcessMicros.Load()) / float64(catalog.MicrosPerUSD),
 			"ledgerMixedVersionConflicts":          s.ledger.MixedVersionConflicts(),
 			"ledgerActiveMixedVersionConflictKeys": s.ledger.ActiveMixedVersionConflictKeys(),
+			"ledgerQuarantinedAdjustments":         s.ledger.QuarantinedAdjustments(),
 		})
 		return
 	case rawPath == "/metrics":
@@ -926,6 +927,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter) {
 	fmt.Fprintf(&sb, "# HELP bedrock_guard_ledger_active_mixed_version_conflict_keys Current number of DynamoDB bucket keys holding a conservative spend floor due to an unreconciled mixed-version write.\n")
 	fmt.Fprintf(&sb, "# TYPE bedrock_guard_ledger_active_mixed_version_conflict_keys gauge\n")
 	fmt.Fprintf(&sb, "bedrock_guard_ledger_active_mixed_version_conflict_keys %d\n", s.ledger.ActiveMixedVersionConflictKeys())
+
+	fmt.Fprintf(&sb, "# HELP bedrock_guard_ledger_quarantined_adjustments Current number of expired (>=24h) WAL ledger adjustments preserved in the quarantine file awaiting manual DynamoDB reconciliation.\n")
+	fmt.Fprintf(&sb, "# TYPE bedrock_guard_ledger_quarantined_adjustments gauge\n")
+	fmt.Fprintf(&sb, "bedrock_guard_ledger_quarantined_adjustments %d\n", s.ledger.QuarantinedAdjustments())
 
 	budgets := s.BudgetSnapshot()
 	sort.Slice(budgets, func(i, j int) bool { return budgets[i].Scope < budgets[j].Scope })
