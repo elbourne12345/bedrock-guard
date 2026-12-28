@@ -243,12 +243,49 @@ func (m *MemoryLedger) MixedVersionConflicts() int64 {
 	return m.mixedVersionConflicts.Load()
 }
 
-// ActiveMixedVersionConflictKeys returns the current number of bucket keys holding a conservative
-// mixed-version spend floor awaiting reconciliation by a versioned write or window rollover.
+// ActiveMixedVersionConflictKeys returns the current number of active bucket keys holding a conservative
+// mixed-version spend floor awaiting reconciliation by a versioned write or window rollover. Expired
+// hourly/daily windows are retired automatically while preserving live sessions, pending journal work,
+// and the cumulative MixedVersionConflicts counter.
 func (m *MemoryLedger) ActiveMixedVersionConflictKeys() int {
+	now := m.nowFn().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.retireExpiredWindowConflictsLocked(now)
 	return len(m.asyncConflictKeys)
+}
+
+func isExpiredTimeWindowKey(pk, hourSuffix, daySuffix string) bool {
+	if stringsContainsWindow(pk, "|h|") {
+		return !stringsContainsWindow(pk, hourSuffix)
+	}
+	if stringsContainsWindow(pk, "|d|") {
+		return !stringsContainsWindow(pk, daySuffix)
+	}
+	return false
+}
+
+func (m *MemoryLedger) isExpiredTimeWindowKeyNowLocked(pk string) bool {
+	now := m.nowFn().UTC()
+	hourSuffix := "|h|" + now.Format("2006-01-02T15")
+	daySuffix := "|d|" + now.Format("2006-01-02")
+	return isExpiredTimeWindowKey(pk, hourSuffix, daySuffix)
+}
+
+func (m *MemoryLedger) retireExpiredWindowConflictsLocked(now time.Time) {
+	if len(m.asyncConflictKeys) == 0 {
+		return
+	}
+	hourSuffix := "|h|" + now.Format("2006-01-02T15")
+	daySuffix := "|d|" + now.Format("2006-01-02")
+	for k := range m.asyncConflictKeys {
+		if isExpiredTimeWindowKey(k, hourSuffix, daySuffix) {
+			delete(m.asyncConflictKeys, k)
+			if !m.staleReadKeys[k] && !m.hasAsyncBatchForKeyLocked(k) && m.pendingDelta[k] == 0 {
+				delete(m.asyncReadFloor, k)
+			}
+		}
+	}
 }
 
 // NewWithDynamo constructs a ledger backed by a custom or mock DynamoAPI implementation.
@@ -1400,6 +1437,7 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 		touchedPKs[b.PK] = true
 	}
 
+	m.retireExpiredWindowConflictsLocked(now)
 	pollSet := make(map[string]bool)
 	for k := range m.trackedKeys {
 		if !stringsContainsWindow(k, hourSuffix) && !stringsContainsWindow(k, daySuffix) && !stringsContainsWindow(k, "|s|") && !m.staleReadKeys[k] {
@@ -1671,23 +1709,33 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 			if meta.Rev == curRev {
 				lastObs := m.asyncLastObservedSpent[pk]
 				prevSynced := m.remoteSynced[pk]
-				higher := prevSynced
-				if f := m.asyncReadFloor[pk]; f > higher {
-					higher = f
+				prevFloor := prevSynced
+				if f := m.asyncReadFloor[pk]; f > prevFloor {
+					prevFloor = f
 				}
+				higher := prevFloor
 				if obsSpent > higher {
 					higher = obsSpent
 				}
-				if obsSpent != lastObs {
-					// Ignore an already-in-flight pre-conflict read arriving out of order with an older <= floor balance.
-					if reqObservedConflictGen < m.asyncConflictGen[pk] && obsSpent <= higher {
+				if obsSpent != lastObs || obsSpent > prevFloor {
+					// Suppress duplicate conflict counts/alerts ONLY for an already-in-flight pre-conflict read
+					// whose balance does not exceed the previously retained floor; never discard a larger obsSpent.
+					if reqObservedConflictGen < m.asyncConflictGen[pk] && obsSpent <= prevFloor {
+						if m.staleReadKeys[pk] {
+							delete(m.staleReadKeys, pk)
+							m.remoteSynced[pk] = prevFloor
+							m.asyncReadFloor[pk] = prevFloor
+							return true, nil
+						}
 						return false, nil
 					}
 					// Distinct unversioned spend mutation observed at the same nonzero (epoch, rev).
 					m.mixedVersionConflicts.Add(1)
 					m.asyncConflictGen[pk]++
 					m.asyncLastObservedSpent[pk] = obsSpent
-					m.asyncConflictKeys[pk] = true
+					if !m.isExpiredTimeWindowKeyNowLocked(pk) {
+						m.asyncConflictKeys[pk] = true
+					}
 					m.remoteSynced[pk] = higher
 					m.asyncReadFloor[pk] = higher
 					delete(m.staleReadKeys, pk)
@@ -1708,7 +1756,7 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 					}
 					return true, alert
 				}
-				// obsSpent == lastObs at unchanged (epoch, rev): no new legacy mutation occurred.
+				// obsSpent == lastObs (and <= prevFloor) at unchanged (epoch, rev): no new legacy mutation occurred.
 				m.seededKeys[pk] = true
 				if readSeq > m.asyncPublishedReadSeq[pk] {
 					m.asyncPublishedReadSeq[pk] = readSeq
