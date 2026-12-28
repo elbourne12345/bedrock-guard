@@ -157,14 +157,16 @@ type MemoryLedger struct {
 	totalSpent   map[string]int64
 	cacheSaved   map[string]int64
 	rejected     map[string]int64
-	pendingDelta map[string]int64     // Unsealed new local delta in async DynamoDB mode
-	asyncBatches []*strictAdjustment  // Sealed immutable async batches with stable op#<id> across SDK and app retries
-	remoteSynced map[string]int64     // Latest authoritative DynamoDB balance observed in async mode
-	trackedKeys  map[string]bool      // Active keys polled in async mode so delayed refunds propagate to idle replicas
-	seededKeys   map[string]bool      // Keys that have completed initial remote balance seed
+	pendingDelta   map[string]int64    // Unsealed new local delta in async DynamoDB mode
+	asyncBatches   []*strictAdjustment // Sealed immutable async batches with stable op#<id> across SDK and app retries
+	remoteSynced   map[string]int64    // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
+	asyncReadFloor map[string]int64    // Conservative local spend floor retained when a batch commits while post-write GetItem fails
+	staleReadKeys  map[string]bool     // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
+	trackedKeys    map[string]bool     // Active keys polled in async mode so delayed refunds propagate to idle replicas
+	seededKeys     map[string]bool     // Keys that have completed at least one confirmed remote balance read
 
 	strictPending   map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
-	unpersistedKeys map[string]bool              // Keys whose surcharge failed both DynamoDB and local disk journal (fail-closed)
+	unpersistedKeys map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
 	keySyncErrs     map[string]error             // Unresolved per-key DynamoDB/journal sync errors
 	lastSyncErr     error                        // Most recent unresolved sync error across any key
 	closeErr        error                        // Any error encountered while flushing during Close()
@@ -201,6 +203,8 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		rejected:        make(map[string]int64),
 		pendingDelta:    make(map[string]int64),
 		remoteSynced:    make(map[string]int64),
+		asyncReadFloor:  make(map[string]int64),
+		staleReadKeys:   make(map[string]bool),
 		trackedKeys:     make(map[string]bool),
 		seededKeys:      make(map[string]bool),
 		strictPending:   make(map[string]*strictAdjustment),
@@ -261,11 +265,15 @@ func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 	for _, e := range entries {
 		if e.Kind == "async" && !m.ddbStrict {
 			m.asyncBatches = append(m.asyncBatches, e)
+			m.trackedKeys[e.PK] = true
 			hasAsync = true
 		} else if m.ddbStrict && e.Kind != "async" {
 			m.strictPending[e.ID] = e
 			hasStrict = true
 		}
+	}
+	for _, e := range m.asyncBatches {
+		m.syncLocalMirrorLocked(e.PK)
 	}
 	m.mu.Unlock()
 
@@ -306,10 +314,8 @@ func (m *MemoryLedger) seedConfiguredScopes(ctx context.Context) {
 			m.mu.Lock()
 			m.trackedKeys[hKey] = true
 			m.trackedKeys[dKey] = true
-			m.seededKeys[hKey] = true
-			m.seededKeys[dKey] = true
 			m.mu.Unlock()
-			m.refreshRemoteKeys(ctx, []string{hKey, dKey})
+			_, _ = m.refreshRemoteKeys(ctx, []string{hKey, dKey})
 		}
 	}
 }
@@ -569,39 +575,107 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 
 func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveRequest, reserve int64, hKey, dKey, sKey string, now time.Time) (*Ticket, *Rejection) {
 	refreshedOnce := false
+	attemptedSeed := false
+	var lastSeedErr error
 	for {
 		m.mu.Lock()
 		m.scopeLimits[req.Scope] = req.Limits
 		m.trackedKeys[hKey] = true
 		m.trackedKeys[dKey] = true
-		var unseeded []string
-		if !m.seededKeys[hKey] {
-			m.seededKeys[hKey] = true
-			unseeded = append(unseeded, hKey)
-		}
-		if !m.seededKeys[dKey] {
-			m.seededKeys[dKey] = true
-			unseeded = append(unseeded, dKey)
-		}
 		if sKey != "" {
 			m.trackedKeys[sKey] = true
-			if !m.seededKeys[sKey] {
-				m.seededKeys[sKey] = true
-				unseeded = append(unseeded, sKey)
-			}
-		}
-		if len(unseeded) > 0 {
-			m.mu.Unlock()
-			refreshedOnce = true
-			m.refreshRemoteKeys(ctx, unseeded)
-			continue
 		}
 
-		hCur := m.effectiveAsyncLocked(hKey)
-		dCur := m.effectiveAsyncLocked(dKey)
+		if !attemptedSeed {
+			var unseeded []string
+			if !m.seededKeys[hKey] {
+				unseeded = append(unseeded, hKey)
+			}
+			if !m.seededKeys[dKey] {
+				unseeded = append(unseeded, dKey)
+			}
+			if sKey != "" && !m.seededKeys[sKey] {
+				unseeded = append(unseeded, sKey)
+			}
+			if len(unseeded) > 0 {
+				m.mu.Unlock()
+				attemptedSeed = true
+				refreshedOnce = true
+				_, lastSeedErr = m.refreshRemoteKeys(ctx, unseeded)
+				continue
+			}
+		}
+
+		hCur := m.effectiveAsyncAdmissionLocked(hKey)
+		dCur := m.effectiveAsyncAdmissionLocked(dKey)
 		sCur := int64(0)
 		if sKey != "" {
-			sCur = m.effectiveAsyncLocked(sKey)
+			sCur = m.effectiveAsyncAdmissionLocked(sKey)
+		}
+
+		// Fail closed on capped windows when initial remote seeding failed or an unpersisted batch could not write to journal.
+		if req.Limits.HourlyMicros > 0 && (!m.seededKeys[hKey] || m.unpersistedKeys[hKey]) {
+			cause := lastSeedErr
+			if cause == nil {
+				cause = m.keySyncErrs[hKey]
+			}
+			if cause == nil {
+				cause = errors.New("async ledger key pending remote or journal reconciliation")
+			}
+			m.rejected[req.Scope]++
+			m.mu.Unlock()
+			return nil, &Rejection{
+				Scope:          req.Scope,
+				Window:         "hourly",
+				LimitMicros:    req.Limits.HourlyMicros,
+				CurrentMicros:  hCur,
+				ReservedMicros: reserve,
+				RetryAfterSec:  1,
+				Uncertain:      true,
+				Cause:          cause,
+			}
+		}
+		if req.Limits.DailyMicros > 0 && (!m.seededKeys[dKey] || m.unpersistedKeys[dKey]) {
+			cause := lastSeedErr
+			if cause == nil {
+				cause = m.keySyncErrs[dKey]
+			}
+			if cause == nil {
+				cause = errors.New("async ledger key pending remote or journal reconciliation")
+			}
+			m.rejected[req.Scope]++
+			m.mu.Unlock()
+			return nil, &Rejection{
+				Scope:          req.Scope,
+				Window:         "daily",
+				LimitMicros:    req.Limits.DailyMicros,
+				CurrentMicros:  dCur,
+				ReservedMicros: reserve,
+				RetryAfterSec:  1,
+				Uncertain:      true,
+				Cause:          cause,
+			}
+		}
+		if sKey != "" && req.Limits.SessionMicros > 0 && (!m.seededKeys[sKey] || m.unpersistedKeys[sKey]) {
+			cause := lastSeedErr
+			if cause == nil {
+				cause = m.keySyncErrs[sKey]
+			}
+			if cause == nil {
+				cause = errors.New("async ledger key pending remote or journal reconciliation")
+			}
+			m.rejected[req.Scope]++
+			m.mu.Unlock()
+			return nil, &Rejection{
+				Scope:          req.Scope,
+				Window:         "session",
+				LimitMicros:    req.Limits.SessionMicros,
+				CurrentMicros:  sCur,
+				ReservedMicros: reserve,
+				RetryAfterSec:  1,
+				Uncertain:      true,
+				Cause:          cause,
+			}
 		}
 
 		wouldRejectWindow := ""
@@ -620,7 +694,7 @@ func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveReques
 			if sKey != "" {
 				keys = append(keys, sKey)
 			}
-			m.refreshRemoteKeys(ctx, keys)
+			_, _ = m.refreshRemoteKeys(ctx, keys)
 			continue
 		}
 
@@ -699,8 +773,25 @@ func (m *MemoryLedger) hasAsyncBatchForKeyLocked(pk string) bool {
 	return false
 }
 
+func (m *MemoryLedger) hasUnpersistedPositiveAsyncBatchLocked(pk string) bool {
+	for _, b := range m.asyncBatches {
+		if b.PK == pk && !b.Persisted && b.Delta > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *MemoryLedger) effectiveAsyncLocked(pk string) int64 {
 	return maxZero(satAdd(satAdd(m.remoteSynced[pk], m.sumAsyncBatchesLocked(pk)), m.pendingDelta[pk]))
+}
+
+func (m *MemoryLedger) effectiveAsyncAdmissionLocked(pk string) int64 {
+	base := m.remoteSynced[pk]
+	if floor := m.asyncReadFloor[pk]; floor > base {
+		base = floor
+	}
+	return maxZero(satAdd(satAdd(base, m.sumAsyncBatchesLocked(pk)), m.pendingDelta[pk]))
 }
 
 func (m *MemoryLedger) addLocalSessionLocked(sKey string, reserve int64, now time.Time) {
@@ -1223,9 +1314,10 @@ func (m *MemoryLedger) backgroundFlushLoop(interval time.Duration) {
 	}
 }
 
-// flushPendingToDynamo seals new non-zero pendingDelta entries into immutable asyncBatches (keeping any older
-// unresolved batch separate with its original operation ID) and executes each batch via TransactWriteItems
-// (Put op#async|<id> + Update bucket) so both AWS SDK HTTP retries and later application flushes are idempotent.
+// flushPendingToDynamo seals new non-zero pendingDelta entries into immutable asyncBatches, persists all
+// unpersisted sealed batches to the WAL journal BEFORE attempting per-key FIFO delivery, and executes each
+// batch via TransactWriteItems (Put op#async|<id> + Update bucket) so both AWS SDK HTTP retries and later
+// application flushes are idempotent.
 func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
@@ -1252,8 +1344,13 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	}
 
 	batches := make([]*strictAdjustment, len(m.asyncBatches))
+	var unpersisted []*strictAdjustment
 	for i, b := range m.asyncBatches {
-		batches[i] = b.clone()
+		cp := b.clone()
+		batches[i] = cp
+		if !b.Persisted {
+			unpersisted = append(unpersisted, cp)
+		}
 	}
 
 	touchedPKs := make(map[string]bool, len(batches))
@@ -1261,24 +1358,71 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 		touchedPKs[b.PK] = true
 	}
 
-	var pollKeys []string
+	pollSet := make(map[string]bool)
 	for k := range m.trackedKeys {
-		if !stringsContainsWindow(k, hourSuffix) && !stringsContainsWindow(k, daySuffix) && !stringsContainsWindow(k, "|s|") {
+		if !stringsContainsWindow(k, hourSuffix) && !stringsContainsWindow(k, daySuffix) && !stringsContainsWindow(k, "|s|") && !m.staleReadKeys[k] {
 			delete(m.trackedKeys, k)
 			continue
 		}
 		if !touchedPKs[k] {
-			pollKeys = append(pollKeys, k)
+			pollSet[k] = true
 		}
 	}
+	for k := range m.staleReadKeys {
+		if !touchedPKs[k] {
+			pollSet[k] = true
+		}
+	}
+	pollKeys := make([]string, 0, len(pollSet))
+	for k := range pollSet {
+		pollKeys = append(pollKeys, k)
+	}
+	sort.Strings(pollKeys)
 	m.mu.Unlock()
+
+	var errs []error
+
+	// 1. Persist ALL unpersisted sealed batches to the WAL journal BEFORE attempting FIFO delivery,
+	// so batches behind an earlier failing batch on the same key are never lost across restarts.
+	if len(unpersisted) > 0 {
+		if jErr := upsertJournalEntries(m.journalPath, unpersisted); jErr != nil {
+			jWrap := fmt.Errorf("persist async ledger journal: %w", jErr)
+			errs = append(errs, jWrap)
+			m.mu.Lock()
+			for _, ub := range unpersisted {
+				m.keySyncErrs[ub.PK] = jWrap
+				if ub.Delta > 0 {
+					m.unpersistedKeys[ub.PK] = true
+				}
+			}
+			m.lastSyncErr = jWrap
+			m.mu.Unlock()
+		} else {
+			persistedSet := make(map[string]bool, len(unpersisted))
+			for _, ub := range unpersisted {
+				persistedSet[ub.ID] = true
+			}
+			m.mu.Lock()
+			for _, live := range m.asyncBatches {
+				if persistedSet[live.ID] {
+					live.Persisted = true
+				}
+			}
+			for _, ub := range unpersisted {
+				if !m.hasUnpersistedPositiveAsyncBatchLocked(ub.PK) {
+					delete(m.unpersistedKeys, ub.PK)
+				}
+			}
+			m.mu.Unlock()
+		}
+	}
 
 	bucketTTL := now.Add(7 * 24 * time.Hour).Unix()
 	opTTL := now.Add(StrictOpRetention).Unix()
 	failedPKs := make(map[string]bool)
 	var removedIDs []string
-	var errs []error
 
+	// 2. Attempt per-key FIFO delivery to DynamoDB.
 	for _, b := range batches {
 		if failedPKs[b.PK] {
 			// Preserve per-key FIFO ordering while an earlier immutable batch on b.PK remains unresolved.
@@ -1286,11 +1430,7 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 		}
 		if b.isExpired(now) {
 			expErr := fmt.Errorf("%w (id=%s pk=%s)", ErrExpiredAdjustmentReplay, b.ID, b.PK)
-			wasPersisted := m.removeAsyncBatch(b.ID, b.PK, 0, false)
-			m.mu.Lock()
-			m.keySyncErrs[b.PK] = expErr
-			m.lastSyncErr = expErr
-			m.mu.Unlock()
+			wasPersisted := m.quarantineExpiredAsyncBatch(b.ID, b.PK, expErr)
 			if wasPersisted {
 				removedIDs = append(removedIDs, b.ID)
 			}
@@ -1302,92 +1442,161 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 		if err != nil {
 			failedPKs[b.PK] = true
 			m.mu.Lock()
-			var persistCopy *strictAdjustment
-			for _, live := range m.asyncBatches {
-				if live.ID == b.ID && !live.Persisted {
-					persistCopy = live.clone()
-					break
-				}
-			}
 			m.keySyncErrs[b.PK] = err
 			m.lastSyncErr = err
 			m.mu.Unlock()
-
-			if persistCopy != nil {
-				if jErr := upsertJournalEntries(m.journalPath, []*strictAdjustment{persistCopy}); jErr == nil {
-					m.mu.Lock()
-					for _, live := range m.asyncBatches {
-						if live.ID == b.ID {
-							live.Persisted = true
-							break
-						}
-					}
-					m.mu.Unlock()
-				}
-			}
 			errs = append(errs, fmt.Errorf("%s: %w", b.PK, err))
 			continue
 		}
 
 		curVal, found, gErr := m.getDynamoBalance(ctx, b.PK)
-		wasPersisted := m.removeAsyncBatch(b.ID, b.PK, curVal, gErr == nil && found)
+		wasPersisted := m.completeAsyncBatch(b.ID, b.PK, b.Delta, curVal, found, gErr)
 		if wasPersisted {
 			removedIDs = append(removedIDs, b.ID)
+		}
+		if gErr != nil {
+			errs = append(errs, fmt.Errorf("%s balance read: %w", b.PK, gErr))
 		}
 	}
 
 	if len(removedIDs) > 0 {
-		_ = removeJournalEntries(m.journalPath, removedIDs)
+		if rErr := removeJournalEntries(m.journalPath, removedIDs); rErr != nil {
+			rWrap := fmt.Errorf("clean async ledger journal: %w", rErr)
+			m.mu.Lock()
+			m.lastSyncErr = rWrap
+			m.mu.Unlock()
+			errs = append(errs, rWrap)
+		}
 	}
 	if len(pollKeys) > 0 {
-		m.refreshRemoteKeys(ctx, pollKeys)
+		if staleErr, _ := m.refreshRemoteKeys(ctx, pollKeys); staleErr != nil {
+			errs = append(errs, staleErr)
+		}
+	}
+	if len(errs) == 0 {
+		m.mu.Lock()
+		if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
+			m.lastSyncErr = nil
+		}
+		m.mu.Unlock()
 	}
 	return errors.Join(errs...)
 }
 
-func (m *MemoryLedger) removeAsyncBatch(id, pk string, curVal int64, hasRemote bool) bool {
+func (m *MemoryLedger) quarantineExpiredAsyncBatch(id, pk string, expErr error) bool {
 	wasPersisted := false
 	m.mu.Lock()
 	next := m.asyncBatches[:0]
 	for _, live := range m.asyncBatches {
 		if live.ID == id {
-			if live.Persisted {
-				wasPersisted = true
-			}
+			wasPersisted = live.Persisted
 			continue
 		}
 		next = append(next, live)
 	}
 	m.asyncBatches = next
-	if hasRemote {
-		m.remoteSynced[pk] = maxZero(curVal)
+	if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
+		delete(m.unpersistedKeys, pk)
 	}
-	if !m.hasAsyncBatchForKeyLocked(pk) {
-		delete(m.keySyncErrs, pk)
-	}
+	m.keySyncErrs[pk] = expErr
+	m.lastSyncErr = expErr
 	m.syncLocalMirrorLocked(pk)
-	if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 {
+	m.mu.Unlock()
+	return wasPersisted
+}
+
+// completeAsyncBatch removes a committed async batch so it is never replayed, and either updates remoteSynced
+// from a confirmed GetItem balance read or preserves locally known spend plus a conservative admission floor
+// when GetItem fails after the write succeeded.
+func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal int64, found bool, readErr error) bool {
+	wasPersisted := false
+	m.mu.Lock()
+	next := m.asyncBatches[:0]
+	for _, live := range m.asyncBatches {
+		if live.ID == id {
+			wasPersisted = live.Persisted
+			continue
+		}
+		next = append(next, live)
+	}
+	m.asyncBatches = next
+	if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
+		delete(m.unpersistedKeys, pk)
+	}
+
+	if readErr == nil {
+		m.seededKeys[pk] = true
+		if found {
+			m.remoteSynced[pk] = maxZero(curVal)
+		} else {
+			m.remoteSynced[pk] = 0
+		}
+		delete(m.staleReadKeys, pk)
+		delete(m.asyncReadFloor, pk)
+		if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] {
+			delete(m.keySyncErrs, pk)
+		}
+	} else {
+		prevFloor := m.remoteSynced[pk]
+		if f := m.asyncReadFloor[pk]; f > prevFloor {
+			prevFloor = f
+		}
+		nextRemote := maxZero(satAdd(m.remoteSynced[pk], committedDelta))
+		m.remoteSynced[pk] = nextRemote
+		if nextRemote > prevFloor {
+			m.asyncReadFloor[pk] = nextRemote
+		} else {
+			m.asyncReadFloor[pk] = prevFloor
+		}
+		m.staleReadKeys[pk] = true
+		m.keySyncErrs[pk] = readErr
+		m.lastSyncErr = readErr
+	}
+
+	m.syncLocalMirrorLocked(pk)
+	if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
 		m.lastSyncErr = nil
 	}
 	m.mu.Unlock()
 	return wasPersisted
 }
 
-func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) {
+func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (staleErr error, anyErr error) {
+	var staleErrs []error
+	var allErrs []error
 	for _, pk := range keys {
 		val, ok, err := m.getDynamoBalance(ctx, pk)
 		if err != nil {
+			wrapped := fmt.Errorf("%s balance read: %w", pk, err)
+			allErrs = append(allErrs, wrapped)
+			m.mu.Lock()
+			if m.staleReadKeys[pk] {
+				m.keySyncErrs[pk] = err
+				m.lastSyncErr = err
+				staleErrs = append(staleErrs, wrapped)
+			}
+			m.mu.Unlock()
 			continue
 		}
 		m.mu.Lock()
+		m.seededKeys[pk] = true
 		if ok {
 			m.remoteSynced[pk] = maxZero(val)
 		} else {
 			m.remoteSynced[pk] = 0
 		}
+		delete(m.staleReadKeys, pk)
+		delete(m.asyncReadFloor, pk)
+		if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] {
+			delete(m.keySyncErrs, pk)
+		}
 		m.syncLocalMirrorLocked(pk)
+		if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
+			m.lastSyncErr = nil
+		}
 		m.mu.Unlock()
 	}
+	return errors.Join(staleErrs...), errors.Join(allErrs...)
 }
 
 func (m *MemoryLedger) syncLocalMirrorLocked(pk string) {

@@ -40,6 +40,7 @@ var (
 // - "compensate_reserve": uncertain strict reservation whose write & read responses both failed; tombstones or compensates on recovery
 type strictAdjustment struct {
 	ID            string `json:"id"`
+	Seq           uint64 `json:"seq,omitempty"`
 	Kind          string `json:"kind,omitempty"`
 	OriginOpID    string `json:"originOpId,omitempty"`
 	Table         string `json:"table"`
@@ -62,6 +63,7 @@ func newStrictAdjustmentWithKind(kind, id, originOpID, table, pk, scope, rowEpoc
 	nowUTC := now.UTC()
 	return &strictAdjustment{
 		ID:            id,
+		Seq:           idSeq.Add(1),
 		Kind:          kind,
 		OriginOpID:    originOpID,
 		Table:         table,
@@ -306,6 +308,12 @@ func loadJournalEntries(path, table string) ([]*strictAdjustment, error) {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Capped != out[j].Capped {
 			return out[i].Capped
+		}
+		if out[i].Seq != out[j].Seq && out[i].Seq > 0 && out[j].Seq > 0 {
+			return out[i].Seq < out[j].Seq
+		}
+		if out[i].CreatedAtUnix != out[j].CreatedAtUnix {
+			return out[i].CreatedAtUnix < out[j].CreatedAtUnix
 		}
 		return out[i].ID < out[j].ID
 	})
