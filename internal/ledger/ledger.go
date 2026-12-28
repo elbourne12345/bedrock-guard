@@ -157,15 +157,17 @@ type MemoryLedger struct {
 	totalSpent   map[string]int64
 	cacheSaved   map[string]int64
 	rejected     map[string]int64
-	pendingDelta       map[string]int64    // Unsealed new local delta in async DynamoDB mode
-	asyncBatches       []*strictAdjustment // Sealed immutable async batches with stable op#<id> across SDK and app retries
-	remoteSynced       map[string]int64    // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
-	asyncReadFloor     map[string]int64    // Conservative local spend floor retained when a batch commits while post-write GetItem fails
-	staleReadKeys      map[string]bool     // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
-	asyncKeyGen        map[string]uint64   // Monotonic per-key mutation generation preventing stale GetItem responses from overwriting newer state
-	asyncWriteInFlight map[string]int      // Count of active in-flight async batch writes per key
-	trackedKeys        map[string]bool     // Active keys polled in async mode so delayed refunds propagate to idle replicas
-	seededKeys         map[string]bool     // Keys that have completed at least one confirmed remote balance read
+	pendingDelta          map[string]int64    // Unsealed new local delta in async DynamoDB mode
+	asyncBatches          []*strictAdjustment // Sealed immutable async batches with stable op#<id> across SDK and app retries
+	remoteSynced          map[string]int64    // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
+	asyncReadFloor        map[string]int64    // Conservative local spend floor retained when a batch commits while post-write GetItem fails
+	staleReadKeys         map[string]bool     // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
+	asyncKeyGen           map[string]uint64   // Monotonic per-key mutation generation preventing stale GetItem responses from overwriting newer local writes
+	asyncReadSeqNext      map[string]uint64   // Monotonic per-key read ticket counter assigned before issuing GetItem balance reads
+	asyncPublishedReadSeq map[string]uint64   // Highest per-key read sequence published to remoteSynced (rejects older out-of-order peer reads)
+	asyncWriteInFlight    map[string]int      // Count of active in-flight async batch writes per key
+	trackedKeys           map[string]bool     // Active keys polled in async mode so delayed refunds propagate to idle replicas
+	seededKeys            map[string]bool     // Keys that have completed at least one confirmed remote balance read
 
 	strictPending   map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
 	unpersistedKeys map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
@@ -193,28 +195,30 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		}
 	}
 	return &MemoryLedger{
-		nowFn:              nowFn,
-		keyLocks:           make(map[string]chan struct{}),
-		scopeLimits:        limits,
-		hourly:             make(map[string]int64),
-		daily:              make(map[string]int64),
-		sessions:           make(map[string]*sessionEntry),
-		inFlight:           make(map[string]int64),
-		totalSpent:         make(map[string]int64),
-		cacheSaved:         make(map[string]int64),
-		rejected:           make(map[string]int64),
-		pendingDelta:       make(map[string]int64),
-		remoteSynced:       make(map[string]int64),
-		asyncReadFloor:     make(map[string]int64),
-		staleReadKeys:      make(map[string]bool),
-		asyncKeyGen:        make(map[string]uint64),
-		asyncWriteInFlight: make(map[string]int),
-		trackedKeys:        make(map[string]bool),
-		seededKeys:         make(map[string]bool),
-		strictPending:      make(map[string]*strictAdjustment),
-		unpersistedKeys:    make(map[string]bool),
-		keySyncErrs:        make(map[string]error),
-		stopCh:             make(chan struct{}),
+		nowFn:                 nowFn,
+		keyLocks:              make(map[string]chan struct{}),
+		scopeLimits:           limits,
+		hourly:                make(map[string]int64),
+		daily:                 make(map[string]int64),
+		sessions:              make(map[string]*sessionEntry),
+		inFlight:              make(map[string]int64),
+		totalSpent:            make(map[string]int64),
+		cacheSaved:            make(map[string]int64),
+		rejected:              make(map[string]int64),
+		pendingDelta:          make(map[string]int64),
+		remoteSynced:          make(map[string]int64),
+		asyncReadFloor:        make(map[string]int64),
+		staleReadKeys:         make(map[string]bool),
+		asyncKeyGen:           make(map[string]uint64),
+		asyncReadSeqNext:      make(map[string]uint64),
+		asyncPublishedReadSeq: make(map[string]uint64),
+		asyncWriteInFlight:    make(map[string]int),
+		trackedKeys:           make(map[string]bool),
+		seededKeys:            make(map[string]bool),
+		strictPending:         make(map[string]*strictAdjustment),
+		unpersistedKeys:       make(map[string]bool),
+		keySyncErrs:           make(map[string]error),
+		stopCh:                make(chan struct{}),
 	}
 }
 
@@ -1548,8 +1552,8 @@ func (m *MemoryLedger) quarantineExpiredAsyncBatch(id, pk string, expErr error) 
 }
 
 // completeAsyncBatch removes a committed async batch so it is never replayed, increments the per-key mutation
-// generation so any older in-flight GetItem is discarded, and either updates remoteSynced from a confirmed
-// GetItem balance read or preserves locally known spend plus a conservative admission floor when GetItem fails.
+// generation and published read sequence so any older in-flight GetItem is discarded, and either updates
+// remoteSynced from a confirmed GetItem balance read or preserves locally known spend plus a conservative floor.
 func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal int64, found bool, readErr error) bool {
 	wasPersisted := false
 	m.mu.Lock()
@@ -1557,6 +1561,8 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal 
 		m.asyncWriteInFlight[pk]--
 	}
 	m.asyncKeyGen[pk]++
+	m.asyncReadSeqNext[pk]++
+	m.asyncPublishedReadSeq[pk] = m.asyncReadSeqNext[pk]
 	next := m.asyncBatches[:0]
 	for _, live := range m.asyncBatches {
 		if live.ID == id {
@@ -1608,8 +1614,9 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal 
 }
 
 // refreshRemoteKeys reconciles any uncertain attempted async batches on keys via ConsistentRead GetItem("op#<id>")
-// before querying bucket balances, and guards balance publication with per-key mutation generations so delayed
-// pre-flush GetItem responses can never overwrite newer spend or clear a newer conservative floor.
+// before querying bucket balances, and guards balance publication with both per-key mutation generations (asyncKeyGen)
+// and per-key monotonic read sequence tickets (asyncReadSeqNext / asyncPublishedReadSeq) so delayed GetItem responses
+// can never overwrite a newer local write OR a newer peer balance already observed by this replica.
 func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (staleErr error, anyErr error) {
 	var staleErrs []error
 	var allErrs []error
@@ -1638,6 +1645,11 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 				break
 			}
 			if opMeta.Found && opMeta.Kind != "aborted" {
+				m.mu.Lock()
+				m.asyncReadSeqNext[pk]++
+				opReadSeq := m.asyncReadSeqNext[pk]
+				m.mu.Unlock()
+
 				curVal, found, bErr := m.getDynamoBalance(ctx, pk)
 				if bErr != nil {
 					break
@@ -1664,15 +1676,18 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 						if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
 							delete(m.unpersistedKeys, pk)
 						}
-						m.seededKeys[pk] = true
-						if found {
-							m.remoteSynced[pk] = maxZero(curVal)
-						} else {
-							m.remoteSynced[pk] = 0
+						if opReadSeq > m.asyncPublishedReadSeq[pk] {
+							m.asyncPublishedReadSeq[pk] = opReadSeq
+							m.seededKeys[pk] = true
+							if found {
+								m.remoteSynced[pk] = maxZero(curVal)
+							} else {
+								m.remoteSynced[pk] = 0
+							}
+							delete(m.staleReadKeys, pk)
+							delete(m.asyncReadFloor, pk)
 						}
-						delete(m.staleReadKeys, pk)
-						delete(m.asyncReadFloor, pk)
-						if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] {
+						if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] && !m.staleReadKeys[pk] {
 							delete(m.keySyncErrs, pk)
 						}
 						m.asyncKeyGen[pk]++
@@ -1711,13 +1726,21 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 			}
 		}
 
-		// 2. Read bucket balance and publish ONLY if no concurrent batch write was in flight or mutated pk!
+		// 2. Allocate a per-key monotonic read ticket right before issuing GetItem(pk), and publish ONLY if
+		// no concurrent local write intervened AND no newer read sequence has already been published!
+		m.mu.Lock()
+		m.asyncReadSeqNext[pk]++
+		readSeq := m.asyncReadSeqNext[pk]
+		balStartGen := m.asyncKeyGen[pk]
+		balHadWrite := m.asyncWriteInFlight[pk] > 0
+		m.mu.Unlock()
+
 		val, ok, err := m.getDynamoBalance(ctx, pk)
 		if err != nil {
 			wrapped := fmt.Errorf("%s balance read: %w", pk, err)
 			allErrs = append(allErrs, wrapped)
 			m.mu.Lock()
-			if m.staleReadKeys[pk] {
+			if m.staleReadKeys[pk] && readSeq > m.asyncPublishedReadSeq[pk] {
 				m.keySyncErrs[pk] = err
 				m.lastSyncErr = err
 				staleErrs = append(staleErrs, wrapped)
@@ -1726,8 +1749,9 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 			continue
 		}
 		m.mu.Lock()
-		stale := hadWriteInFlight || m.asyncWriteInFlight[pk] > 0 || m.asyncKeyGen[pk] != startGen
+		stale := balHadWrite || m.asyncWriteInFlight[pk] > 0 || m.asyncKeyGen[pk] != balStartGen || readSeq <= m.asyncPublishedReadSeq[pk]
 		if !stale {
+			m.asyncPublishedReadSeq[pk] = readSeq
 			m.seededKeys[pk] = true
 			if ok {
 				m.remoteSynced[pk] = maxZero(val)
