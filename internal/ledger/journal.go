@@ -46,6 +46,8 @@ type strictAdjustment struct {
 	Table         string `json:"table"`
 	PK            string `json:"pk"`
 	Scope         string `json:"scope,omitempty"`
+	WindowKind    string `json:"windowKind,omitempty"`
+	WindowBucket  string `json:"windowBucket,omitempty"`
 	RowEpoch      string `json:"rowEpoch,omitempty"`
 	Delta         int64  `json:"delta"`
 	Capped        bool   `json:"capped,omitempty"`

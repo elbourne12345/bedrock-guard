@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -143,21 +144,28 @@ type sessionEntry struct {
 	updatedAt time.Time
 }
 
+type bucketKeyMeta struct {
+	scope  string
+	kind   byte   // 'h' (hourly), 'd' (daily), or 's' (opaque session)
+	bucket string // YYYY-MM-DDTHH for 'h', YYYY-MM-DD for 'd', or opaque sessionID for 's'
+}
+
 type MemoryLedger struct {
-	mu           sync.Mutex
-	flushMu      sync.Mutex // Serializes full-batch flush passes
-	keyLocksMu   sync.Mutex
-	keyLocks     map[string]chan struct{} // Per-key mutexes coordinating strict admissions and in-flight settlement writes
-	closeOnce    sync.Once
-	nowFn        func() time.Time
-	scopeLimits  map[string]Limits
-	hourly       map[string]int64 // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
-	daily        map[string]int64 // Pure-memory or strict-mode mirror: key = scope + "|d|" + YYYY-MM-DD
-	sessions     map[string]*sessionEntry
-	inFlight     map[string]int64
-	totalSpent   map[string]int64
-	cacheSaved   map[string]int64
-	rejected     map[string]int64
+	mu                     sync.Mutex
+	flushMu                sync.Mutex // Serializes full-batch flush passes
+	keyLocksMu             sync.Mutex
+	keyLocks               map[string]chan struct{} // Per-key mutexes coordinating strict admissions and in-flight settlement writes
+	closeOnce              sync.Once
+	nowFn                  func() time.Time
+	scopeLimits            map[string]Limits
+	keyWindows             map[string]bucketKeyMeta   // Explicit per-key window classification so opaque session IDs with '|' are never misparsed
+	hourly                 map[string]int64           // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
+	daily                  map[string]int64           // Pure-memory or strict-mode mirror: key = scope + "|d|" + YYYY-MM-DD
+	sessions               map[string]*sessionEntry
+	inFlight               map[string]int64
+	totalSpent             map[string]int64
+	cacheSaved             map[string]int64
+	rejected               map[string]int64
 	pendingDelta           map[string]int64           // Unsealed new local delta in async DynamoDB mode
 	asyncBatches           []*strictAdjustment        // Sealed immutable async batches with stable op#<id> across SDK and app retries
 	remoteSynced           map[string]int64           // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
@@ -206,6 +214,7 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		nowFn:                  nowFn,
 		keyLocks:               make(map[string]chan struct{}),
 		scopeLimits:            limits,
+		keyWindows:             make(map[string]bucketKeyMeta),
 		hourly:                 make(map[string]int64),
 		daily:                  make(map[string]int64),
 		sessions:               make(map[string]*sessionEntry),
@@ -255,31 +264,91 @@ func (m *MemoryLedger) ActiveMixedVersionConflictKeys() int {
 	return len(m.asyncConflictKeys)
 }
 
-func isExpiredTimeWindowKey(pk, hourSuffix, daySuffix string) bool {
-	if stringsContainsWindow(pk, "|h|") {
-		return !stringsContainsWindow(pk, hourSuffix)
+func (m *MemoryLedger) recordTicketWindowsLocked(scope, hKey, hourBucket, dKey, dayBucket, sKey, sessionID string) {
+	m.keyWindows[hKey] = bucketKeyMeta{scope: scope, kind: 'h', bucket: hourBucket}
+	m.keyWindows[dKey] = bucketKeyMeta{scope: scope, kind: 'd', bucket: dayBucket}
+	if sKey != "" {
+		m.keyWindows[sKey] = bucketKeyMeta{scope: scope, kind: 's', bucket: sessionID}
 	}
-	if stringsContainsWindow(pk, "|d|") {
-		return !stringsContainsWindow(pk, daySuffix)
+}
+
+func (m *MemoryLedger) lookupKeyWindowLocked(pk string) (bucketKeyMeta, bool) {
+	if wm, ok := m.keyWindows[pk]; ok {
+		return wm, true
 	}
-	return false
+	wm, ok := parseStructuralBucketKey(pk, m.scopeLimits)
+	if ok {
+		m.keyWindows[pk] = wm
+	}
+	return wm, ok
+}
+
+// parseStructuralBucketKey parses only the structural "<scope>|(h|d|s)|<bucket_or_opaque_session_id>" prefix,
+// leaving opaque session IDs (even those containing "|h|" or "|d|") intact without scanning inside them.
+func parseStructuralBucketKey(pk string, knownScopes map[string]Limits) (bucketKeyMeta, bool) {
+	bestLen := -1
+	var bestMeta bucketKeyMeta
+	for sc := range knownScopes {
+		pfx := sc + "|"
+		if strings.HasPrefix(pk, pfx) && len(pk) >= len(pfx)+2 && pk[len(pfx)+1] == '|' {
+			kind := pk[len(pfx)]
+			if (kind == 'h' || kind == 'd' || kind == 's') && len(sc) > bestLen {
+				bestLen = len(sc)
+				bestMeta = bucketKeyMeta{
+					scope:  sc,
+					kind:   kind,
+					bucket: pk[len(pfx)+2:],
+				}
+			}
+		}
+	}
+	if bestLen >= 0 {
+		return bestMeta, true
+	}
+	sep := strings.IndexByte(pk, '|')
+	if sep <= 0 || len(pk) < sep+3 || pk[sep+2] != '|' {
+		return bucketKeyMeta{}, false
+	}
+	kind := pk[sep+1]
+	if kind != 'h' && kind != 'd' && kind != 's' {
+		return bucketKeyMeta{}, false
+	}
+	return bucketKeyMeta{
+		scope:  pk[:sep],
+		kind:   kind,
+		bucket: pk[sep+3:],
+	}, true
+}
+
+func (m *MemoryLedger) isExpiredTimeWindowKeyLocked(pk, curHourBucket, curDayBucket string) bool {
+	wm, ok := m.lookupKeyWindowLocked(pk)
+	if !ok {
+		return false
+	}
+	switch wm.kind {
+	case 'h':
+		return wm.bucket != curHourBucket
+	case 'd':
+		return wm.bucket != curDayBucket
+	default:
+		// 's' (opaque session ID): live sessions do not expire on hour/day window rollovers.
+		return false
+	}
 }
 
 func (m *MemoryLedger) isExpiredTimeWindowKeyNowLocked(pk string) bool {
 	now := m.nowFn().UTC()
-	hourSuffix := "|h|" + now.Format("2006-01-02T15")
-	daySuffix := "|d|" + now.Format("2006-01-02")
-	return isExpiredTimeWindowKey(pk, hourSuffix, daySuffix)
+	return m.isExpiredTimeWindowKeyLocked(pk, now.Format("2006-01-02T15"), now.Format("2006-01-02"))
 }
 
 func (m *MemoryLedger) retireExpiredWindowConflictsLocked(now time.Time) {
 	if len(m.asyncConflictKeys) == 0 {
 		return
 	}
-	hourSuffix := "|h|" + now.Format("2006-01-02T15")
-	daySuffix := "|d|" + now.Format("2006-01-02")
+	hourBucket := now.Format("2006-01-02T15")
+	dayBucket := now.Format("2006-01-02")
 	for k := range m.asyncConflictKeys {
-		if isExpiredTimeWindowKey(k, hourSuffix, daySuffix) {
+		if m.isExpiredTimeWindowKeyLocked(k, hourBucket, dayBucket) {
 			delete(m.asyncConflictKeys, k)
 			if !m.staleReadKeys[k] && !m.hasAsyncBatchForKeyLocked(k) && m.pendingDelta[k] == 0 {
 				delete(m.asyncReadFloor, k)
@@ -337,6 +406,15 @@ func (m *MemoryLedger) loadJournalOnStartup(ctx context.Context) {
 	hasStrict := false
 	hasAsync := false
 	for _, e := range entries {
+		if len(e.WindowKind) == 1 && (e.WindowKind[0] == 'h' || e.WindowKind[0] == 'd' || e.WindowKind[0] == 's') {
+			m.keyWindows[e.PK] = bucketKeyMeta{
+				scope:  e.Scope,
+				kind:   e.WindowKind[0],
+				bucket: e.WindowBucket,
+			}
+		} else {
+			_, _ = m.lookupKeyWindowLocked(e.PK)
+		}
 		if e.Kind == "async" && !m.ddbStrict {
 			m.asyncBatches = append(m.asyncBatches, e)
 			m.trackedKeys[e.PK] = true
@@ -377,6 +455,9 @@ func (m *MemoryLedger) seedConfiguredScopes(ctx context.Context) {
 	for _, scope := range scopes {
 		hKey := scope + "|h|" + hourBucket
 		dKey := scope + "|d|" + dayBucket
+		m.mu.Lock()
+		m.recordTicketWindowsLocked(scope, hKey, hourBucket, dKey, dayBucket, "", "")
+		m.mu.Unlock()
 		if m.ddbStrict {
 			if hv, ok, err := m.getDynamoBalance(ctx, hKey); err == nil && ok {
 				m.updateStrictMirror(hKey, maxZero(hv))
@@ -535,6 +616,7 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	if m.ddbClient != nil && m.ddbStrict {
 		m.mu.Lock()
 		m.scopeLimits[req.Scope] = req.Limits
+		m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 		hasPendingStrict := len(m.strictPending) > 0
 		m.mu.Unlock()
 
@@ -572,12 +654,13 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 
 	// 2. Async Batched DynamoDB mode.
 	if m.ddbClient != nil && !m.ddbStrict {
-		return m.reserveAsyncDynamo(ctx, req, reserve, hKey, dKey, sKey, now)
+		return m.reserveAsyncDynamo(ctx, req, reserve, hKey, hourBucket, dKey, dayBucket, sKey, now)
 	}
 
 	// 3. Pure In-Memory mode (checked against signed int64 overflow).
 	m.mu.Lock()
 	m.scopeLimits[req.Scope] = req.Limits
+	m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 
 	if req.Limits.HourlyMicros > 0 {
 		cur := m.hourly[hKey]
@@ -647,13 +730,14 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	}, nil
 }
 
-func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveRequest, reserve int64, hKey, dKey, sKey string, now time.Time) (*Ticket, *Rejection) {
+func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveRequest, reserve int64, hKey, hourBucket, dKey, dayBucket, sKey string, now time.Time) (*Ticket, *Rejection) {
 	refreshedOnce := false
 	attemptedSeed := false
 	var lastSeedErr error
 	for {
 		m.mu.Lock()
 		m.scopeLimits[req.Scope] = req.Limits
+		m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 		m.trackedKeys[hKey] = true
 		m.trackedKeys[dKey] = true
 		if sKey != "" {
@@ -1298,10 +1382,13 @@ func (m *MemoryLedger) verifyJournalLineage(ctx context.Context, adj *strictAdju
 }
 
 func (m *MemoryLedger) setLocalMirrorLocked(pk string, effective int64) {
-	if stringsContainsWindow(pk, "|h|") {
-		m.hourly[pk] = effective
-	} else if stringsContainsWindow(pk, "|d|") {
-		m.daily[pk] = effective
+	if wm, ok := m.lookupKeyWindowLocked(pk); ok {
+		switch wm.kind {
+		case 'h':
+			m.hourly[pk] = effective
+		case 'd':
+			m.daily[pk] = effective
+		}
 	}
 }
 
@@ -1402,8 +1489,8 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	defer m.flushMu.Unlock()
 
 	now := m.nowFn().UTC()
-	hourSuffix := "|h|" + now.Format("2006-01-02T15")
-	daySuffix := "|d|" + now.Format("2006-01-02")
+	hourBucket := now.Format("2006-01-02T15")
+	dayBucket := now.Format("2006-01-02")
 
 	m.mu.Lock()
 	if len(m.pendingDelta) > 0 {
@@ -1416,7 +1503,17 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 		sort.Strings(newKeys)
 		for _, k := range newKeys {
 			v := m.pendingDelta[k]
-			batch := newStrictAdjustmentWithKind("async", "async|"+newCompactID(), "", m.ddbTable, k, "", "", v, false, now)
+			scopeName := ""
+			winKind := ""
+			winBucket := ""
+			if wm, ok := m.lookupKeyWindowLocked(k); ok {
+				scopeName = wm.scope
+				winKind = string(wm.kind)
+				winBucket = wm.bucket
+			}
+			batch := newStrictAdjustmentWithKind("async", "async|"+newCompactID(), "", m.ddbTable, k, scopeName, "", v, false, now)
+			batch.WindowKind = winKind
+			batch.WindowBucket = winBucket
 			m.asyncBatches = append(m.asyncBatches, batch)
 		}
 		m.pendingDelta = make(map[string]int64)
@@ -1440,7 +1537,7 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	m.retireExpiredWindowConflictsLocked(now)
 	pollSet := make(map[string]bool)
 	for k := range m.trackedKeys {
-		if !stringsContainsWindow(k, hourSuffix) && !stringsContainsWindow(k, daySuffix) && !stringsContainsWindow(k, "|s|") && !m.staleReadKeys[k] {
+		if m.isExpiredTimeWindowKeyLocked(k, hourBucket, dayBucket) && !m.staleReadKeys[k] {
 			delete(m.trackedKeys, k)
 			continue
 		}
@@ -2294,10 +2391,13 @@ func (m *MemoryLedger) strictDynamoReserve(
 
 func (m *MemoryLedger) addStrictMirrorDelta(pk string, delta int64) {
 	m.mu.Lock()
-	if stringsContainsWindow(pk, "|h|") {
-		m.hourly[pk] = maxZero(satAdd(m.hourly[pk], delta))
-	} else if stringsContainsWindow(pk, "|d|") {
-		m.daily[pk] = maxZero(satAdd(m.daily[pk], delta))
+	if wm, ok := m.lookupKeyWindowLocked(pk); ok {
+		switch wm.kind {
+		case 'h':
+			m.hourly[pk] = maxZero(satAdd(m.hourly[pk], delta))
+		case 'd':
+			m.daily[pk] = maxZero(satAdd(m.daily[pk], delta))
+		}
 	}
 	m.mu.Unlock()
 }
@@ -2598,14 +2698,6 @@ func dailyRetryAfter(now time.Time) int {
 	return int(nextDay.Sub(now).Seconds()) + 1
 }
 
-func stringsContainsWindow(pk, marker string) bool {
-	for i := 0; i+len(marker) <= len(pk); i++ {
-		if pk[i:i+len(marker)] == marker {
-			return true
-		}
-	}
-	return false
-}
 
 func maxZero(v int64) int64 {
 	if v < 0 {

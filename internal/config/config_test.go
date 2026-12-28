@@ -247,3 +247,13 @@ scopes:
 	})
 }
 
+
+func TestValidateRejectsPipeInScopeName(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "pipe_scope.yaml")
+	if err := os.WriteFile(p, []byte("allow_unsigned_ingress: true\nscopes:\n  \"team|alpha\":\n    hourly_usd: 5.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(p); err == nil {
+		t.Fatal("expected config.Load to reject '|' in scope name")
+	}
+}

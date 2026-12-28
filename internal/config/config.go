@@ -407,6 +407,9 @@ func (cfg *Config) normalizeAndValidate() error {
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("scope name cannot be empty")
 		}
+		if strings.Contains(name, "|") {
+			return fmt.Errorf("scope name %q cannot contain '|'", name)
+		}
 		if sc.Ring == "" {
 			if _, ok := cfg.ResidencyRings["default"]; ok {
 				sc.Ring = "default"
