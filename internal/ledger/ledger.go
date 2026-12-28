@@ -157,13 +157,15 @@ type MemoryLedger struct {
 	totalSpent   map[string]int64
 	cacheSaved   map[string]int64
 	rejected     map[string]int64
-	pendingDelta   map[string]int64    // Unsealed new local delta in async DynamoDB mode
-	asyncBatches   []*strictAdjustment // Sealed immutable async batches with stable op#<id> across SDK and app retries
-	remoteSynced   map[string]int64    // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
-	asyncReadFloor map[string]int64    // Conservative local spend floor retained when a batch commits while post-write GetItem fails
-	staleReadKeys  map[string]bool     // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
-	trackedKeys    map[string]bool     // Active keys polled in async mode so delayed refunds propagate to idle replicas
-	seededKeys     map[string]bool     // Keys that have completed at least one confirmed remote balance read
+	pendingDelta       map[string]int64    // Unsealed new local delta in async DynamoDB mode
+	asyncBatches       []*strictAdjustment // Sealed immutable async batches with stable op#<id> across SDK and app retries
+	remoteSynced       map[string]int64    // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
+	asyncReadFloor     map[string]int64    // Conservative local spend floor retained when a batch commits while post-write GetItem fails
+	staleReadKeys      map[string]bool     // Keys whose post-write GetItem failed and await balance read reconciliation without write replay
+	asyncKeyGen        map[string]uint64   // Monotonic per-key mutation generation preventing stale GetItem responses from overwriting newer state
+	asyncWriteInFlight map[string]int      // Count of active in-flight async batch writes per key
+	trackedKeys        map[string]bool     // Active keys polled in async mode so delayed refunds propagate to idle replicas
+	seededKeys         map[string]bool     // Keys that have completed at least one confirmed remote balance read
 
 	strictPending   map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
 	unpersistedKeys map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
@@ -191,26 +193,28 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		}
 	}
 	return &MemoryLedger{
-		nowFn:           nowFn,
-		keyLocks:        make(map[string]chan struct{}),
-		scopeLimits:     limits,
-		hourly:          make(map[string]int64),
-		daily:           make(map[string]int64),
-		sessions:        make(map[string]*sessionEntry),
-		inFlight:        make(map[string]int64),
-		totalSpent:      make(map[string]int64),
-		cacheSaved:      make(map[string]int64),
-		rejected:        make(map[string]int64),
-		pendingDelta:    make(map[string]int64),
-		remoteSynced:    make(map[string]int64),
-		asyncReadFloor:  make(map[string]int64),
-		staleReadKeys:   make(map[string]bool),
-		trackedKeys:     make(map[string]bool),
-		seededKeys:      make(map[string]bool),
-		strictPending:   make(map[string]*strictAdjustment),
-		unpersistedKeys: make(map[string]bool),
-		keySyncErrs:     make(map[string]error),
-		stopCh:          make(chan struct{}),
+		nowFn:              nowFn,
+		keyLocks:           make(map[string]chan struct{}),
+		scopeLimits:        limits,
+		hourly:             make(map[string]int64),
+		daily:              make(map[string]int64),
+		sessions:           make(map[string]*sessionEntry),
+		inFlight:           make(map[string]int64),
+		totalSpent:         make(map[string]int64),
+		cacheSaved:         make(map[string]int64),
+		rejected:           make(map[string]int64),
+		pendingDelta:       make(map[string]int64),
+		remoteSynced:       make(map[string]int64),
+		asyncReadFloor:     make(map[string]int64),
+		staleReadKeys:      make(map[string]bool),
+		asyncKeyGen:        make(map[string]uint64),
+		asyncWriteInFlight: make(map[string]int),
+		trackedKeys:        make(map[string]bool),
+		seededKeys:         make(map[string]bool),
+		strictPending:      make(map[string]*strictAdjustment),
+		unpersistedKeys:    make(map[string]bool),
+		keySyncErrs:        make(map[string]error),
+		stopCh:             make(chan struct{}),
 	}
 }
 
@@ -758,6 +762,11 @@ func (m *MemoryLedger) sumAsyncBatchesLocked(pk string) int64 {
 	var total int64
 	for _, b := range m.asyncBatches {
 		if b.PK == pk {
+			// Withhold negative deltas (refunds) once a batch has been attempted over the wire and its outcome is
+			// unconfirmed, preventing double-subtraction against a refreshed remoteSynced that already includes it.
+			if b.Attempted && b.Delta < 0 {
+				continue
+			}
 			total = satAdd(total, b.Delta)
 		}
 	}
@@ -1438,13 +1447,11 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			continue
 		}
 
-		err := m.transactStrictAdjustment(ctx, b, bucketTTL, opTTL)
+		m.beginAsyncBatchAttempt(b.ID, b.PK)
+		confirmedNotApplied, err := m.transactStrictAdjustmentStatus(ctx, b, bucketTTL, opTTL)
 		if err != nil {
 			failedPKs[b.PK] = true
-			m.mu.Lock()
-			m.keySyncErrs[b.PK] = err
-			m.lastSyncErr = err
-			m.mu.Unlock()
+			m.finishFailedAsyncBatchAttempt(b.ID, b.PK, confirmedNotApplied, err)
 			errs = append(errs, fmt.Errorf("%s: %w", b.PK, err))
 			continue
 		}
@@ -1483,6 +1490,40 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+func (m *MemoryLedger) beginAsyncBatchAttempt(id, pk string) {
+	m.mu.Lock()
+	for _, live := range m.asyncBatches {
+		if live.ID == id {
+			live.Attempted = true
+			break
+		}
+	}
+	m.asyncKeyGen[pk]++
+	m.asyncWriteInFlight[pk]++
+	m.syncLocalMirrorLocked(pk)
+	m.mu.Unlock()
+}
+
+func (m *MemoryLedger) finishFailedAsyncBatchAttempt(id, pk string, confirmedNotApplied bool, err error) {
+	m.mu.Lock()
+	if m.asyncWriteInFlight[pk] > 0 {
+		m.asyncWriteInFlight[pk]--
+	}
+	m.asyncKeyGen[pk]++
+	if confirmedNotApplied && m.asyncWriteInFlight[pk] == 0 {
+		for _, live := range m.asyncBatches {
+			if live.ID == id {
+				live.Attempted = false
+				break
+			}
+		}
+	}
+	m.keySyncErrs[pk] = err
+	m.lastSyncErr = err
+	m.syncLocalMirrorLocked(pk)
+	m.mu.Unlock()
+}
+
 func (m *MemoryLedger) quarantineExpiredAsyncBatch(id, pk string, expErr error) bool {
 	wasPersisted := false
 	m.mu.Lock()
@@ -1495,6 +1536,7 @@ func (m *MemoryLedger) quarantineExpiredAsyncBatch(id, pk string, expErr error) 
 		next = append(next, live)
 	}
 	m.asyncBatches = next
+	m.asyncKeyGen[pk]++
 	if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
 		delete(m.unpersistedKeys, pk)
 	}
@@ -1505,12 +1547,16 @@ func (m *MemoryLedger) quarantineExpiredAsyncBatch(id, pk string, expErr error) 
 	return wasPersisted
 }
 
-// completeAsyncBatch removes a committed async batch so it is never replayed, and either updates remoteSynced
-// from a confirmed GetItem balance read or preserves locally known spend plus a conservative admission floor
-// when GetItem fails after the write succeeded.
+// completeAsyncBatch removes a committed async batch so it is never replayed, increments the per-key mutation
+// generation so any older in-flight GetItem is discarded, and either updates remoteSynced from a confirmed
+// GetItem balance read or preserves locally known spend plus a conservative admission floor when GetItem fails.
 func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal int64, found bool, readErr error) bool {
 	wasPersisted := false
 	m.mu.Lock()
+	if m.asyncWriteInFlight[pk] > 0 {
+		m.asyncWriteInFlight[pk]--
+	}
+	m.asyncKeyGen[pk]++
 	next := m.asyncBatches[:0]
 	for _, live := range m.asyncBatches {
 		if live.ID == id {
@@ -1561,10 +1607,111 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta, curVal 
 	return wasPersisted
 }
 
+// refreshRemoteKeys reconciles any uncertain attempted async batches on keys via ConsistentRead GetItem("op#<id>")
+// before querying bucket balances, and guards balance publication with per-key mutation generations so delayed
+// pre-flush GetItem responses can never overwrite newer spend or clear a newer conservative floor.
 func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (staleErr error, anyErr error) {
 	var staleErrs []error
 	var allErrs []error
+	var removedJournalIDs []string
+
 	for _, pk := range keys {
+		m.mu.Lock()
+		startGen := m.asyncKeyGen[pk]
+		hadWriteInFlight := m.asyncWriteInFlight[pk] > 0
+		var attempted []*strictAdjustment
+		if !hadWriteInFlight {
+			for _, b := range m.asyncBatches {
+				if b.PK == pk && b.Attempted {
+					attempted = append(attempted, b.clone())
+				}
+			}
+		}
+		m.mu.Unlock()
+
+		// 1. Reconcile any previously attempted uncertain batches via ConsistentRead GetItem("op#" + b.ID)
+		// before reading/publishing bucket balance or granting credit for negative batches.
+		for _, b := range attempted {
+			opMeta, gErr := m.getDynamoItemMeta(ctx, "op#"+b.ID)
+			if gErr != nil {
+				// Leave b.Attempted = true so uncertain negative deltas remain withheld.
+				break
+			}
+			if opMeta.Found && opMeta.Kind != "aborted" {
+				curVal, found, bErr := m.getDynamoBalance(ctx, pk)
+				if bErr != nil {
+					break
+				}
+				aborted := false
+				m.mu.Lock()
+				if m.asyncWriteInFlight[pk] == 0 && m.asyncKeyGen[pk] == startGen {
+					removed := false
+					wasPersisted := false
+					next := m.asyncBatches[:0]
+					for _, live := range m.asyncBatches {
+						if live.ID == b.ID {
+							removed = true
+							wasPersisted = live.Persisted
+							continue
+						}
+						next = append(next, live)
+					}
+					m.asyncBatches = next
+					if removed {
+						if wasPersisted {
+							removedJournalIDs = append(removedJournalIDs, b.ID)
+						}
+						if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
+							delete(m.unpersistedKeys, pk)
+						}
+						m.seededKeys[pk] = true
+						if found {
+							m.remoteSynced[pk] = maxZero(curVal)
+						} else {
+							m.remoteSynced[pk] = 0
+						}
+						delete(m.staleReadKeys, pk)
+						delete(m.asyncReadFloor, pk)
+						if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] {
+							delete(m.keySyncErrs, pk)
+						}
+						m.asyncKeyGen[pk]++
+						startGen = m.asyncKeyGen[pk]
+						m.syncLocalMirrorLocked(pk)
+						if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
+							m.lastSyncErr = nil
+						}
+					}
+				} else {
+					aborted = true
+				}
+				m.mu.Unlock()
+				if aborted {
+					break
+				}
+			} else {
+				// ConsistentRead GetItem proved op#<b.ID> has NOT landed in DynamoDB.
+				aborted := false
+				m.mu.Lock()
+				if m.asyncWriteInFlight[pk] == 0 && m.asyncKeyGen[pk] == startGen {
+					for _, live := range m.asyncBatches {
+						if live.ID == b.ID {
+							live.Attempted = false
+							break
+						}
+					}
+					m.syncLocalMirrorLocked(pk)
+				} else {
+					aborted = true
+				}
+				m.mu.Unlock()
+				if aborted {
+					break
+				}
+			}
+		}
+
+		// 2. Read bucket balance and publish ONLY if no concurrent batch write was in flight or mutated pk!
 		val, ok, err := m.getDynamoBalance(ctx, pk)
 		if err != nil {
 			wrapped := fmt.Errorf("%s balance read: %w", pk, err)
@@ -1579,22 +1726,29 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 			continue
 		}
 		m.mu.Lock()
-		m.seededKeys[pk] = true
-		if ok {
-			m.remoteSynced[pk] = maxZero(val)
-		} else {
-			m.remoteSynced[pk] = 0
-		}
-		delete(m.staleReadKeys, pk)
-		delete(m.asyncReadFloor, pk)
-		if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] {
-			delete(m.keySyncErrs, pk)
-		}
-		m.syncLocalMirrorLocked(pk)
-		if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
-			m.lastSyncErr = nil
+		stale := hadWriteInFlight || m.asyncWriteInFlight[pk] > 0 || m.asyncKeyGen[pk] != startGen
+		if !stale {
+			m.seededKeys[pk] = true
+			if ok {
+				m.remoteSynced[pk] = maxZero(val)
+			} else {
+				m.remoteSynced[pk] = 0
+			}
+			delete(m.staleReadKeys, pk)
+			delete(m.asyncReadFloor, pk)
+			if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] {
+				delete(m.keySyncErrs, pk)
+			}
+			m.syncLocalMirrorLocked(pk)
+			if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
+				m.lastSyncErr = nil
+			}
 		}
 		m.mu.Unlock()
+	}
+
+	if len(removedJournalIDs) > 0 {
+		_ = removeJournalEntries(m.journalPath, removedJournalIDs)
 	}
 	return errors.Join(staleErrs...), errors.Join(allErrs...)
 }
@@ -1962,11 +2116,16 @@ func (m *MemoryLedger) transactStrictReserve(
 }
 
 func (m *MemoryLedger) transactStrictAdjustment(ctx context.Context, adj *strictAdjustment, bucketTTL, opTTL int64) error {
+	_, err := m.transactStrictAdjustmentStatus(ctx, adj, bucketTTL, opTTL)
+	return err
+}
+
+func (m *MemoryLedger) transactStrictAdjustmentStatus(ctx context.Context, adj *strictAdjustment, bucketTTL, opTTL int64) (confirmedNotApplied bool, err error) {
 	kind := adj.Kind
 	if kind == "" {
 		kind = "settle"
 	}
-	_, err := m.ddbClient.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+	_, err = m.ddbClient.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{
 				Put: &types.Put{
@@ -2000,21 +2159,25 @@ func (m *MemoryLedger) transactStrictAdjustment(ctx context.Context, adj *strict
 		},
 	})
 	if err == nil {
-		return nil
+		return false, nil
 	}
 
 	var tce *types.TransactionCanceledException
 	if errors.As(err, &tce) && len(tce.CancellationReasons) > 0 {
 		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
-			return nil
+			return false, nil
 		}
 	}
 
 	// Reconcile ambiguous transport/5xx errors by checking the exact operation record op#<adj.ID> with ConsistentRead=true.
-	if opMeta, gErr := m.getDynamoItemMeta(ctx, "op#"+adj.ID); gErr == nil && opMeta.Found && opMeta.Kind != "aborted" {
-		return nil
+	opMeta, gErr := m.getDynamoItemMeta(ctx, "op#"+adj.ID)
+	if gErr == nil {
+		if opMeta.Found && opMeta.Kind != "aborted" {
+			return false, nil
+		}
+		return true, err
 	}
-	return err
+	return false, err
 }
 
 type dynamoItemMeta struct {

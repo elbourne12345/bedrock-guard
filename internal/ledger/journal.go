@@ -49,6 +49,7 @@ type strictAdjustment struct {
 	RowEpoch      string `json:"rowEpoch,omitempty"`
 	Delta         int64  `json:"delta"`
 	Capped        bool   `json:"capped,omitempty"`
+	Attempted     bool   `json:"attempted,omitempty"` // True once an async batch may have been sent over the wire
 	CreatedAtUnix int64  `json:"createdAtUnix,omitempty"`
 	ExpiresAtUnix int64  `json:"expiresAtUnix,omitempty"`
 	VerifyOrigin  bool   `json:"-"` // Set on entries loaded from disk journal until GetItem verifies table/row lineage
@@ -302,6 +303,9 @@ func loadJournalEntries(path, table string) ([]*strictAdjustment, error) {
 			cp := e.clone()
 			cp.VerifyOrigin = true
 			cp.Persisted = true
+			if cp.Kind == "async" {
+				cp.Attempted = true
+			}
 			out = append(out, cp)
 		}
 	}
