@@ -1,0 +1,294 @@
+# AWS Marketplace Deployment & Listing Runbook (Agent / Operator Guide)
+
+This runbook contains the complete, deterministic procedure and pre-validated form copy required for an autonomous agent (e.g. Grokbot) or human operator to publish **`bedrock-guard`** as a **Free Container Product** on **AWS Marketplace** via **AWS Partner Central**.
+
+---
+
+## 0. Critical Rules & Guardrails for Autonomous Agents
+
+1. **Free Product Listing (`$0.00`):**
+   - Select **`Free`** as the pricing model.
+   - **Do NOT** enable Hourly / Usage metering (`RegisterUsage`) or AWS License Manager—`bedrock-guard` is a free product and requires zero metering SDK calls.
+   - For **Free** products, AWS only requires the **Public Seller Profile** (do **not** block on USD bank account disbursement or paid-product tax withholding setup).
+2. **Product Type Selection (`Software - Container`, NOT `AgentCore Runtime`-only):**
+   - Choose **Container product** (`Software - Container`), **NOT** `AI agent or tool -> Amazon Bedrock AgentCore Runtime`.
+   - *Why:* Selecting `Amazon Bedrock AgentCore Runtime` locks the container out of Amazon ECS and Amazon EKS. Choosing standard **Container product** allows **Amazon ECS + Amazon EKS + Docker + CloudFormation** delivery while still surfacing inside the **AI Agents & Tools** catalog via **Product Categories**.
+3. **Immutable Semantic Tags Only (`1.0.0`, NEVER `latest`):**
+   - AWS Marketplace ECR repositories enforce immutable tags and reject `latest`. Always push `:1.0.0` (and bump semver on future releases).
+4. **Public URLs Only on Listing Forms:**
+   - Every documentation, support, or CloudFormation template URL submitted on the AWS Partner Central form must be publicly reachable over HTTPS without login.
+   - Before submitting links to `https://github.com/elbourne12345/bedrock-guard`, ensure the GitHub repository visibility is set to **Public** (or upload `deploy/cloudformation/fargate.yaml` to a public HTTPS URL).
+5. **Security Hygiene:**
+   - Never commit AWS access keys, session tokens, or private account credentials into git.
+
+---
+
+## 1. Prerequisites Check
+
+Before opening AWS Partner Central, verify on the build machine:
+- `aws sts get-caller-identity` succeeds against the **Seller AWS Account** (with IAM permissions for AWS Marketplace Management Portal / `aws-marketplace` and `ecr:GetAuthorizationToken`).
+- `docker buildx version` and `helm version` (Helm v3.8+) are installed.
+- Local verification passes:
+  ```bash
+  go vet ./...
+  go test -race ./...
+  ```
+
+---
+
+## 2. Step-by-Step AWS Partner Central Execution
+
+### Step 1 — Complete Public Seller Profile (If Not Already Completed)
+1. Sign in to the Seller AWS Account and open **AWS Partner Central** (`https://partnercentral.awspartner.com/`) or **AWS Marketplace Management Portal** (`https://aws.amazon.com/marketplace/management/`).
+2. Navigate to **Settings / Seller profile** → **Public profile** and ensure Seller Display Name, Logo, Website/GitHub URL, and Support Email are saved.
+
+### Step 2 — Create the Container Product Draft
+1. Open **Products and services** in AWS Partner Central → click **Create product**.
+2. Select **Container product** (`Software - Container`).
+3. Enter **Product name** (see exact pre-sized text in [Section 3.1](#31-product-details-step-1-card) below) and click **Create product**.
+4. Open **Step 1: Product details** → **Provide product details** and fill in all fields verbatim from [Section 3.1](#31-product-details-step-1-card). Save.
+
+### Step 3 — Provision AWS Marketplace Hosted ECR Repositories
+Under **Step 2: Delivery configuration**, click **Start** on **Add repositories**:
+1. Add repository 1:
+   - **Repository name:** `bedrock-guard`
+2. Add repository 2 *(for Helm / EKS delivery option)*:
+   - **Repository name:** `charts/bedrock-guard`
+   *(Note: AWS requires the final segment `bedrock-guard` to match `name: bedrock-guard` in `deploy/helm/bedrock-guard/Chart.yaml`.)*
+3. Click **Submit** and wait (~1–3 minutes) on the **Change history** tab until status changes from `Preparing` → `Applying` → `Succeeded`.
+4. Open the **Delivery** tab → **Repositories** section and copy the assigned repository URI:
+   ```text
+   709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard
+   ```
+
+### Step 4 — Update Repo Templates, Build Multi-Arch Image, & Push to Marketplace ECR
+Run the repository's automated release-prep script using `<SELLER_ALIAS>` (or the full ECR URI) from Step 3:
+
+```bash
+chmod +x ./scripts/prepare-marketplace-release.sh
+./scripts/prepare-marketplace-release.sh "<SELLER_ALIAS>" 1.0.0
+```
+
+This updates `deploy/cloudformation/fargate.yaml`, `deploy/helm/bedrock-guard/Chart.yaml`, `deploy/helm/bedrock-guard/values.yaml`, and `deploy/terraform/main.tf` to reference your exact AWS Marketplace ECR image URI (`709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0`).
+
+Commit and push the updated deployment templates to `main`, then authenticate and push both artifacts to AWS Marketplace ECR (`us-east-1`):
+
+```bash
+git add deploy/cloudformation/fargate.yaml deploy/helm/bedrock-guard/Chart.yaml deploy/helm/bedrock-guard/values.yaml deploy/terraform/main.tf
+git commit -m "chore(release): pin AWS Marketplace ECR image URI for v1.0.0"
+git push origin main
+
+# Authenticate Docker & Helm to AWS Marketplace ECR
+aws ecr get-login-password --region us-east-1 | \
+  docker login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
+aws ecr get-login-password --region us-east-1 | \
+  helm registry login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
+
+# Build & push multi-arch (linux/amd64 + linux/arm64) distroless image
+docker buildx create --use --name bg-mp-builder 2>/dev/null || true
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0" \
+  --push .
+
+# Package & push Helm chart
+helm package ./deploy/helm/bedrock-guard -d /tmp
+helm push /tmp/bedrock-guard-1.0.0.tgz \
+  "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts"
+```
+
+Return to **Upload container images to repository** under **Step 2: Delivery configuration** and confirm the card marks **Complete**.
+
+### Step 5 — Configure Version `1.0.0` & Delivery Options, Then Transition to `Limited`
+1. Under **Step 2: Delivery configuration**, click **Start** on **Configure version and delivery options**.
+2. Fill in **Version information** from [Section 3.2](#32-version-information-v100) (`Version title: 1.0.0`) and click **Next**.
+3. Configure **Delivery option 1 (`Container image`)** using [Section 3.3](#33-delivery-option-1--container-image-ecs--eks--docker).
+4. Click **Add delivery option** and configure **Delivery option 2 (`Helm chart`)** using [Section 3.4](#34-delivery-option-2--helm-chart-amazon-eks).
+5. Click **Next** → **Submit**.
+6. Wait on the **Delivery** tab (**Versions** table) until:
+   - Change request status is **`Succeeded`**
+   - **Scan result** shows **`Passed`** (automated AWS Marketplace CVE & container policy scan)
+7. Click **Advance to procurement configuration** → in the **Transition to Limited** dialog, click **Confirm and continue**.
+
+### Step 6 — Configure `Free` Public Offer, Test in `Limited`, & Publish
+1. Complete **Step 3: Procurement configuration** using [Section 3.5](#35-procurement-configuration-step-3-card--free-offer):
+   - **Pricing model:** `Free`
+   - **Legal terms (EULA):** `Standard Contract for AWS Marketplace (SCMP)`
+   - **Refund policy:** copy from Section 3.5
+   - **Offer availability:** `All countries`
+2. Complete **Step 4: Testing and integrations**:
+   - Subscribe to the `Limited` listing from your Seller AWS Account (or an allowlisted test AWS account).
+   - Verify `docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0` succeeds and `docker run --rm --read-only --cap-drop=ALL -e BG_UPSTREAM_MODE=stub <IMAGE_URI> healthcheck` exits `0` (after starting container) or test deploying `deploy/cloudformation/fargate.yaml`.
+3. Click **View on AWS Marketplace** to verify formatting on the preview listing page.
+4. Click **Publish** → **Submit for review**.
+   - Automated checks typically approve within hours; manual Seller Operations review takes 3–5 business days.
+
+---
+
+## 3. Pre-Validated Copy-Paste Listing Fields (Character-Limit Checked)
+
+### 3.1 Product Details (`Step 1` Card)
+
+- **Product name** *(48 / 72 chars max)*:
+  ```text
+  Bedrock Guard - Failover, Budget & Cache Gateway
+  ```
+
+- **Short description** *(194 / 200 chars max)*:
+  ```text
+  Zero-code-change Amazon Bedrock proxy providing residency-safe regional failover, real-time USD budget circuit breakers, stuck-agent loop protection, and automatic prompt-cache injection.
+  ```
+
+- **Long description** *(1,346 / 4,000 chars max)*:
+  ```text
+  Bedrock Guard is a single-binary, zero-code-change In-VPC proxy and ECS/EKS sidecar for Amazon Bedrock workloads. Point any existing boto3, AWS SDK v3, Anthropic SDK, Claude Code, or OpenAI SDK application at Bedrock Guard via a single endpoint environment variable—no SDK wrappers, database servers, or external SaaS telemetry required.
+
+  Built as a hardened 22 MB distroless non-root container, Bedrock Guard runs entirely inside your VPC (with optional multi-replica state in Amazon DynamoDB) so prompts and credentials never leave your AWS account:
+
+  - Residency-Safe Regional Quota Failover: Automatically fails over on HTTP 429/500/503/529 and pre-header TTFT brownouts across residency-locked rings (for example, eu-west-2 -> eu-central-1 -> eu-west-1) with fresh per-region SigV4 re-signing and Inference Profile rewriting, without interrupting active streams.
+  - Real-Time Two-Phase USD Budget Kill-Switch: Enforces hourly, daily, and per-session micro-USD spend caps in memory or across replicas via atomic DynamoDB transactions, supporting both fast estimate reservations and strict worst-case hard_ceiling bounds.
+  - Stuck-Agent Loop Breaker & Auto Prompt Caching: Halts runaway tool-call loops and velocity spikes pre-flight, auto-injects Bedrock cachePoint blocks on large prompts, and exposes live FinOps telemetry via /status, Prometheus /metrics, and MCP (/mcp).
+  ```
+
+- **Product categories** *(choose up to 3)*:
+  1. `AI Agents & Tools` (Primary — ensures discovery in the AI Agents & Tools catalog)
+  2. `Cost Management` (or `Cloud Financial Management / FinOps`)
+  3. `Security` (or `Application Development`)
+
+- **Search keywords**:
+  ```text
+  amazon bedrock, bedrock proxy, ai gateway, finops, budget guardrail, regional failover, prompt caching, mcp, claude code, agent loop breaker
+  ```
+
+- **Highlights** *(each <= 500 chars)*:
+  - **Highlight 1:** `Zero-Code SDK Drop-In: Route unmodified boto3 (Converse, ConverseStream binary EventStream, InvokeModel), AWS SDKs, Anthropic SDK / Claude Code (/v1/messages), and OpenAI SDK (/v1/chat/completions) traffic through one lightweight 22 MB distroless non-root container.`
+  - **Highlight 2:** `Real-Time USD Budget Caps & Loop Protection: Enforce per-team hourly, daily, and per-session USD limits (single-node memory or multi-replica DynamoDB) while automatically halting stuck-agent identical tool loops, ping-pong oscillations, and turn-velocity spikes.`
+  - **Highlight 3:** `Residency-Locked Failover & Auto Prompt Caching: Survive regional Bedrock 429 throttling and TTFT brownouts across compliant regional rings with automatic SigV4 re-signing, cachePoint injection, PII-redacted JSONL eval capture, Prometheus /metrics, and Streamable HTTP /mcp.`
+
+- **Additional resources / Documentation links** *(ensure repo is Public first)*:
+  - **Documentation URL:** `https://github.com/elbourne12345/bedrock-guard#readme`
+  - **Verification & Security Report URL:** `https://github.com/elbourne12345/bedrock-guard/blob/main/TESTING.md`
+  - **Support Information:** `Community and issue support via GitHub Issues at https://github.com/elbourne12345/bedrock-guard/issues (or email your registered Seller Support address).`
+
+---
+
+### 3.2 Version Information (`v1.0.0`)
+
+- **Version title** *(5 / 64 chars max)*:
+  ```text
+  1.0.0
+  ```
+- **Release notes**:
+  ```text
+  Initial v1.0.0 AWS Marketplace release of Bedrock Guard:
+  - Native Amazon Bedrock Converse, ConverseStream (zero-buffer binary EventStream), InvokeModel, InvokeModelWithResponseStream, Anthropic Messages (/v1/messages), and OpenAI Chat Completions (/v1/chat/completions) support.
+  - Residency-safe multi-region failover with TTFT pre-header deadlines, circuit breakers, and SigV4 re-signing.
+  - Two-phase micro-USD budget ledger (in-memory and multi-replica DynamoDB with crash-recovery WAL journal, 24h replay horizon, and estimate / hard_ceiling reservation modes).
+  - Stateless stuck-agent tool-loop and turn-velocity circuit breakers.
+  - Lossless Bedrock cachePoint prompt-cache injection, SIGHUP live config reload, PII-scrubbed 0600 JSONL trace capture, Prometheus /metrics, and Streamable HTTP /mcp tools.
+  - Hardened read-only distroless non-root multi-arch (linux/amd64, linux/arm64) container image, 1-click ECS Fargate CloudFormation template, EKS Helm chart, and Terraform module.
+  ```
+
+---
+
+### 3.3 Delivery Option 1 — `Container image` (ECS / EKS / Docker)
+
+- **Delivery method:** `Container image`
+- **Supported services:** `Amazon ECS`, `Amazon EKS`, `Amazon ECS Anywhere`, `Amazon EKS Anywhere / Self-managed Kubernetes`
+- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0`
+- **Delivery option title** *(56 / 72 chars max)*:
+  ```text
+  Bedrock Guard Container Image (ECS Fargate, EKS, Docker)
+  ```
+- **Delivery option description** *(242 / 1,000 chars max)*:
+  ```text
+  Hardened distroless non-root container (uid 65532, read-only root filesystem compatible) for running Bedrock Guard as an Amazon ECS Fargate In-VPC gateway, task sidecar, Amazon EKS pod, or standalone Docker container listening on port 8080.
+  ```
+- **Deployment templates** *(optional, up to 4 public HTTPS URLs)*:
+  - **Resource title:** `ECS Fargate + DynamoDB CloudFormation Template`
+  - **Resource URL:** `https://raw.githubusercontent.com/elbourne12345/bedrock-guard/main/deploy/cloudformation/fargate.yaml`
+- **Usage instructions** *(1,490 / 4,000 chars max)*:
+  ```text
+  1. Pull the subscribed container image from AWS Marketplace ECR:
+     aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
+     docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0
+
+  2. Run Bedrock Guard (uses standard task/instance IAM credentials with bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream):
+     docker run -d --name bedrock-guard \
+       --read-only --cap-drop=ALL \
+       -p 8080:8080 \
+       -e BG_PRIMARY_REGION=eu-west-2 \
+       -e BG_FAILOVER_TARGETS="eu-west-2,eu:eu-central-1,eu:eu-west-1" \
+       -e BG_BUDGET_HOURLY_USD=25.00 \
+       -e BG_BUDGET_DAILY_USD=200.00 \
+       -e BG_AUTO_CACHE_MIN_CHARS=4096 \
+       709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0
+
+     (For multi-replica ECS Fargate + DynamoDB ledger deployment, launch deploy/cloudformation/fargate.yaml.)
+
+  3. Point existing SDKs or tools at port 8080 with zero code changes:
+     - AWS SDK / boto3:
+       export AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://127.0.0.1:8080
+       export AWS_MAX_ATTEMPTS=1
+     - Anthropic SDK / Claude Code:
+       export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+     - OpenAI SDK:
+       export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+
+  4. Inspect live health, spend, savings, and MCP tools:
+     curl -fsS http://127.0.0.1:8080/healthz
+     curl -fsS http://127.0.0.1:8080/status
+     curl -fsS http://127.0.0.1:8080/metrics
+  ```
+  *(Remember to replace `<SELLER_ALIAS>` with your actual AWS Marketplace seller alias before submitting!)*
+
+---
+
+### 3.4 Delivery Option 2 — `Helm chart` (Amazon EKS)
+
+- **Delivery method:** `Helm chart`
+- **Supported services:** `Amazon EKS`, `Amazon EKS Anywhere / Self-managed Kubernetes`
+- **Helm chart URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard:1.0.0`
+- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0`
+- **Delivery option title** *(40 / 72 chars max)*:
+  ```text
+  Bedrock Guard Helm Chart for Amazon EKS
+  ```
+- **Delivery option description** *(199 / 1,000 chars max)*:
+  ```text
+  Production Helm chart deploying Bedrock Guard on Amazon EKS with IRSA service account support, read-only root filesystem, dropped Linux capabilities, and configurable regional failover and USD caps.
+  ```
+- **Helm release name:** `bedrock-guard`
+- **Helm installation namespace:** `bedrock-guard`
+- **Kubernetes service account name:** `bedrock-guard`
+- **Override parameters:**
+  - `env.BG_PRIMARY_REGION` = `eu-west-2`
+  - `env.BG_BUDGET_HOURLY_USD` = `25.00`
+  - `env.BG_BUDGET_DAILY_USD` = `200.00`
+- **Usage instructions** *(780 / 4,000 chars max)*:
+  ```text
+  1. Authenticate Helm to AWS Marketplace ECR:
+     aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
+
+  2. Install the chart into your Amazon EKS cluster (associate an IAM Role for Service Accounts with bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream):
+     helm install bedrock-guard \
+       oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard \
+       --version 1.0.0 \
+       --namespace bedrock-guard --create-namespace \
+       --set env.BG_PRIMARY_REGION=eu-west-2 \
+       --set env.BG_BUDGET_HOURLY_USD=25.00 \
+       --set env.BG_BUDGET_DAILY_USD=200.00
+
+  3. Point in-cluster workloads at http://bedrock-guard.bedrock-guard.svc.cluster.local:8080.
+  ```
+
+---
+
+### 3.5 Procurement Configuration (`Step 3` Card — Free Offer)
+
+- **Pricing model:** `Free` (`$0.00` — no software charges; customers only pay AWS directly for their own underlying AWS infrastructure and Amazon Bedrock token usage)
+- **Legal terms (EULA):** `Standard Contract for AWS Marketplace (SCMP)`
+- **Refund policy** *(226 / 500 chars max)*:
+  ```text
+  Bedrock Guard is provided free of charge ($0.00) on AWS Marketplace with no software license fees billed. Standard AWS infrastructure and Amazon Bedrock usage charges are billed directly by AWS under your AWS Customer Agreement.
+  ```
+- **Offer availability:** `All countries`

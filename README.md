@@ -75,6 +75,7 @@ export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
 - **Helm / Amazon EKS Add-on:** [`deploy/helm/bedrock-guard`](deploy/helm/bedrock-guard)
 - **Terraform Module (AWS Marketplace ECR default):** [`deploy/terraform/main.tf`](deploy/terraform/main.tf)
 - **Multi-Team Gateway Config:** [`examples/config.yaml`](examples/config.yaml)
+- **AWS Marketplace Listing & ECR Release Runbook:** [`AWS_MARKETPLACE_DEPLOYMENT.md`](AWS_MARKETPLACE_DEPLOYMENT.md) (`./scripts/prepare-marketplace-release.sh`)
 
 ## Verification & Test Report
 
