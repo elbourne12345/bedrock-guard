@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """Opt-in Live AWS / Offline Self-Test Endpoint Verifier for bedrock-guard.
 
-Safety properties:
+Safety & correctness properties:
 - Never executes automatically in CI against AWS.
 - Strict CLI parser (`allow_abbrev=False`): rejects unknown or abbreviated flags before any network I/O.
-- Requires one explicit mode:
-  1. `--offline-self-test` ($0.00 in-process localhost mock simulation),
-  2. `--offline-against-stub-endpoint http://127.0.0.1:<port>` ($0.00 loopback verification requiring `/healthz` `upstreamMode == "stub"`), or
-  3. `--confirm-live-aws --endpoint <url>` (opt-in live AWS Bedrock verification).
-- Pre-flight budget fuse check: queries `/status` before sending inference traffic and aborts immediately
-  if `hourlyLimitUsd` is uncapped (`<= 0`) or exceeds `--max-allowed-hourly-budget-usd` (default `$0.50`).
-- Never logs credentials, authorization headers, or environment variables.
+- Rejects non-default `--scope` values until all wire protocols carry explicit scope selection, and asserts
+  `X-Bedrock-Guard-Scope: default` on every HTTP 200 inference response.
+- Rejects non-finite (`NaN`, `Inf`), boolean, string, zero, or negative budget limits on both CLI flags and `/status`.
+- Reports `backend=unknown` when `/status` omits `stateBackend` and refuses to pass `dynamodb` or `memory`
+  expectations without independent proof (live DynamoDB `GetItem` / paginated `Scan` for `dynamodb`).
+- Supports multi-replica load-balanced verification (`--expected-replicas N --replica-endpoints url1,url2,...`),
+  aggregating process-local Prometheus counters across all replicas, verifying traffic participation on every replica,
+  and auditing exact current-hour DynamoDB buckets, reservation headroom, paginated `op#` records, and TTLs.
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import datetime
 import json
+import math
 import re
 import struct
 import sys
@@ -31,6 +34,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 REGION_RE = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-[0-9]+$")
+HOUR_BUCKET_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}$")
+DAY_BUCKET_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+REJECTION_ESTIMATE_RE = re.compile(r"current \$([0-9]+\.[0-9]+) \+ estimated \$([0-9]+\.[0-9]+)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--offline-self-test",
         action="store_true",
-        help="Run the full verification pipeline against an in-process localhost mock server ($0.00, zero AWS/network access).",
+        help="Run the full verification & negative-safety regression suite against in-process localhost mocks ($0.00, zero AWS access).",
     )
     mode.add_argument(
         "--offline-against-stub-endpoint",
@@ -57,15 +63,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit acknowledgement that live Bedrock calls against --endpoint will incur small AWS token charges.",
     )
     p.add_argument("--endpoint", type=str, default="", help="Target bedrock-guard base URL (e.g. http://internal-alb:8080).")
+    p.add_argument(
+        "--expected-replicas",
+        type=int,
+        default=1,
+        help="Expected number of backing proxy replicas (when > 1, --replica-endpoints must list each replica URL).",
+    )
+    p.add_argument(
+        "--replica-endpoints",
+        type=str,
+        default="",
+        help="Comma-separated direct replica base URLs (e.g. http://10.0.1.10:8080,http://10.0.2.20:8080) for multi-replica counter aggregation and participation checks.",
+    )
     p.add_argument("--region", type=str, default="eu-west-2", help="Primary AWS region for SigV4 signing and DynamoDB audit.")
     p.add_argument(
         "--expect-backend",
         choices=("memory", "dynamodb"),
         default="dynamodb",
-        help="Expected stateBackend reported by /status (or verified via DynamoDB table audit on v1.0.0).",
+        help="Expected stateBackend reported by /status (or independently verified via --dynamodb-table).",
     )
-    p.add_argument("--dynamodb-table", type=str, default="", help="Optional DynamoDB ledger table name to audit directly via boto3.")
-    p.add_argument("--scope", type=str, default="default", help="Budget scope name to inspect in /status.")
+    p.add_argument("--dynamodb-table", type=str, default="", help="DynamoDB ledger table name to audit directly via boto3.")
+    p.add_argument(
+        "--scope",
+        type=str,
+        default="default",
+        help="Budget scope to verify (must be 'default' because unsigned/SigV4 requests route to the default scope).",
+    )
     p.add_argument("--model", type=str, default="eu.amazon.nova-lite-v1:0", help="Low-cost model ID for functional & loop checks.")
     p.add_argument(
         "--cache-model",
@@ -77,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-allowed-hourly-budget-usd",
         type=float,
         default=0.50,
-        help="Hard pre-flight safety ceiling: abort before sending inference if target scope hourlyLimitUsd exceeds this value.",
+        help="Hard pre-flight safety ceiling in (0.0, 5.0]: abort before sending inference if target scope hourlyLimitUsd exceeds this value.",
     )
     p.add_argument("--verify-prompt-cache", action="store_true", help="Verify auto-injected cachePoint write -> read hit.")
     p.add_argument("--trip-budget-cap", action="store_true", help="Exhaust the small configured hourly cap and verify 429 fail-closed behavior.")
@@ -97,8 +120,47 @@ def validate_endpoint_url(raw: str, require_loopback: bool = False) -> str:
     if parsed.query or parsed.fragment:
         raise ValueError("endpoint must not include query parameters or fragments")
     if require_loopback and parsed.hostname != "127.0.0.1":
-        raise ValueError("--offline-against-stub-endpoint only permits http://127.0.0.1:<port>")
+        raise ValueError("offline stub mode only permits http://127.0.0.1:<port> URLs")
     return raw.rstrip("/")
+
+
+def parse_replica_endpoints(raw: str, expected_replicas: int, primary_endpoint: str, require_loopback: bool) -> List[str]:
+    if expected_replicas < 1:
+        raise ValueError("--expected-replicas must be >= 1")
+    if not raw.strip():
+        if expected_replicas > 1:
+            raise ValueError(
+                f"--expected-replicas={expected_replicas} requires --replica-endpoints with {expected_replicas} distinct replica URLs"
+            )
+        return [primary_endpoint]
+    parts = [item.strip() for item in raw.split(",") if item.strip()]
+    if len(parts) != expected_replicas:
+        raise ValueError(f"expected {expected_replicas} URLs in --replica-endpoints, got {len(parts)}")
+    validated = [validate_endpoint_url(p, require_loopback=require_loopback) for p in parts]
+    if len(set(validated)) != len(validated):
+        raise ValueError("--replica-endpoints must contain distinct replica URLs")
+    return validated
+
+
+def parse_strict_json_usd(value: Any, field_name: str, require_positive: bool) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AssertionError(f"SAFETY ABORT: /status {field_name} must be a JSON number, got {type(value).__name__}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise AssertionError(f"SAFETY ABORT: /status {field_name} must be finite, got {value!r}")
+    if require_positive and not (num > 0.0):
+        raise AssertionError(f"SAFETY ABORT: /status {field_name} must be > 0, got {num}")
+    if not require_positive and num < 0.0:
+        raise AssertionError(f"SAFETY ABORT: /status {field_name} must be >= 0, got {num}")
+    return num
+
+
+def assert_effective_scope(headers: Dict[str, str], expected_scope: str, context_label: str) -> None:
+    got = headers.get("x-bedrock-guard-scope")
+    if got != expected_scope:
+        raise AssertionError(
+            f"SAFETY ABORT: {context_label} routed to scope {got!r} instead of verified scope {expected_scope!r}"
+        )
 
 
 def http_request(
@@ -180,9 +242,11 @@ def decode_eventstream_frames(raw: bytes) -> List[Tuple[Dict[str, str], bytes]]:
 
 
 def find_scope_budget(status_doc: Dict[str, Any], scope: str) -> Dict[str, Any]:
-    budgets = status_doc.get("budgets") or []
+    budgets = status_doc.get("budgets")
+    if not isinstance(budgets, list):
+        raise AssertionError("SAFETY ABORT: /status budgets field is missing or not a list")
     for b in budgets:
-        if b.get("scope") == scope:
+        if isinstance(b, dict) and b.get("scope") == scope:
             return b
     raise AssertionError(f"scope {scope!r} not found in /status budgets")
 
@@ -193,11 +257,27 @@ def extract_metric_value(metrics_text: str, metric_prefix: str) -> float:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith(metric_prefix):
+        if line == metric_prefix or line.startswith(metric_prefix + " ") or line.startswith(metric_prefix + "{"):
             parts = line.split()
             if len(parts) >= 2:
-                total += float(parts[-1])
+                val = float(parts[-1])
+                if not math.isfinite(val):
+                    raise AssertionError(f"non-finite metric value in /metrics: {line!r}")
+                total += val
     return total
+
+
+def scrape_cluster_metric(targets: List[str], metric_prefix: str) -> Tuple[float, Dict[str, float]]:
+    per_target: Dict[str, float] = {}
+    total = 0.0
+    for t_url in targets:
+        code, _, raw = http_request("GET", f"{t_url}/metrics")
+        if code != 200:
+            raise AssertionError(f"/metrics on {t_url} returned HTTP {code}")
+        v = extract_metric_value(raw.decode("utf-8"), metric_prefix)
+        per_target[t_url] = v
+        total += v
+    return total, per_target
 
 
 def build_large_cacheable_system_prompt() -> str:
@@ -210,8 +290,174 @@ def build_large_cacheable_system_prompt() -> str:
     return section * 36  # > 9,000 chars (~1,600+ tokens, well above 4,096 chars and 1,024 tokens)
 
 
+def validate_target_preflight(
+    target_url: str,
+    scope: str,
+    expect_backend: str,
+    max_hourly_usd: float,
+    require_stub_mode: bool,
+    has_independent_ddb_audit: bool,
+) -> Tuple[str, float, str, str]:
+    code, _, health_raw = http_request("GET", f"{target_url}/healthz")
+    if code != 200:
+        raise AssertionError(f"/healthz on {target_url} returned HTTP {code}")
+    health_doc = json.loads(health_raw.decode("utf-8"))
+    if require_stub_mode and health_doc.get("upstreamMode") != "stub":
+        raise AssertionError(
+            f"SAFETY ABORT: offline stub mode requires upstreamMode='stub' on {target_url}, got {health_doc.get('upstreamMode')!r}"
+        )
+
+    code, _, status_raw = http_request("GET", f"{target_url}/status")
+    if code != 200:
+        raise AssertionError(f"/status on {target_url} returned HTTP {code}")
+    status_doc = json.loads(status_raw.decode("utf-8"))
+
+    raw_backend = status_doc.get("stateBackend")
+    if raw_backend is None:
+        reported_backend = "unknown"
+        if expect_backend == "dynamodb" and not has_independent_ddb_audit:
+            raise AssertionError(
+                "SAFETY ABORT: /status omitted stateBackend and no --dynamodb-table audit is active; refusing to report dynamodb PASS without evidence"
+            )
+        if expect_backend == "memory":
+            raise AssertionError(
+                "SAFETY ABORT: /status omitted stateBackend; cannot verify memory backend without /status stateBackend"
+            )
+    else:
+        if not isinstance(raw_backend, str) or raw_backend != expect_backend:
+            raise AssertionError(f"/status on {target_url} reported stateBackend={raw_backend!r}, expected {expect_backend!r}")
+        reported_backend = raw_backend
+
+    b_doc = find_scope_budget(status_doc, scope)
+    if b_doc.get("syncError"):
+        raise AssertionError(f"/status on {target_url} reported non-empty syncError on scope {scope!r}: {b_doc.get('syncError')}")
+
+    hourly_limit = parse_strict_json_usd(b_doc.get("hourlyLimitUsd"), "hourlyLimitUsd", require_positive=True)
+    if not (hourly_limit <= max_hourly_usd):
+        raise AssertionError(
+            f"SAFETY ABORT: scope {scope!r} hourlyLimitUsd=${hourly_limit:.4f} on {target_url} exceeds --max-allowed-hourly-budget-usd=${max_hourly_usd:.4f}"
+        )
+    if "dailyLimitUsd" in b_doc and b_doc["dailyLimitUsd"] is not None:
+        parse_strict_json_usd(b_doc["dailyLimitUsd"], "dailyLimitUsd", require_positive=False)
+    parse_strict_json_usd(b_doc.get("hourlySpentUsd", 0.0), "hourlySpentUsd", require_positive=False)
+
+    hour_bucket = str(b_doc.get("hourBucket") or "")
+    day_bucket = str(b_doc.get("dayBucket") or "")
+    if hour_bucket and not HOUR_BUCKET_RE.match(hour_bucket):
+        raise AssertionError(f"invalid hourBucket format {hour_bucket!r} on {target_url}")
+    if day_bucket and not DAY_BUCKET_RE.match(day_bucket):
+        raise AssertionError(f"invalid dayBucket format {day_bucket!r} on {target_url}")
+
+    code, _, metrics_raw = http_request("GET", f"{target_url}/metrics")
+    if code != 200 or b"bedrock_guard_requests_total" not in metrics_raw:
+        raise AssertionError(f"/metrics on {target_url} failed or missing bedrock_guard_requests_total")
+
+    return reported_backend, hourly_limit, hour_bucket, day_bucket
+
+
+def audit_dynamodb_ledger(
+    ddb_client: Any,
+    table_name: str,
+    scope: str,
+    expected_hour_buckets: set[str],
+    expected_day_buckets: set[str],
+    hourly_limit_micros: int,
+    rejected_probe_reserve_micros: int,
+    expect_cap_tripped: bool,
+) -> None:
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_unix = int(now_utc.timestamp())
+    candidate_hours = set(expected_hour_buckets) | {now_utc.strftime("%Y-%m-%dT%H")}
+    candidate_days = set(expected_day_buckets) | {now_utc.strftime("%Y-%m-%d")}
+
+    matched_hour_item: Optional[Dict[str, Any]] = None
+    matched_hour_pk = ""
+    for hb in sorted(candidate_hours, reverse=True):
+        if not hb:
+            continue
+        pk = f"{scope}|h|{hb}"
+        resp = ddb_client.get_item(TableName=table_name, Key={"pk": {"S": pk}}, ConsistentRead=True)
+        if "Item" in resp:
+            matched_hour_item = resp["Item"]
+            matched_hour_pk = pk
+            break
+    if matched_hour_item is None:
+        raise AssertionError(f"DynamoDB GetItem found no current hourly bucket item among {sorted(candidate_hours)} in {table_name}")
+
+    spent_micros = int(matched_hour_item.get("spent_micros", {}).get("N", "-1"))
+    rev = int(matched_hour_item.get("rev", {}).get("N", "0"))
+    ttl = int(matched_hour_item.get("ttl", {}).get("N", "0"))
+    epoch = matched_hour_item.get("epoch", {}).get("S", "")
+
+    if spent_micros <= 0:
+        raise AssertionError(f"Expected positive spent_micros on {matched_hour_pk}, got {spent_micros}")
+    if rev < 2:
+        raise AssertionError(f"Expected rev >= 2 (reserve + settle) on {matched_hour_pk}, got {rev}")
+    if not epoch:
+        raise AssertionError(f"Missing epoch attribute on {matched_hour_pk}")
+    if not (now_unix < ttl <= now_unix + 9 * 86400):
+        raise AssertionError(f"Hourly bucket {matched_hour_pk} has invalid TTL {ttl} (now={now_unix})")
+
+    if expect_cap_tripped:
+        # Settled spend can legitimately stop below hourly_limit_micros when remaining headroom is smaller than
+        # the next request's pre-flight reservation: spent_micros + rejected_probe_reserve_micros > hourly_limit_micros.
+        if rejected_probe_reserve_micros <= 0:
+            raise AssertionError("Missing rejected probe reservation estimate for DynamoDB headroom check")
+        if spent_micros + rejected_probe_reserve_micros <= hourly_limit_micros:
+            raise AssertionError(
+                f"DynamoDB headroom mismatch on {matched_hour_pk}: spent_micros={spent_micros} + reserve={rejected_probe_reserve_micros} "
+                f"<= limit={hourly_limit_micros}"
+            )
+        if spent_micros > hourly_limit_micros:
+            raise AssertionError(
+                f"DynamoDB hourly cap breached on {matched_hour_pk}: spent_micros={spent_micros} > limit={hourly_limit_micros}"
+            )
+
+    # Verify current daily bucket also exists with valid TTL
+    matched_day = False
+    for db in sorted(candidate_days, reverse=True):
+        if not db:
+            continue
+        dpk = f"{scope}|d|{db}"
+        dresp = ddb_client.get_item(TableName=table_name, Key={"pk": {"S": dpk}}, ConsistentRead=True)
+        if "Item" in dresp:
+            d_ttl = int(dresp["Item"].get("ttl", {}).get("N", "0"))
+            if not (now_unix < d_ttl <= now_unix + 10 * 86400):
+                raise AssertionError(f"Daily bucket {dpk} has invalid TTL {d_ttl} (now={now_unix})")
+            matched_day = True
+            break
+    if not matched_day:
+        raise AssertionError(f"DynamoDB GetItem found no current daily bucket item among {sorted(candidate_days)} in {table_name}")
+
+    # Paginated Scan across the entire table for op#<id> operation deduplication records & 48h TTLs
+    op_count = 0
+    scan_kwargs: Dict[str, Any] = {
+        "TableName": table_name,
+        "FilterExpression": "begins_with(pk, :op_prefix)",
+        "ExpressionAttributeValues": {":op_prefix": {"S": "op#"}},
+    }
+    while True:
+        page = ddb_client.scan(**scan_kwargs)
+        for item in page.get("Items", []):
+            op_pk = item.get("pk", {}).get("S", "")
+            op_ttl = int(item.get("ttl", {}).get("N", "0"))
+            # StrictOpRetention is 48h; allow up to 49h for clock skew and ensure strictly future
+            if not (now_unix < op_ttl <= now_unix + 49 * 3600):
+                raise AssertionError(f"Operation record {op_pk} has invalid TTL {op_ttl} (now={now_unix})")
+            op_count += 1
+        last_key = page.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        scan_kwargs["ExclusiveStartKey"] = last_key
+
+    if op_count < 2:
+        raise AssertionError(f"Expected >= 2 valid op# deduplication rows across paginated scan of {table_name}, found {op_count}")
+
+
 def run_verification(
     endpoint: str,
+    replica_targets: List[str],
+    expected_replicas: int,
     region: str,
     expect_backend: str,
     scope: str,
@@ -223,41 +469,39 @@ def run_verification(
     dynamodb_table: str,
     use_boto3: bool,
     require_stub_mode: bool = False,
+    ddb_client_override: Any = None,
 ) -> None:
-    # 1. Control plane & safety budget fuse pre-flight check
-    code, _, health_raw = http_request("GET", f"{endpoint}/healthz")
-    if code != 200:
-        raise AssertionError(f"/healthz returned HTTP {code}")
-    health_doc = json.loads(health_raw.decode("utf-8"))
-    if require_stub_mode and health_doc.get("upstreamMode") != "stub":
+    # 0. Strict scope & finite ceiling check BEFORE any inference request
+    if scope != "default":
         raise AssertionError(
-            f"SAFETY ABORT: --offline-against-stub-endpoint requires upstreamMode='stub', got {health_doc.get('upstreamMode')!r}"
+            f"SAFETY ABORT: non-default --scope {scope!r} is not supported because unsigned/SigV4 requests route to 'default'"
         )
+    if isinstance(max_hourly_usd, bool) or not math.isfinite(max_hourly_usd) or not (0.0 < max_hourly_usd <= 5.0):
+        raise AssertionError(f"SAFETY ABORT: --max-allowed-hourly-budget-usd must be finite in (0.0, 5.0], got {max_hourly_usd!r}")
 
-    code, _, status_raw = http_request("GET", f"{endpoint}/status")
-    if code != 200:
-        raise AssertionError(f"/status returned HTTP {code}")
-    status_doc = json.loads(status_raw.decode("utf-8"))
-    actual_backend = status_doc.get("stateBackend")
-    if actual_backend is not None and actual_backend != expect_backend:
-        raise AssertionError(f"/status stateBackend={actual_backend!r}, expected {expect_backend!r}")
+    has_ddb_audit = bool(dynamodb_table) and (use_boto3 or ddb_client_override is not None)
 
-    b_doc = find_scope_budget(status_doc, scope)
-    if b_doc.get("syncError"):
-        raise AssertionError(f"/status reported non-empty syncError on scope {scope!r}: {b_doc.get('syncError')}")
-    hourly_limit = float(b_doc.get("hourlyLimitUsd") or 0.0)
-    if hourly_limit <= 0.0:
-        raise AssertionError(
-            f"SAFETY ABORT: scope {scope!r} has uncapped hourlyLimitUsd={hourly_limit}; configure a small positive cap before live testing"
+    # 1. Control plane & safety budget fuse pre-flight check across primary endpoint + all replica endpoints
+    check_urls = list(dict.fromkeys([endpoint] + replica_targets))
+    observed_hours: set[str] = set()
+    observed_days: set[str] = set()
+    reported_backend = "unknown"
+    hourly_limit = 0.0
+    for u in check_urls:
+        rep_b, h_lim, hb, db = validate_target_preflight(
+            target_url=u,
+            scope=scope,
+            expect_backend=expect_backend,
+            max_hourly_usd=max_hourly_usd,
+            require_stub_mode=require_stub_mode,
+            has_independent_ddb_audit=has_ddb_audit,
         )
-    if hourly_limit > max_hourly_usd:
-        raise AssertionError(
-            f"SAFETY ABORT: scope {scope!r} hourlyLimitUsd=${hourly_limit:.2f} exceeds --max-allowed-hourly-budget-usd=${max_hourly_usd:.2f}"
-        )
-
-    code, _, metrics_raw = http_request("GET", f"{endpoint}/metrics")
-    if code != 200 or b"bedrock_guard_requests_total" not in metrics_raw:
-        raise AssertionError("/metrics failed or missing bedrock_guard_requests_total")
+        reported_backend = rep_b
+        hourly_limit = h_lim
+        if hb:
+            observed_hours.add(hb)
+        if db:
+            observed_days.add(db)
 
     mcp_req = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_budget_status", "arguments": {}}}
@@ -268,8 +512,11 @@ def run_verification(
     mcp_doc = json.loads(mcp_raw.decode("utf-8"))
     if mcp_doc.get("jsonrpc") != "2.0" or "result" not in mcp_doc:
         raise AssertionError("invalid /mcp JSON-RPC response")
+
+    _, reqs_before_per_replica = scrape_cluster_metric(replica_targets, "bedrock_guard_requests_total")
     print(
-        f"[PASS] 1/7 Control plane & safety fuse verified (backend={actual_backend or expect_backend}, hourlyLimitUsd=${hourly_limit:.2f})"
+        f"[PASS] 1/7 Control plane & safety fuse verified across {len(replica_targets)} replica(s) "
+        f"(backend={reported_backend}, hourlyLimitUsd=${hourly_limit:.2f})"
     )
 
     # 2. Native Bedrock Converse, binary ConverseStream & 2-turn toolUse -> toolResult
@@ -288,6 +535,8 @@ def run_verification(
             messages=[{"role": "user", "content": [{"text": "Reply with the exact word READY."}]}],
             inferenceConfig={"maxTokens": 32, "temperature": 0.0},
         )
+        resp_hdrs = {k.lower(): v for k, v in (resp.get("ResponseMetadata", {}).get("HTTPHeaders") or {}).items()}
+        assert_effective_scope(resp_hdrs, scope, "boto3 converse()")
         if resp.get("usage", {}).get("inputTokens", 0) <= 0:
             raise AssertionError("boto3 converse() reported zero inputTokens")
 
@@ -296,6 +545,8 @@ def run_verification(
             messages=[{"role": "user", "content": [{"text": "Count 1 2."}]}],
             inferenceConfig={"maxTokens": 32},
         )
+        s_hdrs = {k.lower(): v for k, v in (s_resp.get("ResponseMetadata", {}).get("HTTPHeaders") or {}).items()}
+        assert_effective_scope(s_hdrs, scope, "boto3 converse_stream()")
         chunks = 0
         stream_tokens = 0
         for ev in s_resp.get("stream", []):
@@ -349,18 +600,23 @@ def run_verification(
         conv_body = json.dumps(
             {"messages": [{"role": "user", "content": [{"text": "ping"}]}], "inferenceConfig": {"maxTokens": 32}}
         ).encode("utf-8")
-        code, _, raw = http_request("POST", f"{endpoint}/model/{enc_model}/converse", body=conv_body, headers={"Content-Type": "application/json"})
+        code, c_hdrs, raw = http_request(
+            "POST", f"{endpoint}/model/{enc_model}/converse", body=conv_body, headers={"Content-Type": "application/json"}
+        )
         if code != 200 or json.loads(raw.decode("utf-8")).get("usage", {}).get("inputTokens", 0) <= 0:
             raise AssertionError(f"Converse HTTP check failed ({code})")
+        assert_effective_scope(c_hdrs, scope, "POST /model/.../converse")
+
         code, hdrs, raw_es = http_request(
             "POST", f"{endpoint}/model/{enc_model}/converse-stream", body=conv_body, headers={"Content-Type": "application/json"}
         )
         if code != 200 or "application/vnd.amazon.eventstream" not in hdrs.get("content-type", ""):
             raise AssertionError("ConverseStream missing eventstream content-type")
+        assert_effective_scope(hdrs, scope, "POST /model/.../converse-stream")
         frames = decode_eventstream_frames(raw_es)
         if not any(h.get(":event-type") == "metadata" for h, _ in frames):
             raise AssertionError("ConverseStream missing terminal metadata frame")
-    print("[PASS] 2/7 Native Bedrock Converse, binary ConverseStream & tool round-trip verified")
+    print("[PASS] 2/7 Native Bedrock Converse, binary ConverseStream & effective scope verified")
 
     # 3. Anthropic / Claude Code (/v1/messages SSE)
     anth_body = json.dumps(
@@ -374,6 +630,7 @@ def run_verification(
     code, hdrs, anth_sse = http_request("POST", f"{endpoint}/v1/messages", body=anth_body, headers={"Content-Type": "application/json"})
     if code != 200 or "text/event-stream" not in hdrs.get("content-type", ""):
         raise AssertionError(f"Anthropic /v1/messages SSE failed ({code})")
+    assert_effective_scope(hdrs, scope, "POST /v1/messages")
     anth_text = anth_sse.decode("utf-8")
     for required_ev in ("event: message_start", "event: content_block_delta", "event: message_stop"):
         if required_ev not in anth_text:
@@ -395,12 +652,16 @@ def run_verification(
     code, hdrs, oai_sse = http_request("POST", f"{endpoint}/v1/chat/completions", body=oai_body, headers={"Content-Type": "application/json"})
     if code != 200 or "text/event-stream" not in hdrs.get("content-type", ""):
         raise AssertionError(f"OpenAI /v1/chat/completions SSE failed ({code})")
+    assert_effective_scope(hdrs, scope, "POST /v1/chat/completions")
     if "data: [DONE]" not in oai_sse.decode("utf-8"):
         raise AssertionError("OpenAI SSE stream missing data: [DONE]")
     print("[PASS] 4/7 OpenAI (/v1/models & /v1/chat/completions SSE) verified")
 
-    # 5. Automatic cachePoint prompt-cache injection
+    # 5. Automatic cachePoint prompt-cache injection (aggregated across all replicas)
     if verify_cache:
+        inj_before, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_cache_points_injected_total")
+        saved_before, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_cache_saved_usd_total")
+
         sys_prompt = build_large_cacheable_system_prompt()
         cache_payload = json.dumps(
             {
@@ -413,32 +674,35 @@ def run_verification(
         c1, h1, _ = http_request("POST", f"{endpoint}/v1/messages", body=cache_payload, headers={"Content-Type": "application/json"})
         if c1 != 200:
             raise AssertionError(f"Prompt-cache Call 1 returned HTTP {c1}")
+        assert_effective_scope(h1, scope, "Prompt-cache Call 1")
         if h1.get("x-bedrock-guard-cache-injected") != "1":
             raise AssertionError("Expected X-Bedrock-Guard-Cache-Injected: 1 header on large system prompt")
         time.sleep(0.2)
-        c2, _, r2 = http_request("POST", f"{endpoint}/v1/messages", body=cache_payload, headers={"Content-Type": "application/json"})
+        c2, h2, r2 = http_request("POST", f"{endpoint}/v1/messages", body=cache_payload, headers={"Content-Type": "application/json"})
         if c2 != 200:
             raise AssertionError(f"Prompt-cache Call 2 returned HTTP {c2}")
-        _, _, m_after = http_request("GET", f"{endpoint}/metrics")
-        m_text = m_after.decode("utf-8")
-        if extract_metric_value(m_text, "bedrock_guard_cache_points_injected_total") < 2:
-            raise AssertionError("Expected bedrock_guard_cache_points_injected_total >= 2")
+        assert_effective_scope(h2, scope, "Prompt-cache Call 2")
+
+        inj_after, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_cache_points_injected_total")
+        if inj_after - inj_before < 2:
+            raise AssertionError(f"Expected cluster-wide cache_points_injected delta >= 2, got {inj_after - inj_before}")
+
         if not require_stub_mode:
             u2 = json.loads(r2.decode("utf-8")).get("usage", {})
             cache_read = int(u2.get("cache_read_input_tokens") or 0)
             if cache_read <= 0:
                 raise AssertionError(f"Expected cache_read_input_tokens > 0 on Call 2, got usage={u2}")
-            if extract_metric_value(m_text, "bedrock_guard_cache_saved_usd_total") <= 0:
-                raise AssertionError("Expected bedrock_guard_cache_saved_usd_total > 0 after cache read hit")
+            saved_after, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_cache_saved_usd_total")
+            if saved_after - saved_before <= 0.0:
+                raise AssertionError("Expected cluster-wide bedrock_guard_cache_saved_usd_total to increase after cache read hit")
             print(f"[PASS] 5/7 Automatic cachePoint injection & upstream cache read hit verified (cache_read_input_tokens={cache_read})")
         else:
-            print("[PASS] 5/7 Automatic cachePoint injection header & Prometheus counter verified (stub upstream)")
+            print("[PASS] 5/7 Automatic cachePoint injection header & cluster-wide counter verified (stub upstream)")
     else:
         print("[SKIP] 5/7 Prompt-cache verification (--verify-prompt-cache not requested)")
 
-    # 6. Pre-flight stuck-agent loop breaker ($0.00 spend impact + sibling session isolation)
-    _, _, m_before_loop = http_request("GET", f"{endpoint}/metrics")
-    loop_trips_before = extract_metric_value(m_before_loop.decode("utf-8"), "bedrock_guard_loop_trips_total")
+    # 6. Pre-flight stuck-agent loop breaker ($0.00 spend impact + cluster-wide counter aggregation)
+    loop_trips_before, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_loop_trips_total")
 
     loop_msgs: List[Dict[str, Any]] = [{"role": "user", "content": "Check status repeatedly."}]
     for idx in range(4):
@@ -474,13 +738,12 @@ def run_verification(
             f"Expected HTTP 429 with X-Bedrock-Guard-Block-Reason=loop_breaker, got {l_code} ({l_hdrs.get('x-bedrock-guard-block-reason')})"
         )
 
-    _, _, m_after_loop = http_request("GET", f"{endpoint}/metrics")
-    loop_trips_after = extract_metric_value(m_after_loop.decode("utf-8"), "bedrock_guard_loop_trips_total")
-    if loop_trips_after <= loop_trips_before:
-        raise AssertionError("bedrock_guard_loop_trips_total did not increment on stuck tool loop")
+    loop_trips_after, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_loop_trips_total")
+    if loop_trips_after - loop_trips_before < 1:
+        raise AssertionError("Cluster-wide bedrock_guard_loop_trips_total did not increment on stuck tool loop")
 
     sib_body = json.dumps({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "Ping."}]}).encode("utf-8")
-    sib_code, _, _ = http_request(
+    sib_code, sib_hdrs, _ = http_request(
         "POST",
         f"{endpoint}/v1/messages",
         body=sib_body,
@@ -488,11 +751,13 @@ def run_verification(
     )
     if sib_code != 200:
         raise AssertionError(f"Healthy sibling session was unexpectedly blocked ({sib_code})")
+    assert_effective_scope(sib_hdrs, scope, "Healthy sibling session")
     print("[PASS] 6/7 Stuck-agent loop breaker halted runaway thread (429) while healthy sibling succeeded (200)")
 
-    # 7. Multi-replica USD budget cap trip & optional DynamoDB table audit
+    # 7. Multi-replica USD budget cap trip, replica participation & DynamoDB audit
+    rejected_probe_reserve_micros = 0
     if trip_cap:
-        # Use a higher-rate model when in stub mode so a few requests cleanly trip a $0.01-$0.05 cap.
+        rej_before, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_budget_rejections_total")
         burst_model = "anthropic.claude-opus-4-1-20250805-v1:0" if require_stub_mode else (cache_model if verify_cache else model)
         burst_prompt = "Provide a concise 120-word explanation of two-phase distributed budget reservations." * (8 if require_stub_mode else 1)
         burst_body = json.dumps(
@@ -519,45 +784,127 @@ def run_verification(
         if not saw_429:
             raise AssertionError("Budget cap did not trip HTTP 429 (budget_exceeded) within bounded request waves")
 
-        # Confirm subsequent calls with the same reservation size fail closed
-        post_code, post_hdrs, _ = http_request(
-            "POST",
-            f"{endpoint}/v1/chat/completions",
-            body=json.dumps({"model": burst_model, "max_tokens": 512, "messages": [{"role": "user", "content": burst_prompt}]}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        if post_code != 429 or post_hdrs.get("x-bedrock-guard-block-reason") != "budget_exceeded":
-            raise AssertionError(f"Expected post-cap OpenAI call to fail closed with 429 budget_exceeded, got {post_code}")
+        # Confirm post-cap rejection on primary endpoint AND directly on every individual replica endpoint!
+        probe_payload = json.dumps(
+            {"model": burst_model, "max_tokens": 512, "messages": [{"role": "user", "content": burst_prompt}]}
+        ).encode("utf-8")
+        for check_target in list(dict.fromkeys([endpoint] + replica_targets)):
+            post_code, post_hdrs, post_err_raw = http_request(
+                "POST",
+                f"{check_target}/v1/chat/completions",
+                body=probe_payload,
+                headers={"Content-Type": "application/json"},
+            )
+            if post_code != 429 or post_hdrs.get("x-bedrock-guard-block-reason") != "budget_exceeded":
+                raise AssertionError(
+                    f"Expected post-cap call on {check_target} to fail closed with 429 budget_exceeded, got {post_code}"
+                )
+            m_est = REJECTION_ESTIMATE_RE.search(post_err_raw.decode("utf-8", errors="replace"))
+            if m_est:
+                rejected_probe_reserve_micros = max(
+                    rejected_probe_reserve_micros,
+                    int(round(float(m_est.group(2)) * 1_000_000)),
+                )
 
-        _, _, m_post_cap = http_request("GET", f"{endpoint}/metrics")
-        if extract_metric_value(m_post_cap.decode("utf-8"), "bedrock_guard_budget_rejections_total") <= 0:
-            raise AssertionError("Expected bedrock_guard_budget_rejections_total > 0 after budget cap trip")
+        rej_after, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_budget_rejections_total")
+        if rej_after - rej_before < 1:
+            raise AssertionError("Expected cluster-wide bedrock_guard_budget_rejections_total to increment after cap trip")
 
-        if dynamodb_table and use_boto3:
+    # Verify every replica participated in serving requests during the run
+    _, reqs_after_per_replica = scrape_cluster_metric(replica_targets, "bedrock_guard_requests_total")
+    for r_url in replica_targets:
+        delta_reqs = reqs_after_per_replica[r_url] - reqs_before_per_replica[r_url]
+        if delta_reqs <= 0:
+            raise AssertionError(
+                f"Replica {r_url} served 0 requests during verification (expected all {expected_replicas} replicas to participate)"
+            )
+
+    # Refresh /status buckets after traffic in case a UTC hour boundary rolled during execution
+    _, _, post_status_raw = http_request("GET", f"{endpoint}/status")
+    post_b = find_scope_budget(json.loads(post_status_raw.decode("utf-8")), scope)
+    if post_b.get("hourBucket"):
+        observed_hours.add(str(post_b["hourBucket"]))
+    if post_b.get("dayBucket"):
+        observed_days.add(str(post_b["dayBucket"]))
+
+    if has_ddb_audit:
+        ddb = ddb_client_override
+        if ddb is None:
             import boto3  # type: ignore
 
             ddb = boto3.client("dynamodb", region_name=region)
-            scan_resp = ddb.scan(TableName=dynamodb_table, Limit=100)
-            items = scan_resp.get("Items", [])
-            hourly_prefix = f"{scope}|h|"
-            hourly_rows = [it for it in items if it.get("pk", {}).get("S", "").startswith(hourly_prefix)]
-            op_rows = [it for it in items if it.get("pk", {}).get("S", "").startswith("op#")]
-            if not hourly_rows:
-                raise AssertionError(f"No {hourly_prefix}* bucket item found in DynamoDB table {dynamodb_table}")
-            spent_micros = int(hourly_rows[0].get("spent_micros", {}).get("N", "0"))
-            rev = int(hourly_rows[0].get("rev", {}).get("N", "0"))
-            if spent_micros <= 0 or rev < 1 or not op_rows:
-                raise AssertionError(
-                    f"Unexpected DynamoDB ledger state: spent_micros={spent_micros}, rev={rev}, op_rows={len(op_rows)}"
-                )
-        print("[PASS] 7/7 Shared USD budget circuit breaker tripped 429 and failed closed across protocols")
+        audit_dynamodb_ledger(
+            ddb_client=ddb,
+            table_name=dynamodb_table,
+            scope=scope,
+            expected_hour_buckets=observed_hours,
+            expected_day_buckets=observed_days,
+            hourly_limit_micros=int(round(hourly_limit * 1_000_000)),
+            rejected_probe_reserve_micros=max(1, rejected_probe_reserve_micros),
+            expect_cap_tripped=trip_cap,
+        )
+
+    if trip_cap:
+        ddb_note = f", DynamoDB table {dynamodb_table} audited" if has_ddb_audit else ""
+        print(
+            f"[PASS] 7/7 Shared USD budget circuit breaker tripped 429 across all {len(replica_targets)} replica(s){ddb_note}"
+        )
     else:
-        print("[SKIP] 7/7 Budget-cap exhaustion (--trip-budget-cap not requested)")
+        ddb_note = f" (DynamoDB table {dynamodb_table} independently verified)" if has_ddb_audit else ""
+        print(f"[SKIP] 7/7 Budget-cap exhaustion (--trip-budget-cap not requested){ddb_note}")
+
+
+class _InMemoryDynamoMock:
+    """Deterministic in-memory mock of boto3 DynamoDB GetItem + paginated Scan for offline self-tests."""
+
+    def __init__(self, hour_bucket: str, day_bucket: str, spent_micros: int, rev: int) -> None:
+        now = int(time.time())
+        self.items: Dict[str, Dict[str, Any]] = {
+            f"default|h|{hour_bucket}": {
+                "pk": {"S": f"default|h|{hour_bucket}"},
+                "spent_micros": {"N": str(spent_micros)},
+                "rev": {"N": str(rev)},
+                "epoch": {"S": "ep1"},
+                "ttl": {"N": str(now + 172800)},
+            },
+            f"default|d|{day_bucket}": {
+                "pk": {"S": f"default|d|{day_bucket}"},
+                "spent_micros": {"N": str(spent_micros)},
+                "rev": {"N": str(rev)},
+                "epoch": {"S": "ep1"},
+                "ttl": {"N": str(now + 259200)},
+            },
+        }
+        # Populate 5 op# rows across multiple 2-item pages to exercise pagination + TTL validation
+        for i in range(5):
+            op_pk = f"op#selftest-{i}"
+            self.items[op_pk] = {"pk": {"S": op_pk}, "ttl": {"N": str(now + 48 * 3600 - i * 10)}}
+
+    def get_item(self, TableName: str, Key: Dict[str, Any], ConsistentRead: bool = False) -> Dict[str, Any]:
+        pk = Key["pk"]["S"]
+        if pk in self.items:
+            return {"Item": self.items[pk]}
+        return {}
+
+    def scan(self, **kwargs: Any) -> Dict[str, Any]:
+        keys = sorted(self.items.keys())
+        start_idx = 0
+        if "ExclusiveStartKey" in kwargs:
+            last_pk = kwargs["ExclusiveStartKey"]["pk"]["S"]
+            start_idx = keys.index(last_pk) + 1
+        page_keys = keys[start_idx : start_idx + 2]  # Force multi-page pagination (2 items/page)
+        prefix = kwargs.get("ExpressionAttributeValues", {}).get(":op_prefix", {}).get("S", "")
+        matched = [self.items[k] for k in page_keys if k.startswith(prefix)]
+        out: Dict[str, Any] = {"Items": matched}
+        if start_idx + 2 < len(keys):
+            out["LastEvaluatedKey"] = {"pk": {"S": page_keys[-1]}}
+        return out
 
 
 class _SelfTestMockHandler(BaseHTTPRequestHandler):
     lock = threading.Lock()
     requests_total = 0
+    inference_attempts = 0
     spent_micros = 0
     hourly_limit_micros = 50_000  # $0.05
     loop_trips = 0
@@ -565,6 +912,8 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
     cache_saved_usd = 0.0
     budget_rejections = 0
     seen_cache_prompts: set[str] = set()
+    omit_state_backend = False
+    override_budgets: Optional[List[Dict[str, Any]]] = None
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -581,6 +930,7 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         cls = type(self)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
         if self.path == "/healthz":
             self._send_json(200, {"status": "ok", "upstreamMode": "bedrock"})
             return
@@ -588,25 +938,25 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
             with cls.lock:
                 spent_usd = cls.spent_micros / 1_000_000.0
                 limit_usd = cls.hourly_limit_micros / 1_000_000.0
-            self._send_json(
-                200,
-                {
-                    "stateBackend": "dynamodb",
-                    "budgets": [
-                        {
-                            "scope": "default",
-                            "hourlySpentUsd": spent_usd,
-                            "hourlyLimitUsd": limit_usd,
-                            "dailySpentUsd": spent_usd,
-                            "dailyLimitUsd": 0.25,
-                            "inFlightUsd": 0.0,
-                            "cacheSavedUsd": cls.cache_saved_usd,
-                            "rejectedRequests": cls.budget_rejections,
-                            "syncError": "",
-                        }
-                    ],
-                },
-            )
+                budgets = cls.override_budgets or [
+                    {
+                        "scope": "default",
+                        "hourBucket": now_utc.strftime("%Y-%m-%dT%H"),
+                        "hourlySpentUsd": spent_usd,
+                        "hourlyLimitUsd": limit_usd,
+                        "dayBucket": now_utc.strftime("%Y-%m-%d"),
+                        "dailySpentUsd": spent_usd,
+                        "dailyLimitUsd": 0.25,
+                        "inFlightUsd": 0.0,
+                        "cacheSavedUsd": cls.cache_saved_usd,
+                        "rejectedRequests": cls.budget_rejections,
+                        "syncError": "",
+                    }
+                ]
+            payload: Dict[str, Any] = {"budgets": budgets}
+            if not cls.omit_state_backend:
+                payload["stateBackend"] = "dynamodb"
+            self._send_json(200, payload)
             return
         if self.path == "/metrics":
             with cls.lock:
@@ -640,6 +990,9 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
 
         with cls.lock:
             cls.requests_total += 1
+            cls.inference_attempts += 1
+
+        scope_hdrs = {"X-Bedrock-Guard-Scope": "default"}
 
         # Detect 4x identical tool_use loop
         msgs = doc.get("messages") or []
@@ -659,18 +1012,23 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Check budget cap
-        cost = 9_000 if int(doc.get("max_tokens") or 32) >= 200 else 500
+        # Check budget cap (simulate reservation > remaining headroom before settled spend equals cap!)
+        reserve_cost = 9_000 if int(doc.get("max_tokens") or 32) >= 200 else 500
+        settled_cost = 7_000 if reserve_cost == 9_000 else 500
         with cls.lock:
-            if cls.spent_micros + cost > cls.hourly_limit_micros:
+            if cls.spent_micros + reserve_cost > cls.hourly_limit_micros:
                 cls.budget_rejections += 1
+                msg = (
+                    f'bedrock-guard: hourly budget limit ${cls.hourly_limit_micros/1e6:.6f} exceeded for scope "default" '
+                    f"(current ${cls.spent_micros/1e6:.6f} + estimated ${reserve_cost/1e6:.6f})"
+                )
                 self._send_json(
                     429,
-                    {"type": "error", "error": {"type": "rate_limit_error", "message": "budget_exceeded"}},
+                    {"type": "error", "error": {"type": "rate_limit_error", "message": msg}},
                     extra_headers={"X-Bedrock-Guard-Block-Reason": "budget_exceeded"},
                 )
                 return
-            cls.spent_micros += cost
+            cls.spent_micros += settled_cost
 
         if self.path.endswith("/converse"):
             self._send_json(
@@ -680,6 +1038,7 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
                     "stopReason": "end_turn",
                     "usage": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16},
                 },
+                extra_headers=scope_hdrs,
             )
             return
 
@@ -695,6 +1054,7 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
             payload = f1 + f2
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.amazon.eventstream")
+            self.send_header("X-Bedrock-Guard-Scope", "default")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -709,13 +1069,14 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
                 ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
+                self.send_header("X-Bedrock-Guard-Scope", "default")
                 self.send_header("Content-Length", str(len(sse)))
                 self.end_headers()
                 self.wfile.write(sse)
                 return
 
             sys_text = doc.get("system") or ""
-            extra_hdrs: Dict[str, str] = {}
+            extra_hdrs = dict(scope_hdrs)
             usage = {"input_tokens": 20, "output_tokens": 6, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
             if isinstance(sys_text, str) and len(sys_text) >= 4096:
                 extra_hdrs["X-Bedrock-Guard-Cache-Injected"] = "1"
@@ -741,6 +1102,7 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
+            self.send_header("X-Bedrock-Guard-Scope", "default")
             self.send_header("Content-Length", str(len(sse)))
             self.end_headers()
             self.wfile.write(sse)
@@ -749,44 +1111,92 @@ class _SelfTestMockHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not_found"})
 
 
-def run_offline_self_test() -> None:
+def _reset_selftest_state() -> None:
     _SelfTestMockHandler.requests_total = 0
+    _SelfTestMockHandler.inference_attempts = 0
     _SelfTestMockHandler.spent_micros = 0
     _SelfTestMockHandler.loop_trips = 0
     _SelfTestMockHandler.cache_points_injected = 0
     _SelfTestMockHandler.cache_saved_usd = 0.0
     _SelfTestMockHandler.budget_rejections = 0
     _SelfTestMockHandler.seen_cache_prompts = set()
+    _SelfTestMockHandler.omit_state_backend = False
+    _SelfTestMockHandler.override_budgets = None
 
+
+def run_offline_self_test() -> None:
+    _reset_selftest_state()
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _SelfTestMockHandler)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
         base_url = f"http://127.0.0.1:{port}"
-        aborted = False
-        try:
-            run_verification(
-                endpoint=base_url,
-                region="eu-west-2",
-                expect_backend="dynamodb",
-                scope="default",
-                model="eu.amazon.nova-lite-v1:0",
-                cache_model="eu.anthropic.claude-3-5-haiku-20241022-v1:0",
-                max_hourly_usd=0.01,
-                verify_cache=False,
-                trip_cap=False,
-                dynamodb_table="",
-                use_boto3=False,
-            )
-        except AssertionError as exc:
-            if "SAFETY ABORT" in str(exc):
-                aborted = True
-        if not aborted:
-            raise AssertionError("Expected pre-flight SAFETY ABORT when hourlyLimitUsd exceeds ceiling")
 
+        def expect_preflight_abort(label: str, **overrides: Any) -> None:
+            _SelfTestMockHandler.inference_attempts = 0
+            kwargs: Dict[str, Any] = {
+                "endpoint": base_url,
+                "replica_targets": [base_url],
+                "expected_replicas": 1,
+                "region": "eu-west-2",
+                "expect_backend": "dynamodb",
+                "scope": "default",
+                "model": "eu.amazon.nova-lite-v1:0",
+                "cache_model": "eu.anthropic.claude-3-5-haiku-20241022-v1:0",
+                "max_hourly_usd": 0.50,
+                "verify_cache": False,
+                "trip_cap": False,
+                "dynamodb_table": "",
+                "use_boto3": False,
+            }
+            kwargs.update(overrides)
+            try:
+                run_verification(**kwargs)
+            except AssertionError:
+                if _SelfTestMockHandler.inference_attempts != 0:
+                    raise AssertionError(f"{label}: aborted too late after {_SelfTestMockHandler.inference_attempts} inference attempt(s)")
+                return
+            raise AssertionError(f"{label}: expected pre-flight SAFETY ABORT, but succeeded")
+
+        # 1. Two-scope mismatch regression: default=$25, test=$0.05 with --scope test must abort with 0 inference attempts!
+        _SelfTestMockHandler.override_budgets = [
+            {"scope": "default", "hourlyLimitUsd": 25.0, "hourlySpentUsd": 0.0, "syncError": ""},
+            {"scope": "test", "hourlyLimitUsd": 0.05, "hourlySpentUsd": 0.0, "syncError": ""},
+        ]
+        expect_preflight_abort("two_scope_mismatch", scope="test")
+        expect_preflight_abort("default_25_exceeds_ceiling", scope="default")
+
+        # 2. Non-finite, string, boolean, zero, and negative budget values must all abort with 0 inference attempts!
+        expect_preflight_abort("cli_nan_ceiling", max_hourly_usd=float("nan"))
+        expect_preflight_abort("cli_inf_ceiling", max_hourly_usd=float("inf"))
+        for bad_limit in ("NaN", "0.05", True, False, None, 0.0, -0.05, float("nan"), float("inf")):
+            _SelfTestMockHandler.override_budgets = [
+                {"scope": "default", "hourlyLimitUsd": bad_limit, "hourlySpentUsd": 0.0, "syncError": ""}
+            ]
+            expect_preflight_abort(f"bad_status_limit_{bad_limit!r}")
+
+        # 3. Missing stateBackend without independent DynamoDB audit must abort with 0 inference attempts!
+        _reset_selftest_state()
+        _SelfTestMockHandler.omit_state_backend = True
+        expect_preflight_abort("missing_state_backend_without_ddb_evidence", expect_backend="dynamodb", dynamodb_table="")
+        expect_preflight_abort("missing_state_backend_expect_memory", expect_backend="memory")
+
+        # 4. Full 7-stage end-to-end verification including missing stateBackend independently proven via paginated DynamoDB audit
+        #    and settled spend (45,000 micros) stopping below 50,000 cap due to 9,000-micro reservation headroom!
+        _reset_selftest_state()
+        _SelfTestMockHandler.omit_state_backend = True
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        ddb_mock = _InMemoryDynamoMock(
+            hour_bucket=now_utc.strftime("%Y-%m-%dT%H"),
+            day_bucket=now_utc.strftime("%Y-%m-%d"),
+            spent_micros=45_000,  # < 50,000 limit, but 45,000 + 9,000 reserve > 50,000!
+            rev=14,
+        )
         run_verification(
             endpoint=base_url,
+            replica_targets=[base_url],
+            expected_replicas=1,
             region="eu-west-2",
             expect_backend="dynamodb",
             scope="default",
@@ -795,10 +1205,11 @@ def run_offline_self_test() -> None:
             max_hourly_usd=0.50,
             verify_cache=True,
             trip_cap=True,
-            dynamodb_table="",
+            dynamodb_table="bedrock-guard-e2e-ledger",
             use_boto3=False,
+            ddb_client_override=ddb_mock,
         )
-        print("OK: offline self-test completed all 7 verification stages ($0.00, zero external calls)")
+        print("OK: offline self-test completed all 7 verification stages and safety regressions ($0.00, zero external calls)")
     finally:
         srv.shutdown()
         srv.server_close()
@@ -808,16 +1219,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.scope != "default":
+        print(
+            f"ERROR: non-default --scope {args.scope!r} is rejected because unsigned/SigV4 requests route to 'default'",
+            file=sys.stderr,
+        )
+        return 2
     if not REGION_RE.match(args.region):
         print(f"ERROR: invalid AWS region {args.region!r}", file=sys.stderr)
         return 2
-    if args.max_allowed_hourly_budget_usd <= 0 or args.max_allowed_hourly_budget_usd > 5.0:
-        print("ERROR: --max-allowed-hourly-budget-usd must be in (0.0, 5.0]", file=sys.stderr)
+    if not math.isfinite(args.max_allowed_hourly_budget_usd) or not (0.0 < args.max_allowed_hourly_budget_usd <= 5.0):
+        print("ERROR: --max-allowed-hourly-budget-usd must be a finite number in (0.0, 5.0]", file=sys.stderr)
         return 2
 
     if args.offline_self_test:
-        if args.endpoint:
-            print("ERROR: --endpoint cannot be combined with --offline-self-test", file=sys.stderr)
+        if args.endpoint or args.replica_endpoints:
+            print("ERROR: --endpoint / --replica-endpoints cannot be combined with --offline-self-test", file=sys.stderr)
             return 2
         run_offline_self_test()
         return 0
@@ -828,11 +1245,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         try:
             stub_url = validate_endpoint_url(args.offline_against_stub_endpoint, require_loopback=True)
+            rep_urls = parse_replica_endpoints(
+                args.replica_endpoints,
+                args.expected_replicas,
+                primary_endpoint=stub_url,
+                require_loopback=True,
+            )
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         run_verification(
             endpoint=stub_url,
+            replica_targets=rep_urls,
+            expected_replicas=args.expected_replicas,
             region=args.region,
             expect_backend=args.expect_backend,
             scope=args.scope,
@@ -849,6 +1274,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         endpoint = validate_endpoint_url(args.endpoint)
+        rep_urls = parse_replica_endpoints(
+            args.replica_endpoints,
+            args.expected_replicas,
+            primary_endpoint=endpoint,
+            require_loopback=False,
+        )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -861,6 +1292,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     run_verification(
         endpoint=endpoint,
+        replica_targets=rep_urls,
+        expected_replicas=args.expected_replicas,
         region=args.region,
         expect_backend=args.expect_backend,
         scope=args.scope,

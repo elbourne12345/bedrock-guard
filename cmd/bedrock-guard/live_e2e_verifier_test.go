@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/elbourne12345/bedrock-guard/internal/catalog"
@@ -18,11 +22,11 @@ import (
 	"github.com/elbourne12345/bedrock-guard/internal/router"
 )
 
-func TestLiveEndpointVerifierScriptOfflineSelfTestAndRealStubProxy(t *testing.T) {
+func TestLiveEndpointVerifierScriptOfflineSelfTestAndMultiReplicaStubCluster(t *testing.T) {
 	root := repoRootDir(t)
 	script := filepath.Join(root, "scripts", "verify-live-endpoint.py")
 
-	// 1. Offline self-test must pass all 7 verification stages with $0.00 and zero external calls.
+	// 1. Offline self-test must pass all 7 verification stages AND internal two-scope / NaN / missing-backend / paginated-DDB regressions.
 	cmd := exec.Command("python3", script, "--offline-self-test")
 	cmd.Dir = root
 	outBytes, err := cmd.CombinedOutput()
@@ -31,22 +35,22 @@ func TestLiveEndpointVerifierScriptOfflineSelfTestAndRealStubProxy(t *testing.T)
 		t.Fatalf("verify-live-endpoint.py --offline-self-test failed: %v\n%s", err, out)
 	}
 	for _, want := range []string{
-		"[PASS] 1/7",
+		"[PASS] 1/7 Control plane & safety fuse verified across 1 replica(s) (backend=unknown",
 		"[PASS] 2/7",
 		"[PASS] 3/7",
 		"[PASS] 4/7",
 		"[PASS] 5/7",
 		"[PASS] 6/7",
-		"[PASS] 7/7",
-		"OK: offline self-test completed all 7 verification stages",
+		"[PASS] 7/7 Shared USD budget circuit breaker tripped 429 across all 1 replica(s), DynamoDB table bedrock-guard-e2e-ledger audited",
+		"OK: offline self-test completed all 7 verification stages and safety regressions",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("offline self-test output missing %q:\n%s", want, out)
 		}
 	}
 
-	// 2. Run verify-live-endpoint.py directly against a REAL Go proxy.Server loaded via env-only config.Load("")
-	// (matching CloudFormation & Helm startup) to prove 100% wire, header, and Prometheus metric agreement across all 7 stages!
+	// 2. Spin up TWO independent Go proxy.Server replicas (each with its own process-local /metrics and loopGuard,
+	//    sharing one budget ledger) behind a strict round-robin ALB httptest.Server!
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok || !strings.HasPrefix(k, "BG_") {
@@ -73,20 +77,44 @@ func TestLiveEndpointVerifierScriptOfflineSelfTestAndRealStubProxy(t *testing.T)
 	if err != nil {
 		t.Fatalf("load catalog: %v", err)
 	}
-	rt, err := router.New(context.Background(), cfg, router.Options{})
+	rt1, err := router.New(context.Background(), cfg, router.Options{})
 	if err != nil {
-		t.Fatalf("new router: %v", err)
+		t.Fatalf("new router 1: %v", err)
 	}
-	ldg := ledger.NewMemory(cfg, nil)
-	defer ldg.Close()
-	srv := proxy.NewServer(cfg, cat, rt, ldg, loopguard.New(nil), nil)
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
+	rt2, err := router.New(context.Background(), cfg, router.Options{})
+	if err != nil {
+		t.Fatalf("new router 2: %v", err)
+	}
+	sharedLedger := ledger.NewMemory(cfg, nil)
+	defer sharedLedger.Close()
+
+	srv1 := proxy.NewServer(cfg, cat, rt1, sharedLedger, loopguard.New(nil), nil)
+	srv2 := proxy.NewServer(cfg, cat, rt2, sharedLedger, loopguard.New(nil), nil)
+	ts1 := httptest.NewServer(srv1)
+	defer ts1.Close()
+	ts2 := httptest.NewServer(srv2)
+	defer ts2.Close()
+
+	u1, _ := url.Parse(ts1.URL)
+	u2, _ := url.Parse(ts2.URL)
+	rp1 := httputil.NewSingleHostReverseProxy(u1)
+	rp2 := httputil.NewSingleHostReverseProxy(u2)
+	var rrSeq atomic.Uint64
+	alb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rrSeq.Add(1)%2 == 1 {
+			rp1.ServeHTTP(w, r)
+			return
+		}
+		rp2.ServeHTTP(w, r)
+	}))
+	defer alb.Close()
 
 	stubCmd := exec.Command(
 		"python3",
 		script,
-		"--offline-against-stub-endpoint", ts.URL,
+		"--offline-against-stub-endpoint", alb.URL,
+		"--expected-replicas", "2",
+		"--replica-endpoints", ts1.URL+","+ts2.URL,
 		"--expect-backend", "memory",
 		"--verify-prompt-cache",
 		"--trip-budget-cap",
@@ -95,31 +123,69 @@ func TestLiveEndpointVerifierScriptOfflineSelfTestAndRealStubProxy(t *testing.T)
 	stubOutBytes, stubErr := stubCmd.CombinedOutput()
 	stubOut := string(stubOutBytes)
 	if stubErr != nil {
-		t.Fatalf("verify-live-endpoint.py against real stub proxy.Server failed: %v\n%s", stubErr, stubOut)
+		t.Fatalf("verify-live-endpoint.py against 2-replica ALB stub cluster failed: %v\n%s", stubErr, stubOut)
 	}
-	for _, want := range []string{"[PASS] 1/7", "[PASS] 2/7", "[PASS] 3/7", "[PASS] 4/7", "[PASS] 5/7", "[PASS] 6/7", "[PASS] 7/7"} {
+	for _, want := range []string{
+		"[PASS] 1/7 Control plane & safety fuse verified across 2 replica(s) (backend=memory, hourlyLimitUsd=$0.05)",
+		"[PASS] 2/7",
+		"[PASS] 3/7",
+		"[PASS] 4/7",
+		"[PASS] 5/7",
+		"[PASS] 6/7",
+		"[PASS] 7/7 Shared USD budget circuit breaker tripped 429 across all 2 replica(s)",
+	} {
 		if !strings.Contains(stubOut, want) {
-			t.Fatalf("real stub proxy verification missing %q:\n%s", want, stubOut)
+			t.Fatalf("2-replica stub cluster verification missing %q:\n%s", want, stubOut)
 		}
 	}
 
-	// 3. Missing opt-in, abbreviated flags, non-loopback stub URLs, unknown flags, bad URLs, and oversized budget ceilings must fail closed.
+	// 3. An idle 3rd replica that received 0 requests from the ALB must fail the multi-replica participation check!
+	rt3, err := router.New(context.Background(), cfg, router.Options{})
+	if err != nil {
+		t.Fatalf("new router 3: %v", err)
+	}
+	idleLedger := ledger.NewMemory(cfg, nil)
+	defer idleLedger.Close()
+	ts3 := httptest.NewServer(proxy.NewServer(cfg, cat, rt3, idleLedger, loopguard.New(nil), nil))
+	defer ts3.Close()
+
+	idleCmd := exec.Command(
+		"python3",
+		script,
+		"--offline-against-stub-endpoint", alb.URL,
+		"--expected-replicas", "3",
+		"--replica-endpoints", ts1.URL+","+ts2.URL+","+ts3.URL,
+		"--expect-backend", "memory",
+	)
+	idleCmd.Dir = root
+	if idleOut, idleErr := idleCmd.CombinedOutput(); idleErr == nil {
+		t.Fatalf("expected non-participating 3rd replica to fail verification, but exited 0:\n%s", string(idleOut))
+	}
+
+	// 4. Missing opt-in, non-default --scope, NaN/Inf ceilings, abbreviated flags, mismatched replica counts, and bad URLs must fail closed.
 	badArgs := [][]string{
 		{},
 		{"--endpoint", "http://127.0.0.1:9"},
 		{"--offline"},
 		{"--confirm", "--endpoint", "http://127.0.0.1:9"},
 		{"--offline-self-test", "--dryrun"},
+		{"--offline-self-test", "--scope", "test"},
+		{"--offline-against-stub-endpoint", ts1.URL, "--scope", "test"},
+		{"--offline-self-test", "--max-allowed-hourly-budget-usd", "nan"},
+		{"--offline-self-test", "--max-allowed-hourly-budget-usd", "NaN"},
+		{"--offline-self-test", "--max-allowed-hourly-budget-usd", "inf"},
+		{"--offline-self-test", "--max-allowed-hourly-budget-usd", "-inf"},
+		{"--offline-self-test", "--max-allowed-hourly-budget-usd", "0"},
+		{"--offline-self-test", "--max-allowed-hourly-budget-usd", "10.0"},
 		{"--offline-self-test", "--endpoint", "http://127.0.0.1:8080"},
 		{"--offline-against-stub-endpoint", "http://example.com:8080"},
-		{"--offline-against-stub-endpoint", ts.URL, "--endpoint", ts.URL},
+		{"--offline-against-stub-endpoint", alb.URL, "--expected-replicas", "2"},
+		{"--offline-against-stub-endpoint", alb.URL, "--expected-replicas", "2", "--replica-endpoints", ts1.URL + "," + ts1.URL},
 		{"--confirm-live-aws"},
 		{"--confirm-live-aws", "--endpoint", "ftp://127.0.0.1:8080"},
 		{"--confirm-live-aws", "--endpoint", "http://user:secret@127.0.0.1:8080"},
 		{"--confirm-live-aws", "--endpoint", "http://127.0.0.1:8080?foo=bar"},
 		{"--offline-self-test", "--region", "eu_west_2"},
-		{"--offline-self-test", "--max-allowed-hourly-budget-usd", "0"},
-		{"--offline-self-test", "--max-allowed-hourly-budget-usd", "10.0"},
 	}
 	for _, args := range badArgs {
 		cmdArgs := append([]string{script}, args...)

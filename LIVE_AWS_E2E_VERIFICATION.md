@@ -158,25 +158,34 @@ aws cloudformation deploy \
     CpuArchitecture="X86_64"
 ```
 
-Capture stack outputs:
+Capture stack outputs and both Fargate task private endpoints (so the verifier aggregates process-local Prometheus counters across both replicas and proves both tasks participate):
 
 ```bash
 ALB_ENDPOINT=$(aws cloudformation describe-stacks --region eu-west-2 --stack-name bedrock-guard-e2e \
   --query "Stacks[0].Outputs[?OutputKey=='BedrockRuntimeEndpointUrl'].OutputValue" --output text)
 LEDGER_TABLE=$(aws cloudformation describe-stacks --region eu-west-2 --stack-name bedrock-guard-e2e \
   --query "Stacks[0].Outputs[?OutputKey=='LedgerTableName'].OutputValue" --output text)
+ECS_CLUSTER=$(aws cloudformation describe-stack-resources --region eu-west-2 --stack-name bedrock-guard-e2e \
+  --logical-resource-id ECSCluster --query "StackResources[0].PhysicalResourceId" --output text)
+TASK_ARNS=$(aws ecs list-tasks --region eu-west-2 --cluster "$ECS_CLUSTER" --desired-status RUNNING \
+  --query "taskArns" --output text)
+REPLICA_URLS=$(aws ecs describe-tasks --region eu-west-2 --cluster "$ECS_CLUSTER" --tasks $TASK_ARNS \
+  --query "tasks[].attachments[].details[?name=='privateIPv4Address'].value" --output text \
+  | tr '\t\n' '  ' | xargs -n1 | sed 's|^|http://|; s|$|:8080|' | paste -sd, -)
 ```
 
 ---
 
 ### Phases 2, 3 & 5 — Run Automated Live Endpoint Verifier (`boto3`, Claude Code/Anthropic SSE, OpenAI SSE, Prompt Caching, Loop Breaker & Multi-Replica DynamoDB Cap)
 
-On the in-VPC runner, execute [`scripts/verify-live-endpoint.py`](scripts/verify-live-endpoint.py) against `$ALB_ENDPOINT`:
+On the in-VPC runner, execute [`scripts/verify-live-endpoint.py`](scripts/verify-live-endpoint.py) against `$ALB_ENDPOINT` and `$REPLICA_URLS`:
 
 ```bash
 python3 scripts/verify-live-endpoint.py \
   --confirm-live-aws \
   --endpoint "$ALB_ENDPOINT" \
+  --expected-replicas 2 \
+  --replica-endpoints "$REPLICA_URLS" \
   --region eu-west-2 \
   --expect-backend dynamodb \
   --dynamodb-table "$LEDGER_TABLE" \
@@ -195,12 +204,12 @@ ANTHROPIC_BASE_URL="$ALB_ENDPOINT" ANTHROPIC_API_KEY="sigv4-via-proxy" \
 ```
 
 What `verify-live-endpoint.py` asserts automatically:
-1. `/healthz` (`200`), `/status` (`0 < hourlyLimitUsd <= 0.50`, zero `syncError`), `/metrics`, and JSON-RPC `/mcp` (`get_budget_status`).
-2. `boto3` `converse()`, binary `converse_stream()`, and 2-turn forced `toolUse` → `toolResult` round-trip.
-3. Anthropic `/v1/messages` streaming SSE state machine (`message_start` → `content_block_delta` → `message_stop`) and OpenAI `/v1/models` + `/v1/chat/completions` streaming SSE (`[DONE]`).
-4. Automatic `cachePoint` injection (`X-Bedrock-Guard-Cache-Injected: 1`, `bedrock_guard_cache_points_injected_total > 0`) on a `> 6,000`-character system prompt with real upstream Bedrock `cacheReadInputTokens > 0` on Call 2 and `bedrock_guard_cache_saved_usd_total > 0`.
-5. Stuck-agent loop breaker (`429` with `X-Bedrock-Guard-Block-Reason: loop_breaker` and `bedrock_guard_loop_trips_total` increment on 4x identical `toolUse` at `$0.00` upstream spend impact while a healthy sibling session succeeds with `200`).
-6. Multi-replica DynamoDB budget circuit breaker: concurrent requests load-balanced across both Fargate tasks trip `429` (`X-Bedrock-Guard-Block-Reason: budget_exceeded`, `bedrock_guard_budget_rejections_total > 0`) right at the shared `$0.05` cap (proving pods share one cap rather than `$0.05` each), and live `dynamodb:Scan` confirms `default|h|<UTC-hour>` `spent_micros >= 50000`, `rev > 1`, and `op#<id>` deduplication records with `ttl`.
+1. `/healthz` (`200`), `/status` (strictly finite `0 < hourlyLimitUsd <= 0.50` on `default` scope across the ALB and every replica, reporting `backend=unknown` until DynamoDB is independently audited if `/status` omits `stateBackend`), `/metrics`, and JSON-RPC `/mcp` (`get_budget_status`).
+2. `boto3` `converse()`, binary `converse_stream()`, and 2-turn forced `toolUse` → `toolResult` round-trip, verifying effective response header `X-Bedrock-Guard-Scope: default`.
+3. Anthropic `/v1/messages` streaming SSE state machine (`message_start` → `content_block_delta` → `message_stop`) and OpenAI `/v1/models` + `/v1/chat/completions` streaming SSE (`[DONE]`), verifying `X-Bedrock-Guard-Scope: default`.
+4. Automatic `cachePoint` injection (`X-Bedrock-Guard-Cache-Injected: 1`, cluster-summed `bedrock_guard_cache_points_injected_total` delta `>= 2` across `--replica-endpoints`) on a `> 6,000`-character system prompt with real upstream Bedrock `cacheReadInputTokens > 0` on Call 2 and cluster-summed `bedrock_guard_cache_saved_usd_total` increase.
+5. Stuck-agent loop breaker (`429` with `X-Bedrock-Guard-Block-Reason: loop_breaker` and cluster-summed `bedrock_guard_loop_trips_total` increment on 4x identical `toolUse` at `$0.00` upstream spend impact while a healthy sibling session succeeds with `200`).
+6. Multi-replica participation & DynamoDB shared budget circuit breaker: verifies `bedrock_guard_requests_total` increased on **both** Fargate tasks, trips `429` (`X-Bedrock-Guard-Block-Reason: budget_exceeded`) across the ALB and directly on **each** replica endpoint, performs a consistent `dynamodb:GetItem` on the exact current `default|h|<UTC-hour>` (and `default|d|<UTC-day>`) row verifying `spent_micros <= 50000`, `spent_micros + next_reservation_micros > 50000`, `rev >= 2`, and valid future `ttl`, and runs a **paginated** `dynamodb:Scan` verifying `op#<id>` deduplication records and their 48-hour TTLs.
 
 ---
 
