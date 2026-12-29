@@ -178,7 +178,7 @@ REPLICA_URLS=$(aws ecs describe-tasks --region eu-west-2 --cluster "$ECS_CLUSTER
 
 ### Phases 2, 3 & 5 — Run Automated Live Endpoint Verifier (`boto3`, Claude Code/Anthropic SSE, OpenAI SSE, Prompt Caching, Loop Breaker & Multi-Replica DynamoDB Cap)
 
-On the in-VPC runner, execute [`scripts/verify-live-endpoint.py`](scripts/verify-live-endpoint.py) against `$ALB_ENDPOINT` and `$REPLICA_URLS`:
+On the in-VPC runner, execute [`scripts/verify-live-endpoint.py`](scripts/verify-live-endpoint.py) against `$ALB_ENDPOINT` and `$REPLICA_URLS` (keep the ephemeral `bedrock-guard-e2e` stack isolated from unrelated client traffic during the run so process-wide request and loop/cache counters reflect only the verifier's traffic):
 
 ```bash
 python3 scripts/verify-live-endpoint.py \

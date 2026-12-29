@@ -297,7 +297,7 @@ def validate_target_preflight(
     max_hourly_usd: float,
     require_stub_mode: bool,
     has_independent_ddb_audit: bool,
-) -> Tuple[str, float, str, str]:
+) -> Tuple[str, int, int, str, str]:
     code, _, health_raw = http_request("GET", f"{target_url}/healthz")
     if code != 200:
         raise AssertionError(f"/healthz on {target_url} returned HTTP {code}")
