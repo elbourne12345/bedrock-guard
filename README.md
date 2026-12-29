@@ -78,8 +78,10 @@ export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
 - **Terraform Module (AWS Marketplace ECR default):** [`deploy/terraform/main.tf`](deploy/terraform/main.tf) *(requires Free Marketplace subscription when `use_aws_marketplace_ecr = true`, or pass `-var="use_aws_marketplace_ecr=false"` / `-var="oss_image_uri=<your-image-uri>"`)*
 - **Multi-Team Gateway Config:** [`examples/config.yaml`](examples/config.yaml)
 - **AWS Marketplace Listing & ECR Release Runbook:** [`AWS_MARKETPLACE_DEPLOYMENT.md`](AWS_MARKETPLACE_DEPLOYMENT.md) (`./scripts/prepare-marketplace-release.sh`)
+- **Opt-In Live AWS End-to-End Verification & Teardown Runbook:** [`LIVE_AWS_E2E_VERIFICATION.md`](LIVE_AWS_E2E_VERIFICATION.md) (`python3 scripts/verify-live-endpoint.py --offline-self-test`)
 
 ## Verification & Test Report
 
-See **[`TESTING.md`](TESTING.md)** for the full 6-layer verification report covering 100% Go package `-race` tests, binary EventStream fuzzing, `--read-only` distroless container checks, and the 16-scenario live multi-region AWS Bedrock + multi-replica DynamoDB test matrix across official `boto3`, `openai`, and `anthropic` SDKs.
+See **[`TESTING.md`](TESTING.md)** for the full 6-layer verification report covering 100% Go package `-race` tests, binary EventStream fuzzing, `--read-only` distroless container checks, and the 16-scenario live multi-region AWS Bedrock + multi-replica DynamoDB test matrix across official `boto3`, `openai`, and `anthropic` SDKs, plus **[`LIVE_AWS_E2E_VERIFICATION.md`](LIVE_AWS_E2E_VERIFICATION.md)** for running a full post-Marketplace acceptance & zero-orphan teardown test in an AWS account.
+
 

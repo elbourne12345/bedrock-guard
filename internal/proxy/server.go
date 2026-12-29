@@ -108,13 +108,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	case rawPath == "/status":
+		cfg := s.currentConfig()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"budgets":               s.BudgetSnapshot(),
-			"regions":               s.HealthSnapshot(),
-			"legacyModels":          s.LegacyUsageSnapshot(),
-			"failovers":             s.router.TotalFailovers(),
-			"loopTrips":             s.loopGuard.TrippedTotal(),
+			"stateBackend":                         cfg.State.Backend,
+			"budgets":                              s.BudgetSnapshot(),
+			"regions":                              s.HealthSnapshot(),
+			"legacyModels":                         s.LegacyUsageSnapshot(),
+			"failovers":                            s.router.TotalFailovers(),
+			"loopTrips":                            s.loopGuard.TrippedTotal(),
 			"hardCeilingBreaches":                  s.hardCeilingBreaches.Load(),
 			"hardCeilingExcessUsd":                 float64(s.hardCeilingExcessMicros.Load()) / float64(catalog.MicrosPerUSD),
 			"ledgerMixedVersionConflicts":          s.ledger.MixedVersionConflicts(),
@@ -261,6 +263,14 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	// 4. Optional offline stub mode for zero-cost CI / AWS Marketplace validation
 	var dispRes *router.DispatchResult
 	if cfg.UpstreamMode == "stub" {
+		if isConverse && cfg.AutoCacheMinChars > 0 {
+			sanitized := sanitizeConverseParameters(cleanBody)
+			targetEntry, _ := catSnap.Lookup(modelID)
+			if _, count := cacheinject.MaybeInject(sanitized, targetEntry.SupportsPromptCaching, cfg.AutoCacheMinChars); count > 0 {
+				s.cacheInjectedCount.Add(int64(count))
+				w.Header().Set("X-Bedrock-Guard-Cache-Injected", strconv.Itoa(count))
+			}
+		}
 		dispRes = buildStubUpstreamResponse(cfg.PrimaryRegion, modelID, op, estUsage)
 	} else {
 		var injectedCount atomic.Int32
