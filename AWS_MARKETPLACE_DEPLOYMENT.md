@@ -273,7 +273,7 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
   - `env.BG_PRIMARY_REGION` = `eu-west-2`
   - `env.BG_BUDGET_HOURLY_USD` = `25.00`
   - `env.BG_BUDGET_DAILY_USD` = `200.00`
-- **Usage instructions** *(1,285 / 4,000 chars max)*:
+- **Usage instructions** *(1,316 / 4,000 chars max)*:
   ```text
   1. Authenticate Helm to AWS Marketplace ECR:
      aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
@@ -290,7 +290,7 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
          --set env.BG_BUDGET_DAILY_USD=200.00
 
      - Multi-replica shared DynamoDB budget ledger (requires table pk:S + ttl:N and IRSA permissions dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:GetItem, dynamodb:ConditionCheckItem):
-       add --set replicaCount=2 --set env.BG_DYNAMODB_TABLE=bedrock-guard-ledger
+       add --set replicaCount=2 --set env.BG_STATE_BACKEND=dynamodb --set env.BG_DYNAMODB_TABLE=bedrock-guard-ledger
 
   3. Point in-cluster workloads at http://bedrock-guard-bedrock-guard.bedrock-guard.svc.cluster.local:8080.
   ```

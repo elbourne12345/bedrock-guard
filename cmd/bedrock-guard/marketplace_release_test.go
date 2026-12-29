@@ -14,6 +14,7 @@ import (
 	"testing"
 	"text/template"
 
+	"github.com/elbourne12345/bedrock-guard/internal/config"
 	"gopkg.in/yaml.v3"
 )
 
@@ -51,6 +52,7 @@ func renderHelmManifests(rawTemplate string, values map[string]any, releaseName 
 			}
 			return val
 		},
+		"trim":   strings.TrimSpace,
 		"printf": fmt.Sprintf,
 		"quote": func(v any) string {
 			return strconv.Quote(fmt.Sprint(v))
@@ -92,6 +94,14 @@ func renderHelmManifests(rawTemplate string, values map[string]any, releaseName 
 				}
 			}
 			return true
+		},
+		"or": func(args ...any) bool {
+			for _, a := range args {
+				if helmTruthy(a) {
+					return true
+				}
+			}
+			return false
 		},
 		"not": func(a any) bool { return !helmTruthy(a) },
 		"index": func(m any, key string) any {
@@ -170,6 +180,50 @@ func loadHelmValues(t *testing.T, root string) map[string]any {
 	return vals
 }
 
+func loadConfigFromRenderedDeploymentEnv(t *testing.T, docs []map[string]any) config.Config {
+	t.Helper()
+	// Clear any inherited BG_* environment variables so config.Load("") only sees container env.
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(k, "BG_") {
+			continue
+		}
+		prev, had := os.LookupEnv(k)
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatalf("unsetenv %s: %v", k, err)
+		}
+		if had {
+			kCopy, prevCopy := k, prev
+			t.Cleanup(func() { _ = os.Setenv(kCopy, prevCopy) })
+		}
+	}
+
+	var envList []any
+	for _, doc := range docs {
+		if doc["kind"] != "Deployment" {
+			continue
+		}
+		containers := doc["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+		envList = containers[0].(map[string]any)["env"].([]any)
+		break
+	}
+	if len(envList) == 0 {
+		t.Fatalf("no container env found in rendered Deployment")
+	}
+	for _, item := range envList {
+		ev := item.(map[string]any)
+		name, _ := ev["name"].(string)
+		val := fmt.Sprint(ev["value"])
+		t.Setenv(name, val)
+	}
+
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatalf("config.Load(\"\") on rendered Deployment env failed: %v", err)
+	}
+	return cfg
+}
+
 func TestHelmRenderedServiceAndReplicaBackendGuard(t *testing.T) {
 	root := repoRootDir(t)
 	rawTmplBytes, err := os.ReadFile(filepath.Join(root, "deploy", "helm", "bedrock-guard", "templates", "all.yaml"))
@@ -213,12 +267,6 @@ func TestHelmRenderedServiceAndReplicaBackendGuard(t *testing.T) {
 			if img, _ := c0["image"].(string); img != "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0" {
 				t.Fatalf("container image = %q, want pinned Marketplace URI", img)
 			}
-			for _, item := range c0["env"].([]any) {
-				ev := item.(map[string]any)
-				if ev["name"] == "BG_DYNAMODB_TABLE" {
-					t.Fatalf("unexpected BG_DYNAMODB_TABLE in default single-replica memory chart")
-				}
-			}
 		case "ServiceAccount":
 			foundSA = true
 			if name != "bedrock-guard-bedrock-guard" {
@@ -241,7 +289,12 @@ func TestHelmRenderedServiceAndReplicaBackendGuard(t *testing.T) {
 		t.Fatalf("missing expected Kubernetes kinds: deploy=%v sa=%v svc=%v", foundDeploy, foundSA, foundSvc)
 	}
 
-	// Verify runbook Service DNS matches rendered Service name + namespace.
+	singleCfg := loadConfigFromRenderedDeploymentEnv(t, docs)
+	if singleCfg.State.Backend != "memory" {
+		t.Fatalf("default single-replica loaded config State.Backend = %q, want memory", singleCfg.State.Backend)
+	}
+
+	// Verify runbook Service DNS and multi-replica BG_STATE_BACKEND=dynamodb documentation.
 	runbookBytes, err := os.ReadFile(filepath.Join(root, "AWS_MARKETPLACE_DEPLOYMENT.md"))
 	if err != nil {
 		t.Fatalf("read AWS_MARKETPLACE_DEPLOYMENT.md: %v", err)
@@ -255,42 +308,75 @@ func TestHelmRenderedServiceAndReplicaBackendGuard(t *testing.T) {
 	if strings.Contains(runbook, staleClusterURL) {
 		t.Fatalf("AWS_MARKETPLACE_DEPLOYMENT.md still contains stale Helm Service URL %q", staleClusterURL)
 	}
-
-	// 2. replicaCount > 1 without env.BG_DYNAMODB_TABLE must fail fast at template render time.
-	badVals := loadHelmValues(t, root)
-	badVals["replicaCount"] = 2
-	if _, err := renderHelmManifests(rawTmpl, badVals, "bedrock-guard"); err == nil {
-		t.Fatalf("expected replicaCount=2 without BG_DYNAMODB_TABLE to fail Helm template guard")
+	if !strings.Contains(runbook, "--set env.BG_STATE_BACKEND=dynamodb") {
+		t.Fatalf("AWS_MARKETPLACE_DEPLOYMENT.md Section 3.4 missing --set env.BG_STATE_BACKEND=dynamodb")
 	}
 
-	// 3. replicaCount > 1 WITH env.BG_DYNAMODB_TABLE must render cleanly with shared DynamoDB configured.
+	// 2. replicaCount > 1 must fail fast unless BOTH BG_STATE_BACKEND=dynamodb AND non-blank BG_DYNAMODB_TABLE are set.
+	invalidMultiCases := []struct {
+		name string
+		edit func(v map[string]any)
+	}{
+		{
+			name: "no_backend_no_table",
+			edit: func(v map[string]any) {},
+		},
+		{
+			name: "table_only_missing_BG_STATE_BACKEND",
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = "bedrock-guard-ledger"
+			},
+		},
+		{
+			name: "table_with_explicit_memory_backend",
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = "bedrock-guard-ledger"
+				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "memory"
+			},
+		},
+		{
+			name: "dynamodb_backend_with_missing_table",
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "dynamodb"
+			},
+		},
+		{
+			name: "dynamodb_backend_with_whitespace_table",
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "dynamodb"
+				v["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = "   "
+			},
+		},
+		{
+			name: "nil_env_map",
+			edit: func(v map[string]any) {
+				v["env"] = nil
+			},
+		},
+	}
+	for _, tc := range invalidMultiCases {
+		badVals := loadHelmValues(t, root)
+		badVals["replicaCount"] = 2
+		tc.edit(badVals)
+		if _, err := renderHelmManifests(rawTmpl, badVals, "bedrock-guard"); err == nil {
+			t.Fatalf("case %s: expected replicaCount=2 to fail Helm template guard", tc.name)
+		}
+	}
+
+	// 3. Documented multi-replica flags (replicaCount=2 + BG_STATE_BACKEND=dynamodb + BG_DYNAMODB_TABLE)
+	// must render cleanly AND load State.Backend == "dynamodb" via config.Load("").
 	goodMultiVals := loadHelmValues(t, root)
 	goodMultiVals["replicaCount"] = 2
+	goodMultiVals["env"].(map[string]any)["BG_STATE_BACKEND"] = "dynamodb"
 	goodMultiVals["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = "bedrock-guard-ledger"
 	multiRendered, err := renderHelmManifests(rawTmpl, goodMultiVals, "bedrock-guard")
 	if err != nil {
 		t.Fatalf("render multi-replica DynamoDB helm chart: %v", err)
 	}
 	multiDocs := decodeYAMLDocs(t, multiRendered)
-	var sawDDBEnv bool
-	for _, doc := range multiDocs {
-		if doc["kind"] != "Deployment" {
-			continue
-		}
-		spec := doc["spec"].(map[string]any)
-		if replicas, _ := spec["replicas"].(int); replicas != 2 {
-			t.Fatalf("multi-replica spec.replicas = %v, want 2", spec["replicas"])
-		}
-		containers := spec["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
-		for _, item := range containers[0].(map[string]any)["env"].([]any) {
-			ev := item.(map[string]any)
-			if ev["name"] == "BG_DYNAMODB_TABLE" && ev["value"] == "bedrock-guard-ledger" {
-				sawDDBEnv = true
-			}
-		}
-	}
-	if !sawDDBEnv {
-		t.Fatalf("expected rendered multi-replica Deployment to include BG_DYNAMODB_TABLE=bedrock-guard-ledger")
+	multiCfg := loadConfigFromRenderedDeploymentEnv(t, multiDocs)
+	if multiCfg.State.Backend != "dynamodb" || multiCfg.State.Table != "bedrock-guard-ledger" {
+		t.Fatalf("loaded multi-replica config State = %+v, want backend=dynamodb table=bedrock-guard-ledger", multiCfg.State)
 	}
 }
 
@@ -317,11 +403,21 @@ func TestMarketplaceManifestAgreementAndReadmePrerequisites(t *testing.T) {
 		"ContainerImageUri",
 		"image.repository",
 		"image.tag",
+		"env.BG_STATE_BACKEND=dynamodb",
+		"env.BG_DYNAMODB_TABLE",
 		"use_aws_marketplace_ecr=false",
 	} {
 		if !strings.Contains(readme, snippet) {
 			t.Fatalf("README.md deployment section missing expected guidance %q", snippet)
 		}
+	}
+
+	valsBytes, err := os.ReadFile(filepath.Join(root, "deploy", "helm", "bedrock-guard", "values.yaml"))
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	if !strings.Contains(string(valsBytes), "env.BG_STATE_BACKEND=dynamodb") {
+		t.Fatalf("values.yaml comment missing env.BG_STATE_BACKEND=dynamodb guidance")
 	}
 }
 
@@ -329,8 +425,6 @@ var (
 	reCFNURI   = regexp.MustCompile(`ContainerImageUri:\n\s+Type:\s+String\n\s+Default:\s+"([^"]+)"`)
 	reChartVer = regexp.MustCompile(`(?m)^version:\s+(\S+)\s*$`)
 	reChartApp = regexp.MustCompile(`(?m)^appVersion:\s+"([^"]+)"\s*$`)
-	reValsRepo = regexp.MustCompile(`(?m)^\s*repository:\s+(\S+)\s*$`)
-	reValsTag  = regexp.MustCompile(`(?m)^\s*tag:\s+"([^"]+)"\s*$`)
 	reTFURI    = regexp.MustCompile(`variable\s+"marketplace_ecr_image_uri"\s+\{[^}]*?\bdefault\s+=\s+"([^"]+)"`)
 )
 
@@ -346,13 +440,22 @@ func readManifestCoordinates(t *testing.T, root string) (cfnURI, chartVer, chart
 	cfn := reCFNURI.FindStringSubmatch(mustRead("deploy/cloudformation/fargate.yaml"))
 	cVer := reChartVer.FindStringSubmatch(mustRead("deploy/helm/bedrock-guard/Chart.yaml"))
 	cApp := reChartApp.FindStringSubmatch(mustRead("deploy/helm/bedrock-guard/Chart.yaml"))
-	vRepo := reValsRepo.FindStringSubmatch(mustRead("deploy/helm/bedrock-guard/values.yaml"))
-	vTag := reValsTag.FindStringSubmatch(mustRead("deploy/helm/bedrock-guard/values.yaml"))
 	tf := reTFURI.FindStringSubmatch(mustRead("deploy/terraform/main.tf"))
-	if len(cfn) < 2 || len(cVer) < 2 || len(cApp) < 2 || len(vRepo) < 2 || len(vTag) < 2 || len(tf) < 2 {
+	if len(cfn) < 2 || len(cVer) < 2 || len(cApp) < 2 || len(tf) < 2 {
 		t.Fatalf("failed to parse one or more manifest coordinates under %s", root)
 	}
-	return cfn[1], cVer[1], cApp[1], vRepo[1] + ":" + vTag[1], tf[1]
+
+	vals := loadHelmValues(t, root)
+	imgMap, ok := vals["image"].(map[string]any)
+	if !ok {
+		t.Fatalf("top-level image mapping missing in values.yaml")
+	}
+	repo, _ := imgMap["repository"].(string)
+	tag, _ := imgMap["tag"].(string)
+	if repo == "" || tag == "" {
+		t.Fatalf("top-level image.repository or image.tag empty in values.yaml: %+v", imgMap)
+	}
+	return cfn[1], cVer[1], cApp[1], repo + ":" + tag, tf[1]
 }
 
 var releaseManagedFiles = []string{
@@ -461,6 +564,60 @@ func TestPrepareMarketplaceReleaseScriptValidationAndAtomicity(t *testing.T) {
 				t.Fatalf("target %q produced cfn=%q helm=%q tf=%q chart=%s/%s, want %q", target, cfn, helm, tf, cVer, cApp, wantURI)
 			}
 		}
+	})
+
+	t.Run("scopes_values_yaml_updates_strictly_to_top_level_image_mapping", func(t *testing.T) {
+		ws := stageReleaseWorkspace(t, srcRoot)
+		valsPath := filepath.Join(ws, "deploy", "helm", "bedrock-guard", "values.yaml")
+		origBytes, err := os.ReadFile(valsPath)
+		if err != nil {
+			t.Fatalf("read values.yaml: %v", err)
+		}
+		// Prepend a separate sidecar mapping and append an exporter mapping with their own repository/tag keys.
+		augmented := "sidecar:\n  repository: example/sidecar\n  tag: \"0.1.0\"\n\n" +
+			string(origBytes) +
+			"\nexporter:\n  repository: example/exporter\n  tag: \"9.9.9\"\n"
+		if err := os.WriteFile(valsPath, []byte(augmented), 0o644); err != nil {
+			t.Fatalf("write augmented values.yaml: %v", err)
+		}
+
+		if out, err := runPrepareScript(t, ws, "sample", "2.3.4"); err != nil {
+			t.Fatalf("prepare script failed on values.yaml with sidecar block: %v\n%s", err, out)
+		}
+
+		const wantURI = "709825985650.dkr.ecr.us-east-1.amazonaws.com/sample/bedrock-guard:2.3.4"
+		cfn, cVer, cApp, helm, tf := readManifestCoordinates(t, ws)
+		if cfn != wantURI || helm != wantURI || tf != wantURI || cVer != "2.3.4" || cApp != "2.3.4" {
+			t.Fatalf("got cfn=%q helm=%q tf=%q chart=%s/%s, want %q", cfn, helm, tf, cVer, cApp, wantURI)
+		}
+
+		parsedVals := loadHelmValues(t, ws)
+		sidecar := parsedVals["sidecar"].(map[string]any)
+		if sidecar["repository"] != "example/sidecar" || sidecar["tag"] != "0.1.0" {
+			t.Fatalf("sidecar mapping was unexpectedly modified: %+v", sidecar)
+		}
+		exporter := parsedVals["exporter"].(map[string]any)
+		if exporter["repository"] != "example/exporter" || exporter["tag"] != "9.9.9" {
+			t.Fatalf("exporter mapping was unexpectedly modified: %+v", exporter)
+		}
+	})
+
+	t.Run("rejects_duplicate_top_level_image_mapping_with_zero_writes", func(t *testing.T) {
+		ws := stageReleaseWorkspace(t, srcRoot)
+		valsPath := filepath.Join(ws, "deploy", "helm", "bedrock-guard", "values.yaml")
+		origBytes, err := os.ReadFile(valsPath)
+		if err != nil {
+			t.Fatalf("read values.yaml: %v", err)
+		}
+		dup := string(origBytes) + "\nimage:\n  repository: example/dup\n  tag: \"0.1.0\"\n"
+		if err := os.WriteFile(valsPath, []byte(dup), 0o644); err != nil {
+			t.Fatalf("write dup values.yaml: %v", err)
+		}
+		before := snapshotFiles(t, ws)
+		if out, err := runPrepareScript(t, ws, "sample", "2.3.4"); err == nil {
+			t.Fatalf("expected duplicate top-level image: mapping to fail, but exited 0:\n%s", out)
+		}
+		assertSnapshotUnchanged(t, ws, before)
 	})
 
 	t.Run("dry_run_modifies_zero_files", func(t *testing.T) {

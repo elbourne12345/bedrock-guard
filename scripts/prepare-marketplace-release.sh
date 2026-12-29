@@ -124,59 +124,144 @@ for p in targets:
     if not p.is_file() or p.is_symlink():
         raise SystemExit(f"ERROR: required deployment manifest missing or not a regular file: {p}")
 
+def extract_or_rewrite_top_level_image(vals_text: str, new_repo=None, new_tag=None):
+    lines = vals_text.splitlines(keepends=True)
+    top_indices = []
+    image_headers = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        leading = len(line) - len(line.lstrip(" "))
+        if line.startswith("\t") or line[leading:].startswith("\t"):
+            raise SystemExit("ERROR: tab indentation is not allowed in deploy/helm/bedrock-guard/values.yaml")
+        if leading == 0:
+            top_indices.append(idx)
+            if re.match(r"^image[ \t]*:", line):
+                if not re.match(r"^image:[ \t]*(?:#.*)?\r?\n?$", line):
+                    raise SystemExit("ERROR: top-level 'image:' in deploy/helm/bedrock-guard/values.yaml must be a block mapping")
+                image_headers.append(idx)
+
+    if len(image_headers) != 1:
+        raise SystemExit(
+            f"ERROR: expected exactly one top-level 'image:' mapping in deploy/helm/bedrock-guard/values.yaml (found {len(image_headers)})"
+        )
+
+    img_hdr = image_headers[0]
+    hdr_pos = top_indices.index(img_hdr)
+    img_end = top_indices[hdr_pos + 1] if hdr_pos + 1 < len(top_indices) else len(lines)
+
+    child_indent = None
+    direct_children = []
+    for idx in range(img_hdr + 1, img_end):
+        line = lines[idx]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if child_indent is None:
+            if indent <= 0:
+                raise SystemExit("ERROR: malformed indentation under top-level 'image:' in deploy/helm/bedrock-guard/values.yaml")
+            child_indent = indent
+        elif indent < child_indent:
+            raise SystemExit("ERROR: inconsistent indentation under top-level 'image:' in deploy/helm/bedrock-guard/values.yaml")
+        if indent == child_indent:
+            direct_children.append(idx)
+
+    if child_indent is None:
+        raise SystemExit("ERROR: top-level 'image:' mapping in deploy/helm/bedrock-guard/values.yaml is empty")
+
+    pad = " " * child_indent
+    repo_re = re.compile(rf"^({pad}repository:[ \t]+)(\S+)([ \t]*(?:#.*)?\r?\n?)$")
+    tag_re = re.compile(rf'^({pad}tag:[ \t]+)"([^"]+)"([ \t]*(?:#.*)?\r?\n?)$')
+    key_probe_re = re.compile(rf"^{pad}(repository|tag)\b")
+
+    repo_hits = []
+    tag_hits = []
+    for idx in direct_children:
+        line = lines[idx]
+        m_probe = key_probe_re.match(line)
+        if not m_probe:
+            continue
+        key_name = m_probe.group(1)
+        if key_name == "repository":
+            m_r = repo_re.match(line)
+            if not m_r:
+                raise SystemExit("ERROR: malformed image.repository entry in deploy/helm/bedrock-guard/values.yaml")
+            repo_hits.append((idx, m_r))
+        elif key_name == "tag":
+            m_t = tag_re.match(line)
+            if not m_t:
+                raise SystemExit("ERROR: malformed image.tag entry in deploy/helm/bedrock-guard/values.yaml")
+            tag_hits.append((idx, m_t))
+
+    if len(repo_hits) != 1 or len(tag_hits) != 1:
+        raise SystemExit("ERROR: failed to match unique image.repository and image.tag under top-level 'image:' in deploy/helm/bedrock-guard/values.yaml")
+
+    repo_idx, repo_m = repo_hits[0]
+    tag_idx, tag_m = tag_hits[0]
+    if new_repo is None and new_tag is None:
+        return repo_m.group(2), tag_m.group(2), vals_text
+
+    out_lines = list(lines)
+    out_lines[repo_idx] = f"{repo_m.group(1)}{new_repo}{repo_m.group(3)}"
+    out_lines[tag_idx] = f'{tag_m.group(1)}"{new_tag}"{tag_m.group(3)}'
+    return new_repo, new_tag, "".join(out_lines)
+
 # 1. deploy/cloudformation/fargate.yaml
 cfn = cfn_path.read_text(encoding="utf-8")
-cfn_new, n_cfn = re.subn(
-    r'(ContainerImageUri:\n\s+Type:\s+String\n\s+Default:\s+)"[^"]+"',
-    rf'\1"{image_uri}"',
-    cfn,
-    count=1,
-)
+cfn_pat = r'(ContainerImageUri:\n[ \t]+Type:[ \t]+String\n[ \t]+Default:[ \t]+)"([^"]+)"'
+if len(re.findall(r'(?m)^[ \t]*ContainerImageUri:[ \t]*$', cfn)) != 1 or len(re.findall(cfn_pat, cfn)) != 1:
+    raise SystemExit("ERROR: failed to match unique ContainerImageUri default in deploy/cloudformation/fargate.yaml")
+cfn_new, n_cfn = re.subn(cfn_pat, rf'\1"{image_uri}"', cfn, count=1)
 if n_cfn != 1:
-    raise SystemExit("ERROR: failed to match ContainerImageUri default in deploy/cloudformation/fargate.yaml")
+    raise SystemExit("ERROR: failed to update ContainerImageUri default in deploy/cloudformation/fargate.yaml")
 
-# 2. deploy/helm/bedrock-guard/Chart.yaml
+# 2. deploy/helm/bedrock-guard/Chart.yaml (strictly top-level column-0 keys)
 chart = chart_path.read_text(encoding="utf-8")
-chart_new, n_ver = re.subn(r'(?m)^version:\s+\S+\s*$', f'version: {version}', chart, count=1)
-chart_new, n_app = re.subn(r'(?m)^appVersion:\s+"[^"]+"\s*$', f'appVersion: "{version}"', chart_new, count=1)
+cver_pat = r'(?m)^version:[ \t]+(\S+)([ \t]*(?:#.*)?)$'
+capp_pat = r'(?m)^appVersion:[ \t]+"([^"]+)"([ \t]*(?:#.*)?)$'
+if (
+    len(re.findall(r'(?m)^version\b', chart)) != 1
+    or len(re.findall(r'(?m)^appVersion\b', chart)) != 1
+    or len(re.findall(cver_pat, chart)) != 1
+    or len(re.findall(capp_pat, chart)) != 1
+):
+    raise SystemExit("ERROR: failed to match unique top-level version/appVersion in deploy/helm/bedrock-guard/Chart.yaml")
+chart_new, n_ver = re.subn(cver_pat, rf'version: {version}\2', chart, count=1)
+chart_new, n_app = re.subn(capp_pat, rf'appVersion: "{version}"\2', chart_new, count=1)
 if n_ver != 1 or n_app != 1:
-    raise SystemExit("ERROR: failed to match version/appVersion in deploy/helm/bedrock-guard/Chart.yaml")
+    raise SystemExit("ERROR: failed to update version/appVersion in deploy/helm/bedrock-guard/Chart.yaml")
 
-# 3. deploy/helm/bedrock-guard/values.yaml
+# 3. deploy/helm/bedrock-guard/values.yaml (strictly top-level image.repository and image.tag)
 vals = vals_path.read_text(encoding="utf-8")
-vals_new, n_repo = re.subn(r'(?m)^(\s*repository:\s+)\S+\s*$', rf'\g<1>{image_repo}', vals, count=1)
-vals_new, n_tag = re.subn(r'(?m)^(\s*tag:\s+)"[^"]+"\s*$', rf'\g<1>"{version}"', vals_new, count=1)
-if n_repo != 1 or n_tag != 1:
-    raise SystemExit("ERROR: failed to match image.repository or image.tag in deploy/helm/bedrock-guard/values.yaml")
+_, _, vals_new = extract_or_rewrite_top_level_image(vals, image_repo, version)
 
 # 4. deploy/terraform/main.tf
 tf = tf_path.read_text(encoding="utf-8")
-tf_new, n_tf = re.subn(
-    r'(variable\s+"marketplace_ecr_image_uri"\s+\{[^}]*?\bdefault\s+=\s+)"[^"]+"',
-    rf'\1"{image_uri}"',
-    tf,
-    count=1,
-)
+tf_pat = r'(variable[ \t]+"marketplace_ecr_image_uri"[ \t]+\{[^}]*?\bdefault[ \t]+=[ \t]+)"([^"]+)"'
+if len(re.findall(r'variable[ \t]+"marketplace_ecr_image_uri"', tf)) != 1 or len(re.findall(tf_pat, tf)) != 1:
+    raise SystemExit("ERROR: failed to match unique marketplace_ecr_image_uri default in deploy/terraform/main.tf")
+tf_new, n_tf = re.subn(tf_pat, rf'\1"{image_uri}"', tf, count=1)
 if n_tf != 1:
-    raise SystemExit("ERROR: failed to match marketplace_ecr_image_uri default in deploy/terraform/main.tf")
+    raise SystemExit("ERROR: failed to update marketplace_ecr_image_uri default in deploy/terraform/main.tf")
 
 # Cross-verify rendered coordinates agree across all four manifests before committing writes.
-m_cfn = re.search(r'ContainerImageUri:\n\s+Type:\s+String\n\s+Default:\s+"([^"]+)"', cfn_new)
-m_cver = re.search(r'(?m)^version:\s+(\S+)\s*$', chart_new)
-m_capp = re.search(r'(?m)^appVersion:\s+"([^"]+)"\s*$', chart_new)
-m_vrepo = re.search(r'(?m)^\s*repository:\s+(\S+)\s*$', vals_new)
-m_vtag = re.search(r'(?m)^\s*tag:\s+"([^"]+)"\s*$', vals_new)
-m_tf = re.search(r'variable\s+"marketplace_ecr_image_uri"\s+\{[^}]*?\bdefault\s+=\s+"([^"]+)"', tf_new)
+m_cfn = re.findall(cfn_pat, cfn_new)
+m_cver = re.findall(cver_pat, chart_new)
+m_capp = re.findall(capp_pat, chart_new)
+v_repo, v_tag, _ = extract_or_rewrite_top_level_image(vals_new)
+m_tf = re.findall(tf_pat, tf_new)
 
-if not all([m_cfn, m_cver, m_capp, m_vrepo, m_vtag, m_tf]):
-    raise SystemExit("ERROR: post-transform coordinate verification failed to parse rendered manifests")
+if not (len(m_cfn) == 1 and len(m_cver) == 1 and len(m_capp) == 1 and len(m_tf) == 1):
+    raise SystemExit("ERROR: post-transform coordinate verification failed to parse unique rendered manifests")
 
-helm_uri = f"{m_vrepo.group(1)}:{m_vtag.group(1)}"
-if not (m_cfn.group(1) == image_uri and m_tf.group(1) == image_uri and helm_uri == image_uri):
+helm_uri = f"{v_repo}:{v_tag}"
+if not (m_cfn[0][1] == image_uri and m_tf[0][1] == image_uri and helm_uri == image_uri):
     raise SystemExit(
-        f"ERROR: rendered image URI mismatch across manifests: cfn={m_cfn.group(1)} helm={helm_uri} tf={m_tf.group(1)}"
+        f"ERROR: rendered image URI mismatch across manifests: cfn={m_cfn[0][1]} helm={helm_uri} tf={m_tf[0][1]}"
     )
-if not (m_cver.group(1) == version and m_capp.group(1) == version):
+if not (m_cver[0][0] == version and m_capp[0][0] == version):
     raise SystemExit("ERROR: rendered Chart.yaml version/appVersion mismatch")
 
 if not dry_run:

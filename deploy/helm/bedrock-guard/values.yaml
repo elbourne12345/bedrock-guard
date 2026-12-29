@@ -1,5 +1,5 @@
 # Default replicaCount is 1 for zero-dependency in-memory budget enforcement.
-# When scaling replicaCount > 1, set env.BG_DYNAMODB_TABLE (and grant table-scoped DynamoDB IRSA permissions).
+# When scaling replicaCount > 1, set both env.BG_STATE_BACKEND=dynamodb and env.BG_DYNAMODB_TABLE=<table-name> (and grant table-scoped DynamoDB IRSA permissions).
 replicaCount: 1
 
 image:
