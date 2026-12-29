@@ -16,7 +16,7 @@ Parameters:
     Description: VPC CIDR allowed to reach the internal Bedrock proxy on port 8080.
   ContainerImageUri:
     Type: String
-    Default: "ghcr.io/elbourne12345/bedrock-guard:1.0.0"
+    Default: "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0"
     Description: AWS Marketplace ECR image URI (or GHCR mirror).
   PrimaryRegion:
     Type: String

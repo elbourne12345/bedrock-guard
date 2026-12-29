@@ -22,7 +22,7 @@ variable "use_aws_marketplace_ecr" {
 
 variable "marketplace_ecr_image_uri" {
   type        = string
-  default     = "709825985650.dkr.ecr.us-east-1.amazonaws.com/bedrock-guard/bedrock-guard:1.0.0"
+  default     = "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0"
   description = "Official AWS Marketplace ECR container URI."
 }
 

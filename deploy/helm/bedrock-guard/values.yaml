@@ -2,7 +2,7 @@ replicaCount: 2
 
 image:
   # Replace with 709825985650.dkr.ecr.<region>.amazonaws.com/<vendor>/bedrock-guard when pulling via AWS Marketplace ECR
-  repository: ghcr.io/elbourne12345/bedrock-guard
+  repository: 709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard
   tag: "1.0.0"
   pullPolicy: IfNotPresent
 
