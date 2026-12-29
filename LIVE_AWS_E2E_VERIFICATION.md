@@ -189,6 +189,7 @@ python3 scripts/verify-live-endpoint.py \
   --region eu-west-2 \
   --expect-backend dynamodb \
   --dynamodb-table "$LEDGER_TABLE" \
+  --max-allowed-hourly-budget-usd 0.05 \
   --model "eu.amazon.nova-lite-v1:0" \
   --cache-model "eu.anthropic.claude-3-5-haiku-20241022-v1:0" \
   --verify-prompt-cache \
@@ -204,12 +205,12 @@ ANTHROPIC_BASE_URL="$ALB_ENDPOINT" ANTHROPIC_API_KEY="sigv4-via-proxy" \
 ```
 
 What `verify-live-endpoint.py` asserts automatically:
-1. `/healthz` (`200`), `/status` (strictly finite `0 < hourlyLimitUsd <= 0.50` on `default` scope across the ALB and every replica, reporting `backend=unknown` until DynamoDB is independently audited if `/status` omits `stateBackend`), `/metrics`, and JSON-RPC `/mcp` (`get_budget_status`).
+1. `/healthz` (`200`), `/status` (strictly finite `0 < hourlyLimitUsd <= 0.05` with exact integer micro-USD agreement on `default` scope across the ALB and every replica, reporting `backend=unknown` until DynamoDB is independently audited if `/status` omits `stateBackend`), `/metrics`, and JSON-RPC `/mcp` (`get_budget_status`).
 2. `boto3` `converse()`, binary `converse_stream()`, and 2-turn forced `toolUse` → `toolResult` round-trip, verifying effective response header `X-Bedrock-Guard-Scope: default`.
 3. Anthropic `/v1/messages` streaming SSE state machine (`message_start` → `content_block_delta` → `message_stop`) and OpenAI `/v1/models` + `/v1/chat/completions` streaming SSE (`[DONE]`), verifying `X-Bedrock-Guard-Scope: default`.
 4. Automatic `cachePoint` injection (`X-Bedrock-Guard-Cache-Injected: 1`, cluster-summed `bedrock_guard_cache_points_injected_total` delta `>= 2` across `--replica-endpoints`) on a `> 6,000`-character system prompt with real upstream Bedrock `cacheReadInputTokens > 0` on Call 2 and cluster-summed `bedrock_guard_cache_saved_usd_total` increase.
 5. Stuck-agent loop breaker (`429` with `X-Bedrock-Guard-Block-Reason: loop_breaker` and cluster-summed `bedrock_guard_loop_trips_total` increment on 4x identical `toolUse` at `$0.00` upstream spend impact while a healthy sibling session succeeds with `200`).
-6. Multi-replica participation & DynamoDB shared budget circuit breaker: verifies `bedrock_guard_requests_total` increased on **both** Fargate tasks, trips `429` (`X-Bedrock-Guard-Block-Reason: budget_exceeded`) across the ALB and directly on **each** replica endpoint, performs a consistent `dynamodb:GetItem` on the exact current `default|h|<UTC-hour>` (and `default|d|<UTC-day>`) row verifying `spent_micros <= 50000`, `spent_micros + next_reservation_micros > 50000`, `rev >= 2`, and valid future `ttl`, and runs a **paginated** `dynamodb:Scan` verifying `op#<id>` deduplication records and their 48-hour TTLs.
+6. Multi-replica participation & DynamoDB shared budget circuit breaker: verifies `bedrock_guard_requests_total` increased on **both** Fargate tasks **before** sending direct post-cap probes, then confirms `429` (`X-Bedrock-Guard-Block-Reason: budget_exceeded`) across the ALB and directly on **each** replica endpoint, performs a consistent `dynamodb:GetItem` on the exact current `default|h|<UTC-hour>` (and `default|d|<UTC-day>`) row verifying `spent_micros <= 50000`, `spent_micros + next_reservation_micros > 50000`, `rev >= 2`, and valid future `ttl`, and runs a **paginated** `dynamodb:Scan` verifying `op#<id>` deduplication records and their 48-hour TTLs.
 
 ---
 
@@ -268,6 +269,7 @@ On the in-VPC runner, prove `429` failover + `eu.*` profile rewrite + per-region
      --endpoint http://127.0.0.1:18082 \
      --region eu-west-2 \
      --expect-backend memory \
+     --max-allowed-hourly-budget-usd 0.05 \
      --model "eu.amazon.nova-lite-v1:0"
    docker stop bg-arm64
    ```

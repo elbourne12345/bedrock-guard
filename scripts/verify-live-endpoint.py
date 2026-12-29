@@ -333,12 +333,17 @@ def validate_target_preflight(
         raise AssertionError(f"/status on {target_url} reported non-empty syncError on scope {scope!r}: {b_doc.get('syncError')}")
 
     hourly_limit = parse_strict_json_usd(b_doc.get("hourlyLimitUsd"), "hourlyLimitUsd", require_positive=True)
-    if not (hourly_limit <= max_hourly_usd):
+    hourly_limit_micros = int(round(hourly_limit * 1_000_000))
+    max_hourly_micros = int(round(max_hourly_usd * 1_000_000))
+    if hourly_limit_micros <= 0 or hourly_limit_micros > max_hourly_micros:
         raise AssertionError(
-            f"SAFETY ABORT: scope {scope!r} hourlyLimitUsd=${hourly_limit:.4f} on {target_url} exceeds --max-allowed-hourly-budget-usd=${max_hourly_usd:.4f}"
+            f"SAFETY ABORT: scope {scope!r} hourlyLimitUsd=${hourly_limit:.6f} ({hourly_limit_micros} micros) on {target_url} "
+            f"exceeds --max-allowed-hourly-budget-usd=${max_hourly_usd:.6f} ({max_hourly_micros} micros)"
         )
+    daily_limit_micros = 0
     if "dailyLimitUsd" in b_doc and b_doc["dailyLimitUsd"] is not None:
-        parse_strict_json_usd(b_doc["dailyLimitUsd"], "dailyLimitUsd", require_positive=False)
+        d_lim = parse_strict_json_usd(b_doc["dailyLimitUsd"], "dailyLimitUsd", require_positive=False)
+        daily_limit_micros = int(round(d_lim * 1_000_000))
     parse_strict_json_usd(b_doc.get("hourlySpentUsd", 0.0), "hourlySpentUsd", require_positive=False)
 
     hour_bucket = str(b_doc.get("hourBucket") or "")
@@ -352,7 +357,7 @@ def validate_target_preflight(
     if code != 200 or b"bedrock_guard_requests_total" not in metrics_raw:
         raise AssertionError(f"/metrics on {target_url} failed or missing bedrock_guard_requests_total")
 
-    return reported_backend, hourly_limit, hour_bucket, day_bucket
+    return reported_backend, hourly_limit_micros, daily_limit_micros, hour_bucket, day_bucket
 
 
 def audit_dynamodb_ledger(
@@ -485,10 +490,11 @@ def run_verification(
     check_urls = list(dict.fromkeys([endpoint] + replica_targets))
     observed_hours: set[str] = set()
     observed_days: set[str] = set()
-    reported_backend = "unknown"
-    hourly_limit = 0.0
+    seen_backends: Dict[str, str] = {}
+    seen_hourly_micros: Dict[str, int] = {}
+    seen_daily_micros: Dict[str, int] = {}
     for u in check_urls:
-        rep_b, h_lim, hb, db = validate_target_preflight(
+        rep_b, h_micros, d_micros, hb, db = validate_target_preflight(
             target_url=u,
             scope=scope,
             expect_backend=expect_backend,
@@ -496,12 +502,30 @@ def run_verification(
             require_stub_mode=require_stub_mode,
             has_independent_ddb_audit=has_ddb_audit,
         )
-        reported_backend = rep_b
-        hourly_limit = h_lim
+        seen_backends[u] = rep_b
+        seen_hourly_micros[u] = h_micros
+        seen_daily_micros[u] = d_micros
         if hb:
             observed_hours.add(hb)
         if db:
             observed_days.add(db)
+
+    if len(set(seen_hourly_micros.values())) != 1:
+        raise AssertionError(
+            f"SAFETY ABORT: conflicting hourlyLimitUsd across endpoints (micros): {seen_hourly_micros}"
+        )
+    if len(set(seen_daily_micros.values())) != 1:
+        raise AssertionError(
+            f"SAFETY ABORT: conflicting dailyLimitUsd across endpoints (micros): {seen_daily_micros}"
+        )
+    if len(set(seen_backends.values())) != 1:
+        raise AssertionError(
+            f"SAFETY ABORT: conflicting stateBackend across endpoints: {seen_backends}"
+        )
+
+    reported_backend = next(iter(seen_backends.values()))
+    hourly_limit_micros = next(iter(seen_hourly_micros.values()))
+    hourly_limit = hourly_limit_micros / 1_000_000.0
 
     mcp_req = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_budget_status", "arguments": {}}}
@@ -754,12 +778,14 @@ def run_verification(
     assert_effective_scope(sib_hdrs, scope, "Healthy sibling session")
     print("[PASS] 6/7 Stuck-agent loop breaker halted runaway thread (429) while healthy sibling succeeded (200)")
 
-    # 7. Multi-replica USD budget cap trip, replica participation & DynamoDB audit
+    # 7. Multi-replica USD budget cap trip, ALB replica participation (before direct probes!) & DynamoDB audit
     rejected_probe_reserve_micros = 0
+    rej_before = 0.0
+    burst_model = "anthropic.claude-opus-4-1-20250805-v1:0" if require_stub_mode else (cache_model if verify_cache else model)
+    burst_prompt = "Provide a concise 120-word explanation of two-phase distributed budget reservations." * (8 if require_stub_mode else 1)
+
     if trip_cap:
         rej_before, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_budget_rejections_total")
-        burst_model = "anthropic.claude-opus-4-1-20250805-v1:0" if require_stub_mode else (cache_model if verify_cache else model)
-        burst_prompt = "Provide a concise 120-word explanation of two-phase distributed budget reservations." * (8 if require_stub_mode else 1)
         burst_body = json.dumps(
             {"model": burst_model, "max_tokens": 512, "messages": [{"role": "user", "content": burst_prompt}]}
         ).encode("utf-8")
@@ -784,7 +810,19 @@ def run_verification(
         if not saw_429:
             raise AssertionError("Budget cap did not trip HTTP 429 (budget_exceeded) within bounded request waves")
 
-        # Confirm post-cap rejection on primary endpoint AND directly on every individual replica endpoint!
+    # Verify every replica participated in serving ALB traffic BEFORE any direct per-replica probes are sent
+    # (direct probes increment each server's request counter even on 429 rejections).
+    _, reqs_after_alb_per_replica = scrape_cluster_metric(replica_targets, "bedrock_guard_requests_total")
+    for r_url in replica_targets:
+        delta_reqs = reqs_after_alb_per_replica[r_url] - reqs_before_per_replica[r_url]
+        if delta_reqs <= 0:
+            raise AssertionError(
+                f"ALB participation failure: replica {r_url} served 0 requests via {endpoint} "
+                f"(expected all {expected_replicas} replicas to participate before direct probes)"
+            )
+
+    if trip_cap:
+        # Separate assertion: confirm post-cap 429 rejection on primary endpoint AND directly on every replica!
         probe_payload = json.dumps(
             {"model": burst_model, "max_tokens": 512, "messages": [{"role": "user", "content": burst_prompt}]}
         ).encode("utf-8")
@@ -810,15 +848,6 @@ def run_verification(
         if rej_after - rej_before < 1:
             raise AssertionError("Expected cluster-wide bedrock_guard_budget_rejections_total to increment after cap trip")
 
-    # Verify every replica participated in serving requests during the run
-    _, reqs_after_per_replica = scrape_cluster_metric(replica_targets, "bedrock_guard_requests_total")
-    for r_url in replica_targets:
-        delta_reqs = reqs_after_per_replica[r_url] - reqs_before_per_replica[r_url]
-        if delta_reqs <= 0:
-            raise AssertionError(
-                f"Replica {r_url} served 0 requests during verification (expected all {expected_replicas} replicas to participate)"
-            )
-
     # Refresh /status buckets after traffic in case a UTC hour boundary rolled during execution
     _, _, post_status_raw = http_request("GET", f"{endpoint}/status")
     post_b = find_scope_budget(json.loads(post_status_raw.decode("utf-8")), scope)
@@ -839,7 +868,7 @@ def run_verification(
             scope=scope,
             expected_hour_buckets=observed_hours,
             expected_day_buckets=observed_days,
-            hourly_limit_micros=int(round(hourly_limit * 1_000_000)),
+            hourly_limit_micros=hourly_limit_micros,
             rejected_probe_reserve_micros=max(1, rejected_probe_reserve_micros),
             expect_cap_tripped=trip_cap,
         )
@@ -1181,6 +1210,46 @@ def run_offline_self_test() -> None:
         _SelfTestMockHandler.omit_state_backend = True
         expect_preflight_abort("missing_state_backend_without_ddb_evidence", expect_backend="dynamodb", dynamodb_table="")
         expect_preflight_abort("missing_state_backend_expect_memory", expect_backend="memory")
+
+        # 3b. Conflicting caps ($0.05 vs $0.40, both <= $0.50 ceiling) must abort preflight in BOTH replica orders!
+        _reset_selftest_state()
+
+        class _Conflict40MockHandler(_SelfTestMockHandler):
+            lock = threading.Lock()
+            requests_total = 0
+            inference_attempts = 0
+            spent_micros = 0
+            hourly_limit_micros = 400_000  # $0.40
+            loop_trips = 0
+            cache_points_injected = 0
+            cache_saved_usd = 0.0
+            budget_rejections = 0
+            seen_cache_prompts: set[str] = set()
+            omit_state_backend = False
+            override_budgets = None
+
+        srv40 = ThreadingHTTPServer(("127.0.0.1", 0), _Conflict40MockHandler)
+        t40 = threading.Thread(target=srv40.serve_forever, daemon=True)
+        t40.start()
+        try:
+            url40 = f"http://127.0.0.1:{srv40.server_address[1]}"
+            expect_preflight_abort(
+                "conflicting_caps_order_05_40",
+                replica_targets=[base_url, url40],
+                expected_replicas=2,
+                max_hourly_usd=0.50,
+            )
+            expect_preflight_abort(
+                "conflicting_caps_order_40_05",
+                replica_targets=[url40, base_url],
+                expected_replicas=2,
+                max_hourly_usd=0.50,
+            )
+            if _Conflict40MockHandler.inference_attempts != 0:
+                raise AssertionError("conflicting-cap replica received unexpected inference request")
+        finally:
+            srv40.shutdown()
+            srv40.server_close()
 
         # 4. Full 7-stage end-to-end verification including missing stateBackend independently proven via paginated DynamoDB audit
         #    and settled spend (45,000 micros) stopping below 50,000 cap due to 9,000-micro reservation headroom!

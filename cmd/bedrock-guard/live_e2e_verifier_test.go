@@ -139,27 +139,103 @@ func TestLiveEndpointVerifierScriptOfflineSelfTestAndMultiReplicaStubCluster(t *
 		}
 	}
 
-	// 3. An idle 3rd replica that received 0 requests from the ALB must fail the multi-replica participation check!
-	rt3, err := router.New(context.Background(), cfg, router.Options{})
+	// 3. Negative control WITH --trip-budget-cap enabled: if the ALB routes 100% of traffic to replica 1
+	//    (sending zero ALB requests to replica 2), verification MUST still fail on ALB participation
+	//    even though both replicas share the capped ledger and would reject direct post-cap probes!
+	capLedger := ledger.NewMemory(cfg, nil)
+	defer capLedger.Close()
+	c1Rt, err := router.New(context.Background(), cfg, router.Options{})
 	if err != nil {
-		t.Fatalf("new router 3: %v", err)
+		t.Fatalf("new c1Rt: %v", err)
 	}
-	idleLedger := ledger.NewMemory(cfg, nil)
-	defer idleLedger.Close()
-	ts3 := httptest.NewServer(proxy.NewServer(cfg, cat, rt3, idleLedger, loopguard.New(nil), nil))
-	defer ts3.Close()
+	c2Rt, err := router.New(context.Background(), cfg, router.Options{})
+	if err != nil {
+		t.Fatalf("new c2Rt: %v", err)
+	}
+	capTS1 := httptest.NewServer(proxy.NewServer(cfg, cat, c1Rt, capLedger, loopguard.New(nil), nil))
+	defer capTS1.Close()
+	capTS2 := httptest.NewServer(proxy.NewServer(cfg, cat, c2Rt, capLedger, loopguard.New(nil), nil))
+	defer capTS2.Close()
 
-	idleCmd := exec.Command(
+	capU1, _ := url.Parse(capTS1.URL)
+	capRP1 := httputil.NewSingleHostReverseProxy(capU1)
+	oneSidedALB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capRP1.ServeHTTP(w, r)
+	}))
+	defer oneSidedALB.Close()
+
+	oneSidedCmd := exec.Command(
 		"python3",
 		script,
-		"--offline-against-stub-endpoint", alb.URL,
-		"--expected-replicas", "3",
-		"--replica-endpoints", ts1.URL+","+ts2.URL+","+ts3.URL,
+		"--offline-against-stub-endpoint", oneSidedALB.URL,
+		"--expected-replicas", "2",
+		"--replica-endpoints", capTS1.URL+","+capTS2.URL,
 		"--expect-backend", "memory",
+		"--trip-budget-cap",
 	)
-	idleCmd.Dir = root
-	if idleOut, idleErr := idleCmd.CombinedOutput(); idleErr == nil {
-		t.Fatalf("expected non-participating 3rd replica to fail verification, but exited 0:\n%s", string(idleOut))
+	oneSidedCmd.Dir = root
+	oneSidedOutBytes, oneSidedErr := oneSidedCmd.CombinedOutput()
+	oneSidedOut := string(oneSidedOutBytes)
+	if oneSidedErr == nil {
+		t.Fatalf("expected one-sided ALB with --trip-budget-cap to fail participation check, but exited 0:\n%s", oneSidedOut)
+	}
+	if !strings.Contains(oneSidedOut, "ALB participation failure") || !strings.Contains(oneSidedOut, capTS2.URL) {
+		t.Fatalf("expected specific ALB participation failure naming %s, got:\n%s", capTS2.URL, oneSidedOut)
+	}
+
+	// 4. Conflicting replica caps ($0.05 vs $0.40, both under $0.50 ceiling) must fail preflight in BOTH replica orders
+	//    with zero inference requests sent!
+	cfg40 := cfg
+	cfg40Scopes := make(map[string]config.ScopeConfig, len(cfg.Scopes))
+	for k, v := range cfg.Scopes {
+		cfg40Scopes[k] = v
+	}
+	sc40 := cfg40Scopes["default"]
+	sc40.HourlyUSD = 0.40
+	cfg40Scopes["default"] = sc40
+	cfg40.Scopes = cfg40Scopes
+
+	rt40, err := router.New(context.Background(), cfg40, router.Options{})
+	if err != nil {
+		t.Fatalf("new rt40: %v", err)
+	}
+	ldg40 := ledger.NewMemory(cfg40, nil)
+	defer ldg40.Close()
+	var conflictReqs atomic.Int64
+	srv40 := proxy.NewServer(cfg40, cat, rt40, ldg40, loopguard.New(nil), nil)
+	ts40 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path != "/mcp" {
+			conflictReqs.Add(1)
+		}
+		srv40.ServeHTTP(w, r)
+	}))
+	defer ts40.Close()
+
+	for _, replicaList := range []string{
+		capTS1.URL + "," + ts40.URL,
+		ts40.URL + "," + capTS1.URL,
+	} {
+		conflictCmd := exec.Command(
+			"python3",
+			script,
+			"--offline-against-stub-endpoint", oneSidedALB.URL,
+			"--expected-replicas", "2",
+			"--replica-endpoints", replicaList,
+			"--expect-backend", "memory",
+			"--max-allowed-hourly-budget-usd", "0.50",
+		)
+		conflictCmd.Dir = root
+		cOutBytes, cErr := conflictCmd.CombinedOutput()
+		cOut := string(cOutBytes)
+		if cErr == nil {
+			t.Fatalf("expected conflicting replica caps (%s) to fail preflight, but exited 0:\n%s", replicaList, cOut)
+		}
+		if !strings.Contains(cOut, "conflicting hourlyLimitUsd across endpoints") {
+			t.Fatalf("expected conflicting hourlyLimitUsd error for (%s), got:\n%s", replicaList, cOut)
+		}
+		if got := conflictReqs.Load(); got != 0 {
+			t.Fatalf("expected 0 inference requests during conflicting-cap preflight abort, got %d", got)
+		}
 	}
 
 	// 4. Missing opt-in, non-default --scope, NaN/Inf ceilings, abbreviated flags, mismatched replica counts, and bad URLs must fail closed.
