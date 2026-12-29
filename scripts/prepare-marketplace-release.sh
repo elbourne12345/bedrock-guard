@@ -124,79 +124,222 @@ for p in targets:
     if not p.is_file() or p.is_symlink():
         raise SystemExit(f"ERROR: required deployment manifest missing or not a regular file: {p}")
 
-def extract_or_rewrite_top_level_image(vals_text: str, new_repo=None, new_tag=None):
-    lines = vals_text.splitlines(keepends=True)
-    top_indices = []
-    image_headers = []
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
+YAML_SIMPLE_ESCAPES = {
+    "\\": "\\",
+    '"': '"',
+    "/": "/",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    "0": "\x00",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+
+def decode_yaml_mapping_key(rest: str, label: str):
+    """Decodes a YAML block-mapping key at a known indentation level.
+    Returns (decoded_key, is_canonical_plain) or raises SystemExit on invalid/complex syntax."""
+    if not rest or rest[0] in ("{", "[", "?", "!", "&", "*"):
+        raise SystemExit(f"ERROR: unsupported complex, tagged, anchored, or flow YAML syntax in {label}: {rest!r}")
+
+    if rest[0] == '"':
+        buf = []
+        i = 1
+        n = len(rest)
+        closed = False
+        while i < n:
+            ch = rest[i]
+            if ch == '"':
+                closed = True
+                i += 1
+                break
+            if ch == "\\":
+                i += 1
+                if i >= n:
+                    raise SystemExit(f"ERROR: unterminated escape in double-quoted YAML key in {label}")
+                esc = rest[i]
+                if esc in YAML_SIMPLE_ESCAPES:
+                    buf.append(YAML_SIMPLE_ESCAPES[esc])
+                    i += 1
+                elif esc == "x" and i + 2 < n:
+                    try:
+                        buf.append(chr(int(rest[i + 1 : i + 3], 16)))
+                    except ValueError:
+                        raise SystemExit(f"ERROR: invalid \\x escape in YAML key in {label}")
+                    i += 3
+                elif esc == "u" and i + 4 < n:
+                    try:
+                        buf.append(chr(int(rest[i + 1 : i + 5], 16)))
+                    except ValueError:
+                        raise SystemExit(f"ERROR: invalid \\u escape in YAML key in {label}")
+                    i += 5
+                elif esc == "U" and i + 8 < n:
+                    try:
+                        buf.append(chr(int(rest[i + 1 : i + 9], 16)))
+                    except ValueError:
+                        raise SystemExit(f"ERROR: invalid \\U escape in YAML key in {label}")
+                    i += 9
+                else:
+                    raise SystemExit(f"ERROR: unsupported escape \\{esc} in double-quoted YAML key in {label}")
+            else:
+                buf.append(ch)
+                i += 1
+        if not closed:
+            raise SystemExit(f"ERROR: unterminated double-quoted YAML key in {label}")
+        tail = rest[i:]
+        m_tail = re.match(r"^[ \t]*:(?:[ \t].*)?$", tail)
+        if not m_tail:
+            raise SystemExit(f"ERROR: malformed mapping separator after double-quoted YAML key in {label}")
+        return "".join(buf), False
+
+    if rest[0] == "'":
+        buf = []
+        i = 1
+        n = len(rest)
+        closed = False
+        while i < n:
+            ch = rest[i]
+            if ch == "'":
+                if i + 1 < n and rest[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                else:
+                    closed = True
+                    i += 1
+                    break
+            else:
+                buf.append(ch)
+                i += 1
+        if not closed:
+            raise SystemExit(f"ERROR: unterminated single-quoted YAML key in {label}")
+        tail = rest[i:]
+        if not re.match(r"^[ \t]*:(?:[ \t].*)?$", tail):
+            raise SystemExit(f"ERROR: malformed mapping separator after single-quoted YAML key in {label}")
+        return "".join(buf), False
+
+    m_plain = re.match(r"^([^:#\r\n]+?):(?:[ \t].*)?$", rest)
+    if not m_plain:
+        raise SystemExit(f"ERROR: expected YAML mapping key at indentation level in {label}: {rest!r}")
+    raw_token = m_plain.group(1)
+    key = raw_token.rstrip(" \t")
+    if not key or key == "<<" or any(c in key for c in ('"', "'")):
+        raise SystemExit(f"ERROR: unsupported or merge YAML key {raw_token!r} in {label}")
+    is_canonical = (key == raw_token)
+    return key, is_canonical
+
+def check_yaml_no_tabs_or_multidoc(lines, label: str):
+    for line in lines:
+        raw_no_nl = line.rstrip("\r\n")
+        stripped = raw_no_nl.strip(" \t")
         if not stripped or stripped.startswith("#"):
             continue
-        leading = len(line) - len(line.lstrip(" "))
-        if line.startswith("\t") or line[leading:].startswith("\t"):
-            raise SystemExit("ERROR: tab indentation is not allowed in deploy/helm/bedrock-guard/values.yaml")
-        if leading == 0:
-            top_indices.append(idx)
-            if re.match(r"^image[ \t]*:", line):
-                if not re.match(r"^image:[ \t]*(?:#.*)?\r?\n?$", line):
-                    raise SystemExit("ERROR: top-level 'image:' in deploy/helm/bedrock-guard/values.yaml must be a block mapping")
-                image_headers.append(idx)
+        if len(raw_no_nl) - len(raw_no_nl.lstrip(" \t")) != len(raw_no_nl) - len(raw_no_nl.lstrip(" ")):
+            raise SystemExit(f"ERROR: tab indentation is not allowed in {label}")
+        if raw_no_nl == stripped and (
+            stripped in ("---", "...")
+            or stripped.startswith("--- ")
+            or stripped.startswith("... ")
+            or stripped.startswith("%")
+        ):
+            raise SystemExit(f"ERROR: multi-document YAML markers or directives are not supported in {label}")
 
-    if len(image_headers) != 1:
-        raise SystemExit(
-            f"ERROR: expected exactly one top-level 'image:' mapping in deploy/helm/bedrock-guard/values.yaml (found {len(image_headers)})"
-        )
+def extract_or_rewrite_top_level_image(vals_text: str, new_repo=None, new_tag=None):
+    label = "deploy/helm/bedrock-guard/values.yaml"
+    lines = vals_text.splitlines(keepends=True)
+    check_yaml_no_tabs_or_multidoc(lines, label)
 
-    img_hdr = image_headers[0]
+    top_entries = []  # (idx, key, is_canonical)
+    seen_top_keys = set()
+    for idx, line in enumerate(lines):
+        raw_no_nl = line.rstrip("\r\n")
+        stripped = raw_no_nl.strip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_no_nl) - len(raw_no_nl.lstrip(" "))
+        if indent == 0:
+            if stripped == "-" or stripped.startswith("- ") or stripped.startswith("-\t"):
+                if not top_entries:
+                    raise SystemExit(f"ERROR: top-level sequence is invalid in {label}")
+                continue
+            key, is_canonical = decode_yaml_mapping_key(raw_no_nl, label)
+            if key in seen_top_keys:
+                raise SystemExit(f"ERROR: duplicate top-level YAML key '{key}' in {label}")
+            seen_top_keys.add(key)
+            top_entries.append((idx, key, is_canonical))
+
+    image_entries = [(idx, is_can) for idx, key, is_can in top_entries if key == "image"]
+    if len(image_entries) != 1:
+        raise SystemExit(f"ERROR: expected exactly one top-level 'image:' mapping in {label} (found {len(image_entries)})")
+
+    img_hdr, img_canonical = image_entries[0]
+    if not img_canonical or not re.match(r"^image:[ \t]*(?:#.*)?\r?\n?$", lines[img_hdr]):
+        raise SystemExit(f"ERROR: top-level 'image:' in {label} must be an unquoted block mapping header")
+
+    top_indices = [idx for idx, _, _ in top_entries]
     hdr_pos = top_indices.index(img_hdr)
     img_end = top_indices[hdr_pos + 1] if hdr_pos + 1 < len(top_indices) else len(lines)
 
     child_indent = None
     direct_children = []
     for idx in range(img_hdr + 1, img_end):
-        line = lines[idx]
-        stripped = line.strip()
+        raw_no_nl = lines[idx].rstrip("\r\n")
+        stripped = raw_no_nl.strip(" ")
         if not stripped or stripped.startswith("#"):
             continue
-        indent = len(line) - len(line.lstrip(" "))
+        indent = len(raw_no_nl) - len(raw_no_nl.lstrip(" "))
         if child_indent is None:
             if indent <= 0:
-                raise SystemExit("ERROR: malformed indentation under top-level 'image:' in deploy/helm/bedrock-guard/values.yaml")
+                raise SystemExit(f"ERROR: malformed indentation under top-level 'image:' in {label}")
             child_indent = indent
         elif indent < child_indent:
-            raise SystemExit("ERROR: inconsistent indentation under top-level 'image:' in deploy/helm/bedrock-guard/values.yaml")
+            raise SystemExit(f"ERROR: inconsistent indentation under top-level 'image:' in {label}")
         if indent == child_indent:
+            if stripped == "-" or stripped.startswith("- ") or stripped.startswith("-\t"):
+                if not direct_children:
+                    raise SystemExit(f"ERROR: sequence directly under 'image:' is invalid in {label}")
+                continue
             direct_children.append(idx)
 
     if child_indent is None:
-        raise SystemExit("ERROR: top-level 'image:' mapping in deploy/helm/bedrock-guard/values.yaml is empty")
+        raise SystemExit(f"ERROR: top-level 'image:' mapping in {label} is empty")
 
     pad = " " * child_indent
     repo_re = re.compile(rf"^({pad}repository:[ \t]+)(\S+)([ \t]*(?:#.*)?\r?\n?)$")
     tag_re = re.compile(rf'^({pad}tag:[ \t]+)"([^"]+)"([ \t]*(?:#.*)?\r?\n?)$')
-    key_probe_re = re.compile(rf"^{pad}(repository|tag)\b")
 
+    seen_child_keys = set()
     repo_hits = []
     tag_hits = []
     for idx in direct_children:
         line = lines[idx]
-        m_probe = key_probe_re.match(line)
-        if not m_probe:
-            continue
-        key_name = m_probe.group(1)
-        if key_name == "repository":
-            m_r = repo_re.match(line)
+        rest = line.rstrip("\r\n")[child_indent:]
+        ckey, c_canonical = decode_yaml_mapping_key(rest, f"{label} (image)")
+        if ckey in seen_child_keys:
+            raise SystemExit(f"ERROR: duplicate YAML key 'image.{ckey}' in {label}")
+        seen_child_keys.add(ckey)
+
+        if ckey == "repository":
+            m_r = repo_re.match(line) if c_canonical else None
             if not m_r:
-                raise SystemExit("ERROR: malformed image.repository entry in deploy/helm/bedrock-guard/values.yaml")
+                raise SystemExit(f"ERROR: image.repository must be a canonical unquoted scalar in {label}")
             repo_hits.append((idx, m_r))
-        elif key_name == "tag":
-            m_t = tag_re.match(line)
+        elif ckey == "tag":
+            m_t = tag_re.match(line) if c_canonical else None
             if not m_t:
-                raise SystemExit("ERROR: malformed image.tag entry in deploy/helm/bedrock-guard/values.yaml")
+                raise SystemExit(f"ERROR: image.tag must be a canonical double-quoted string in {label}")
             tag_hits.append((idx, m_t))
 
     if len(repo_hits) != 1 or len(tag_hits) != 1:
-        raise SystemExit("ERROR: failed to match unique image.repository and image.tag under top-level 'image:' in deploy/helm/bedrock-guard/values.yaml")
+        raise SystemExit(f"ERROR: failed to match unique image.repository and image.tag under top-level 'image:' in {label}")
 
     repo_idx, repo_m = repo_hits[0]
     tag_idx, tag_m = tag_hits[0]
@@ -208,39 +351,72 @@ def extract_or_rewrite_top_level_image(vals_text: str, new_repo=None, new_tag=No
     out_lines[tag_idx] = f'{tag_m.group(1)}"{new_tag}"{tag_m.group(3)}'
     return new_repo, new_tag, "".join(out_lines)
 
+def validate_unique_yaml_mapping_keys(text: str, target_indent: int, start_idx: int, end_idx: int, label: str):
+    lines = text.splitlines(keepends=True)
+    check_yaml_no_tabs_or_multidoc(lines, label)
+    seen = {}
+    for idx in range(start_idx, end_idx):
+        raw_no_nl = lines[idx].rstrip("\r\n")
+        stripped = raw_no_nl.strip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_no_nl) - len(raw_no_nl.lstrip(" "))
+        if indent == target_indent:
+            if stripped == "-" or stripped.startswith("- ") or stripped.startswith("-\t"):
+                if not seen:
+                    raise SystemExit(f"ERROR: unexpected YAML sequence at indent {target_indent} in {label}")
+                continue
+            key, is_can = decode_yaml_mapping_key(raw_no_nl[target_indent:], label)
+            if key in seen:
+                raise SystemExit(f"ERROR: duplicate YAML key '{key}' in {label}")
+            seen[key] = (idx, is_can)
+    return seen
+
 # 1. deploy/cloudformation/fargate.yaml
 cfn = cfn_path.read_text(encoding="utf-8")
+cfn_lines = cfn.splitlines(keepends=True)
+cfn_top = validate_unique_yaml_mapping_keys(cfn, 0, 0, len(cfn_lines), "deploy/cloudformation/fargate.yaml")
+if "Parameters" not in cfn_top or not cfn_top["Parameters"][1]:
+    raise SystemExit("ERROR: missing canonical top-level Parameters mapping in deploy/cloudformation/fargate.yaml")
+param_hdr = cfn_top["Parameters"][0]
+cfn_top_idxs = sorted(idx for idx, _ in cfn_top.values())
+param_pos = cfn_top_idxs.index(param_hdr)
+param_end = cfn_top_idxs[param_pos + 1] if param_pos + 1 < len(cfn_top_idxs) else len(cfn_lines)
+cfn_params = validate_unique_yaml_mapping_keys(cfn, 2, param_hdr + 1, param_end, "deploy/cloudformation/fargate.yaml (Parameters)")
+if "ContainerImageUri" not in cfn_params or not cfn_params["ContainerImageUri"][1]:
+    raise SystemExit("ERROR: missing canonical Parameters.ContainerImageUri in deploy/cloudformation/fargate.yaml")
+
 cfn_pat = r'(ContainerImageUri:\n[ \t]+Type:[ \t]+String\n[ \t]+Default:[ \t]+)"([^"]+)"'
-if len(re.findall(r'(?m)^[ \t]*ContainerImageUri:[ \t]*$', cfn)) != 1 or len(re.findall(cfn_pat, cfn)) != 1:
+if len(re.findall(cfn_pat, cfn)) != 1:
     raise SystemExit("ERROR: failed to match unique ContainerImageUri default in deploy/cloudformation/fargate.yaml")
 cfn_new, n_cfn = re.subn(cfn_pat, rf'\1"{image_uri}"', cfn, count=1)
 if n_cfn != 1:
     raise SystemExit("ERROR: failed to update ContainerImageUri default in deploy/cloudformation/fargate.yaml")
 
-# 2. deploy/helm/bedrock-guard/Chart.yaml (strictly top-level column-0 keys)
+# 2. deploy/helm/bedrock-guard/Chart.yaml (strictly top-level column-0 keys, rejecting quoted duplicates)
 chart = chart_path.read_text(encoding="utf-8")
+chart_lines = chart.splitlines(keepends=True)
+chart_top = validate_unique_yaml_mapping_keys(chart, 0, 0, len(chart_lines), "deploy/helm/bedrock-guard/Chart.yaml")
+if "version" not in chart_top or not chart_top["version"][1] or "appVersion" not in chart_top or not chart_top["appVersion"][1]:
+    raise SystemExit("ERROR: missing canonical top-level version/appVersion in deploy/helm/bedrock-guard/Chart.yaml")
+
 cver_pat = r'(?m)^version:[ \t]+(\S+)([ \t]*(?:#.*)?)$'
 capp_pat = r'(?m)^appVersion:[ \t]+"([^"]+)"([ \t]*(?:#.*)?)$'
-if (
-    len(re.findall(r'(?m)^version\b', chart)) != 1
-    or len(re.findall(r'(?m)^appVersion\b', chart)) != 1
-    or len(re.findall(cver_pat, chart)) != 1
-    or len(re.findall(capp_pat, chart)) != 1
-):
+if len(re.findall(cver_pat, chart)) != 1 or len(re.findall(capp_pat, chart)) != 1:
     raise SystemExit("ERROR: failed to match unique top-level version/appVersion in deploy/helm/bedrock-guard/Chart.yaml")
 chart_new, n_ver = re.subn(cver_pat, rf'version: {version}\2', chart, count=1)
 chart_new, n_app = re.subn(capp_pat, rf'appVersion: "{version}"\2', chart_new, count=1)
 if n_ver != 1 or n_app != 1:
     raise SystemExit("ERROR: failed to update version/appVersion in deploy/helm/bedrock-guard/Chart.yaml")
 
-# 3. deploy/helm/bedrock-guard/values.yaml (strictly top-level image.repository and image.tag)
+# 3. deploy/helm/bedrock-guard/values.yaml (strictly top-level image.repository and image.tag, rejecting quoted duplicates)
 vals = vals_path.read_text(encoding="utf-8")
 _, _, vals_new = extract_or_rewrite_top_level_image(vals, image_repo, version)
 
 # 4. deploy/terraform/main.tf
 tf = tf_path.read_text(encoding="utf-8")
 tf_pat = r'(variable[ \t]+"marketplace_ecr_image_uri"[ \t]+\{[^}]*?\bdefault[ \t]+=[ \t]+)"([^"]+)"'
-if len(re.findall(r'variable[ \t]+"marketplace_ecr_image_uri"', tf)) != 1 or len(re.findall(tf_pat, tf)) != 1:
+if len(re.findall(r'variable[ \t]+["\']marketplace_ecr_image_uri["\']', tf)) != 1 or len(re.findall(tf_pat, tf)) != 1:
     raise SystemExit("ERROR: failed to match unique marketplace_ecr_image_uri default in deploy/terraform/main.tf")
 tf_new, n_tf = re.subn(tf_pat, rf'\1"{image_uri}"', tf, count=1)
 if n_tf != 1:

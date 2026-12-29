@@ -1,10 +1,22 @@
-{{- $stateBackend := "" -}}
-{{- $ddbTable := "" -}}
-{{- if .Values.env -}}
-{{- $stateBackend = trim (printf "%v" (default "" (index .Values.env "BG_STATE_BACKEND"))) -}}
-{{- $ddbTable = trim (printf "%v" (default "" (index .Values.env "BG_DYNAMODB_TABLE"))) -}}
+{{- $rawStateBackend := "" -}}
+{{- $rawDdbTable := "" -}}
+{{- range $k, $v := .Values.env -}}
+{{- if eq $k "BG_STATE_BACKEND" -}}{{- $rawStateBackend = printf "%v" $v -}}{{- end -}}
+{{- if eq $k "BG_DYNAMODB_TABLE" -}}{{- $rawDdbTable = printf "%v" $v -}}{{- end -}}
 {{- end -}}
-{{- if and (gt (int .Values.replicaCount) 1) (or (ne $stateBackend "dynamodb") (eq $ddbTable "")) -}}
+{{- if ne $rawStateBackend (trim $rawStateBackend) -}}
+{{- fail "bedrock-guard: env.BG_STATE_BACKEND must not contain leading or trailing whitespace" -}}
+{{- end -}}
+{{- if and (ne $rawStateBackend "") (ne $rawStateBackend "memory") (ne $rawStateBackend "dynamodb") -}}
+{{- fail "bedrock-guard: env.BG_STATE_BACKEND must be 'memory' or 'dynamodb'" -}}
+{{- end -}}
+{{- if ne $rawDdbTable (trim $rawDdbTable) -}}
+{{- fail "bedrock-guard: env.BG_DYNAMODB_TABLE must not contain leading or trailing whitespace" -}}
+{{- end -}}
+{{- if and (eq $rawStateBackend "dynamodb") (eq $rawDdbTable "") -}}
+{{- fail "bedrock-guard: env.BG_DYNAMODB_TABLE must be non-empty when env.BG_STATE_BACKEND=dynamodb" -}}
+{{- end -}}
+{{- if and (gt (int .Values.replicaCount) 1) (or (ne $rawStateBackend "dynamodb") (eq $rawDdbTable "")) -}}
 {{- fail "bedrock-guard: replicaCount > 1 requires env.BG_STATE_BACKEND=dynamodb and a non-blank env.BG_DYNAMODB_TABLE so all pods share a single DynamoDB budget ledger (or set replicaCount=1 for in-memory mode)" -}}
 {{- end -}}
 apiVersion: apps/v1

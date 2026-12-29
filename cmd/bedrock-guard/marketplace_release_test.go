@@ -55,6 +55,9 @@ func renderHelmManifests(rawTemplate string, values map[string]any, releaseName 
 		"trim":   strings.TrimSpace,
 		"printf": fmt.Sprintf,
 		"quote": func(v any) string {
+			if v == nil {
+				return "\"\""
+			}
 			return strconv.Quote(fmt.Sprint(v))
 		},
 		"toYaml": func(v any) (string, error) {
@@ -312,54 +315,99 @@ func TestHelmRenderedServiceAndReplicaBackendGuard(t *testing.T) {
 		t.Fatalf("AWS_MARKETPLACE_DEPLOYMENT.md Section 3.4 missing --set env.BG_STATE_BACKEND=dynamodb")
 	}
 
-	// 2. replicaCount > 1 must fail fast unless BOTH BG_STATE_BACKEND=dynamodb AND non-blank BG_DYNAMODB_TABLE are set.
-	invalidMultiCases := []struct {
-		name string
-		edit func(v map[string]any)
+	// 2. replicaCount > 1 must fail fast unless BOTH exact BG_STATE_BACKEND=dynamodb AND unpadded BG_DYNAMODB_TABLE are set,
+	// and padded or unsupported backend/table strings must fail rendering even on single-replica deployments.
+	invalidHelmCases := []struct {
+		name     string
+		replicas int
+		edit     func(v map[string]any)
 	}{
 		{
-			name: "no_backend_no_table",
-			edit: func(v map[string]any) {},
+			name:     "multi_no_backend_no_table",
+			replicas: 2,
+			edit:     func(v map[string]any) {},
 		},
 		{
-			name: "table_only_missing_BG_STATE_BACKEND",
+			name:     "multi_table_only_missing_BG_STATE_BACKEND",
+			replicas: 2,
 			edit: func(v map[string]any) {
 				v["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = "bedrock-guard-ledger"
 			},
 		},
 		{
-			name: "table_with_explicit_memory_backend",
+			name:     "multi_table_with_explicit_memory_backend",
+			replicas: 2,
 			edit: func(v map[string]any) {
 				v["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = "bedrock-guard-ledger"
 				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "memory"
 			},
 		},
 		{
-			name: "dynamodb_backend_with_missing_table",
+			name:     "multi_padded_BG_STATE_BACKEND",
+			replicas: 2,
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = "bedrock-guard-ledger"
+				v["env"].(map[string]any)["BG_STATE_BACKEND"] = " dynamodb "
+			},
+		},
+		{
+			name:     "multi_padded_BG_DYNAMODB_TABLE",
+			replicas: 2,
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "dynamodb"
+				v["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = " bedrock-guard-ledger "
+			},
+		},
+		{
+			name:     "multi_dynamodb_backend_with_missing_table",
+			replicas: 2,
 			edit: func(v map[string]any) {
 				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "dynamodb"
 			},
 		},
 		{
-			name: "dynamodb_backend_with_whitespace_table",
+			name:     "multi_dynamodb_backend_with_whitespace_table",
+			replicas: 2,
 			edit: func(v map[string]any) {
 				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "dynamodb"
 				v["env"].(map[string]any)["BG_DYNAMODB_TABLE"] = "   "
 			},
 		},
 		{
-			name: "nil_env_map",
+			name:     "multi_nil_env_map",
+			replicas: 2,
 			edit: func(v map[string]any) {
 				v["env"] = nil
 			},
 		},
+		{
+			name:     "single_padded_memory_backend",
+			replicas: 1,
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_STATE_BACKEND"] = " memory "
+			},
+		},
+		{
+			name:     "single_unsupported_backend",
+			replicas: 1,
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "redis"
+			},
+		},
+		{
+			name:     "single_dynamodb_without_table",
+			replicas: 1,
+			edit: func(v map[string]any) {
+				v["env"].(map[string]any)["BG_STATE_BACKEND"] = "dynamodb"
+			},
+		},
 	}
-	for _, tc := range invalidMultiCases {
+	for _, tc := range invalidHelmCases {
 		badVals := loadHelmValues(t, root)
-		badVals["replicaCount"] = 2
+		badVals["replicaCount"] = tc.replicas
 		tc.edit(badVals)
 		if _, err := renderHelmManifests(rawTmpl, badVals, "bedrock-guard"); err == nil {
-			t.Fatalf("case %s: expected replicaCount=2 to fail Helm template guard", tc.name)
+			t.Fatalf("case %s: expected Helm template guard failure", tc.name)
 		}
 	}
 
@@ -602,22 +650,110 @@ func TestPrepareMarketplaceReleaseScriptValidationAndAtomicity(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects_duplicate_top_level_image_mapping_with_zero_writes", func(t *testing.T) {
-		ws := stageReleaseWorkspace(t, srcRoot)
-		valsPath := filepath.Join(ws, "deploy", "helm", "bedrock-guard", "values.yaml")
-		origBytes, err := os.ReadFile(valsPath)
-		if err != nil {
-			t.Fatalf("read values.yaml: %v", err)
+	t.Run("rejects_unquoted_quoted_escaped_and_child_duplicate_yaml_keys_with_zero_writes", func(t *testing.T) {
+		valMutations := []struct {
+			name   string
+			mutate func(orig string) string
+		}{
+			{
+				name: "unquoted_duplicate_image",
+				mutate: func(orig string) string {
+					return orig + "\nimage:\n  repository: example/dup\n  tag: \"0.1.0\"\n"
+				},
+			},
+			{
+				name: "double_quoted_duplicate_image",
+				mutate: func(orig string) string {
+					return orig + "\n\"image\":\n  tag: \"old\"\n"
+				},
+			},
+			{
+				name: "single_quoted_duplicate_image",
+				mutate: func(orig string) string {
+					return orig + "\n'image':\n  tag: \"old\"\n"
+				},
+			},
+			{
+				name: "unicode_escaped_duplicate_image",
+				mutate: func(orig string) string {
+					return orig + "\n\"\\u0069mage\":\n  tag: \"old\"\n"
+				},
+			},
+			{
+				name: "hex_escaped_duplicate_image",
+				mutate: func(orig string) string {
+					return orig + "\n\"\\x69mage\":\n  tag: \"old\"\n"
+				},
+			},
+			{
+				name: "tagged_duplicate_image",
+				mutate: func(orig string) string {
+					return orig + "\n!!str image:\n  tag: \"old\"\n"
+				},
+			},
+			{
+				name: "quoted_only_top_level_image",
+				mutate: func(orig string) string {
+					return strings.Replace(orig, "\nimage:\n", "\n\"image\":\n", 1)
+				},
+			},
+			{
+				name: "double_quoted_duplicate_child_tag",
+				mutate: func(orig string) string {
+					return strings.Replace(orig, "  tag: \"1.0.0\"\n", "  tag: \"1.0.0\"\n  \"tag\": \"old\"\n", 1)
+				},
+			},
+			{
+				name: "single_quoted_duplicate_child_repository",
+				mutate: func(orig string) string {
+					return strings.Replace(orig, "  pullPolicy: IfNotPresent\n", "  pullPolicy: IfNotPresent\n  'repository': example/bad\n", 1)
+				},
+			},
+			{
+				name: "unicode_escaped_duplicate_child_tag",
+				mutate: func(orig string) string {
+					return strings.Replace(orig, "  tag: \"1.0.0\"\n", "  tag: \"1.0.0\"\n  \"\\u0074ag\": \"old\"\n", 1)
+				},
+			},
 		}
-		dup := string(origBytes) + "\nimage:\n  repository: example/dup\n  tag: \"0.1.0\"\n"
-		if err := os.WriteFile(valsPath, []byte(dup), 0o644); err != nil {
-			t.Fatalf("write dup values.yaml: %v", err)
+		for _, tc := range valMutations {
+			ws := stageReleaseWorkspace(t, srcRoot)
+			valsPath := filepath.Join(ws, "deploy", "helm", "bedrock-guard", "values.yaml")
+			origBytes, err := os.ReadFile(valsPath)
+			if err != nil {
+				t.Fatalf("read values.yaml: %v", err)
+			}
+			mutated := tc.mutate(string(origBytes))
+			if mutated == string(origBytes) {
+				t.Fatalf("case %s: mutation produced no change", tc.name)
+			}
+			if err := os.WriteFile(valsPath, []byte(mutated), 0o644); err != nil {
+				t.Fatalf("write mutated values.yaml: %v", err)
+			}
+			before := snapshotFiles(t, ws)
+			if out, err := runPrepareScript(t, ws, "sample", "2.3.4"); err == nil {
+				t.Fatalf("case %s: expected failure, but exited 0:\n%s", tc.name, out)
+			}
+			assertSnapshotUnchanged(t, ws, before)
 		}
-		before := snapshotFiles(t, ws)
-		if out, err := runPrepareScript(t, ws, "sample", "2.3.4"); err == nil {
-			t.Fatalf("expected duplicate top-level image: mapping to fail, but exited 0:\n%s", out)
+
+		// Quoted duplicate version in Chart.yaml must also fail with zero writes.
+		{
+			ws := stageReleaseWorkspace(t, srcRoot)
+			chartPath := filepath.Join(ws, "deploy", "helm", "bedrock-guard", "Chart.yaml")
+			origBytes, err := os.ReadFile(chartPath)
+			if err != nil {
+				t.Fatalf("read Chart.yaml: %v", err)
+			}
+			if err := os.WriteFile(chartPath, append(origBytes, []byte("\n\"version\": 0.0.1\n")...), 0o644); err != nil {
+				t.Fatalf("write Chart.yaml: %v", err)
+			}
+			before := snapshotFiles(t, ws)
+			if out, err := runPrepareScript(t, ws, "sample", "2.3.4"); err == nil {
+				t.Fatalf("expected quoted duplicate version in Chart.yaml to fail, but exited 0:\n%s", out)
+			}
+			assertSnapshotUnchanged(t, ws, before)
 		}
-		assertSnapshotUnchanged(t, ws, before)
 	})
 
 	t.Run("dry_run_modifies_zero_files", func(t *testing.T) {
