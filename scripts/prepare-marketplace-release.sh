@@ -2,47 +2,99 @@
 set -euo pipefail
 
 # prepare-marketplace-release.sh
-# Updates deployment templates (CloudFormation, Helm, Terraform) with your assigned
-# AWS Marketplace ECR repository prefix and immutable semantic version tag, then
-# prints the exact ECR login, multi-arch Docker Buildx push, and Helm OCI push commands.
+# Validates AWS Marketplace ECR coordinates and SemVer version tags, verifies all four
+# deployment manifests (CloudFormation, Helm Chart.yaml, Helm values.yaml, Terraform)
+# in memory before performing atomic all-or-nothing updates, and prints push commands.
 #
 # Usage:
-#   ./scripts/prepare-marketplace-release.sh <seller-alias-or-ecr-prefix> [version] [--dry-run]
+#   ./scripts/prepare-marketplace-release.sh <seller-alias|ecr-seller-prefix|ecr-repo-uri> [version] [--dry-run]
 #
 # Examples:
-#   ./scripts/prepare-marketplace-release.sh my-seller-alias 1.0.0
-#   ./scripts/prepare-marketplace-release.sh 709825985650.dkr.ecr.us-east-1.amazonaws.com/my-seller-alias 1.0.0
+#   ./scripts/prepare-marketplace-release.sh beaconmind 1.0.0
+#   ./scripts/prepare-marketplace-release.sh 709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind 1.0.0
+#   ./scripts/prepare-marketplace-release.sh 709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard 1.0.0 --dry-run
 
-if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <seller-alias-or-ecr-prefix> [version] [--dry-run]" >&2
+usage() {
+  echo "Usage: $0 <seller-alias|ecr-seller-prefix|ecr-repo-uri> [version] [--dry-run]" >&2
+}
+
+DRY_RUN="false"
+POSITIONAL=()
+for arg in "$@"; do
+  if [[ "$arg" == "--dry-run" ]]; then
+    if [[ "$DRY_RUN" == "true" ]]; then
+      echo "ERROR: duplicate --dry-run flag." >&2
+      exit 1
+    fi
+    DRY_RUN="true"
+  elif [[ "$arg" == -* ]]; then
+    echo "ERROR: unknown flag '$arg' (only '--dry-run' is supported)." >&2
+    usage
+    exit 1
+  else
+    POSITIONAL+=("$arg")
+  fi
+done
+
+if [[ ${#POSITIONAL[@]} -lt 1 || ${#POSITIONAL[@]} -gt 2 ]]; then
+  echo "ERROR: expected 1 or 2 positional arguments, got ${#POSITIONAL[@]}." >&2
+  usage
   exit 1
 fi
 
-RAW_TARGET="$1"
-VERSION="${2:-1.0.0}"
-DRY_RUN="false"
-if [[ "${2:-}" == "--dry-run" ]]; then
-  VERSION="1.0.0"
-  DRY_RUN="true"
-elif [[ "${3:-}" == "--dry-run" ]]; then
-  DRY_RUN="true"
+RAW_TARGET="${POSITIONAL[0]}"
+VERSION="${POSITIONAL[1]:-1.0.0}"
+
+# Strict 3-part SemVer 2.0 (MAJOR.MINOR.PATCH with optional -prerelease; rejects 'latest' and 4-part '1.2.3.4').
+SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+if [[ "$VERSION" == "latest" || ! "$VERSION" =~ $SEMVER_RE ]]; then
+  echo "ERROR: AWS Marketplace requires an immutable 3-part SemVer tag (e.g. 1.0.0); got '$VERSION'." >&2
+  exit 1
 fi
 
-if [[ "$VERSION" == "latest" || ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-  echo "ERROR: AWS Marketplace requires an immutable semantic version tag (e.g. 1.0.0); 'latest' is prohibited. Got: '$VERSION'" >&2
+if [[ "$RAW_TARGET" == *"://"* || "$RAW_TARGET" == *":"* ]]; then
+  echo "ERROR: target '$RAW_TARGET' must not include a URL scheme (https://, oci://) or ':tag'." >&2
   exit 1
 fi
 
 RAW_TARGET="${RAW_TARGET%/}"
-if [[ "$RAW_TARGET" == *.amazonaws.com/* ]]; then
-  # Strip trailing /bedrock-guard if caller passed the full repo URI instead of seller prefix
-  ECR_PREFIX="${RAW_TARGET%/bedrock-guard}"
-else
-  if [[ ! "$RAW_TARGET" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
-    echo "ERROR: seller alias '$RAW_TARGET' must contain lowercase letters, digits, '.', '_', or '-'." >&2
+ALIAS_RE='^[a-z0-9]+([._-][a-z0-9]+)*$'
+ECR_HOST_RE='^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com$'
+
+if [[ "$RAW_TARGET" != *"/"* ]]; then
+  # Form 1: Bare seller alias (e.g. "beaconmind" or "bedrock-guard")
+  if [[ ${#RAW_TARGET} -lt 2 || ! "$RAW_TARGET" =~ $ALIAS_RE ]]; then
+    echo "ERROR: invalid seller alias '$RAW_TARGET'." >&2
     exit 1
   fi
   ECR_PREFIX="709825985650.dkr.ecr.us-east-1.amazonaws.com/${RAW_TARGET}"
+else
+  IFS='/' read -r -a SEGMENTS <<< "$RAW_TARGET"
+  HOST_SEG="${SEGMENTS[0]}"
+  if [[ ! "$HOST_SEG" =~ $ECR_HOST_RE ]]; then
+    echo "ERROR: invalid ECR registry host '$HOST_SEG' (expected <12-digit-account>.dkr.ecr.<region>.amazonaws.com)." >&2
+    exit 1
+  fi
+  if [[ ${#SEGMENTS[@]} -eq 2 ]]; then
+    # Form 2: Seller prefix (<ecr-host>/<seller-alias>) — preserves seller alias even if named 'bedrock-guard'
+    SELLER_SEG="${SEGMENTS[1]}"
+    if [[ ${#SELLER_SEG} -lt 2 || ! "$SELLER_SEG" =~ $ALIAS_RE ]]; then
+      echo "ERROR: invalid seller alias segment '$SELLER_SEG' in '$RAW_TARGET'." >&2
+      exit 1
+    fi
+    ECR_PREFIX="${HOST_SEG}/${SELLER_SEG}"
+  elif [[ ${#SEGMENTS[@]} -eq 3 && "${SEGMENTS[2]}" == "bedrock-guard" ]]; then
+    # Form 3: Full image repository URI (<ecr-host>/<seller-alias>/bedrock-guard)
+    SELLER_SEG="${SEGMENTS[1]}"
+    if [[ ${#SELLER_SEG} -lt 2 || ! "$SELLER_SEG" =~ $ALIAS_RE ]]; then
+      echo "ERROR: invalid seller alias segment '$SELLER_SEG' in '$RAW_TARGET'." >&2
+      exit 1
+    fi
+    ECR_PREFIX="${HOST_SEG}/${SELLER_SEG}"
+  else
+    echo "ERROR: unsupported ECR target path '$RAW_TARGET' (expected <host>/<seller> or <host>/<seller>/bedrock-guard)." >&2
+    exit 1
+  fi
 fi
 
 REGISTRY_HOST="${ECR_PREFIX%%/*}"
@@ -51,6 +103,112 @@ IMAGE_URI="${IMAGE_REPO}:${VERSION}"
 CHART_OCI_PREFIX="oci://${ECR_PREFIX}/charts"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Validate all 4 files and compute replacements in memory BEFORE writing anything to disk.
+python3 - "$REPO_ROOT" "$IMAGE_REPO" "$IMAGE_URI" "$VERSION" "$DRY_RUN" <<'PY'
+import os, pathlib, re, sys, tempfile
+
+root = pathlib.Path(sys.argv[1])
+image_repo = sys.argv[2]
+image_uri = sys.argv[3]
+version = sys.argv[4]
+dry_run = sys.argv[5] == "true"
+
+cfn_path = root / "deploy/cloudformation/fargate.yaml"
+chart_path = root / "deploy/helm/bedrock-guard/Chart.yaml"
+vals_path = root / "deploy/helm/bedrock-guard/values.yaml"
+tf_path = root / "deploy/terraform/main.tf"
+
+targets = [cfn_path, chart_path, vals_path, tf_path]
+for p in targets:
+    if not p.is_file() or p.is_symlink():
+        raise SystemExit(f"ERROR: required deployment manifest missing or not a regular file: {p}")
+
+# 1. deploy/cloudformation/fargate.yaml
+cfn = cfn_path.read_text(encoding="utf-8")
+cfn_new, n_cfn = re.subn(
+    r'(ContainerImageUri:\n\s+Type:\s+String\n\s+Default:\s+)"[^"]+"',
+    rf'\1"{image_uri}"',
+    cfn,
+    count=1,
+)
+if n_cfn != 1:
+    raise SystemExit("ERROR: failed to match ContainerImageUri default in deploy/cloudformation/fargate.yaml")
+
+# 2. deploy/helm/bedrock-guard/Chart.yaml
+chart = chart_path.read_text(encoding="utf-8")
+chart_new, n_ver = re.subn(r'(?m)^version:\s+\S+\s*$', f'version: {version}', chart, count=1)
+chart_new, n_app = re.subn(r'(?m)^appVersion:\s+"[^"]+"\s*$', f'appVersion: "{version}"', chart_new, count=1)
+if n_ver != 1 or n_app != 1:
+    raise SystemExit("ERROR: failed to match version/appVersion in deploy/helm/bedrock-guard/Chart.yaml")
+
+# 3. deploy/helm/bedrock-guard/values.yaml
+vals = vals_path.read_text(encoding="utf-8")
+vals_new, n_repo = re.subn(r'(?m)^(\s*repository:\s+)\S+\s*$', rf'\g<1>{image_repo}', vals, count=1)
+vals_new, n_tag = re.subn(r'(?m)^(\s*tag:\s+)"[^"]+"\s*$', rf'\g<1>"{version}"', vals_new, count=1)
+if n_repo != 1 or n_tag != 1:
+    raise SystemExit("ERROR: failed to match image.repository or image.tag in deploy/helm/bedrock-guard/values.yaml")
+
+# 4. deploy/terraform/main.tf
+tf = tf_path.read_text(encoding="utf-8")
+tf_new, n_tf = re.subn(
+    r'(variable\s+"marketplace_ecr_image_uri"\s+\{[^}]*?\bdefault\s+=\s+)"[^"]+"',
+    rf'\1"{image_uri}"',
+    tf,
+    count=1,
+)
+if n_tf != 1:
+    raise SystemExit("ERROR: failed to match marketplace_ecr_image_uri default in deploy/terraform/main.tf")
+
+# Cross-verify rendered coordinates agree across all four manifests before committing writes.
+m_cfn = re.search(r'ContainerImageUri:\n\s+Type:\s+String\n\s+Default:\s+"([^"]+)"', cfn_new)
+m_cver = re.search(r'(?m)^version:\s+(\S+)\s*$', chart_new)
+m_capp = re.search(r'(?m)^appVersion:\s+"([^"]+)"\s*$', chart_new)
+m_vrepo = re.search(r'(?m)^\s*repository:\s+(\S+)\s*$', vals_new)
+m_vtag = re.search(r'(?m)^\s*tag:\s+"([^"]+)"\s*$', vals_new)
+m_tf = re.search(r'variable\s+"marketplace_ecr_image_uri"\s+\{[^}]*?\bdefault\s+=\s+"([^"]+)"', tf_new)
+
+if not all([m_cfn, m_cver, m_capp, m_vrepo, m_vtag, m_tf]):
+    raise SystemExit("ERROR: post-transform coordinate verification failed to parse rendered manifests")
+
+helm_uri = f"{m_vrepo.group(1)}:{m_vtag.group(1)}"
+if not (m_cfn.group(1) == image_uri and m_tf.group(1) == image_uri and helm_uri == image_uri):
+    raise SystemExit(
+        f"ERROR: rendered image URI mismatch across manifests: cfn={m_cfn.group(1)} helm={helm_uri} tf={m_tf.group(1)}"
+    )
+if not (m_cver.group(1) == version and m_capp.group(1) == version):
+    raise SystemExit("ERROR: rendered Chart.yaml version/appVersion mismatch")
+
+if not dry_run:
+    updates = [
+        (cfn_path, cfn, cfn_new),
+        (chart_path, chart, chart_new),
+        (vals_path, vals, vals_new),
+        (tf_path, tf, tf_new),
+    ]
+    staged = []
+    try:
+        for path, old_text, new_text in updates:
+            if new_text == old_text:
+                continue
+            mode = path.stat().st_mode & 0o777
+            fd, tmp_name = tempfile.mkstemp(prefix=".mp-rel-", suffix=".tmp", dir=str(path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(new_text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, mode)
+            staged.append((tmp_name, path))
+        for tmp_name, path in staged:
+            os.replace(tmp_name, path)
+    finally:
+        for tmp_name, _ in staged:
+            if os.path.exists(tmp_name):
+                try:
+                    os.remove(tmp_name)
+                except OSError:
+                    pass
+PY
 
 echo "Resolved AWS Marketplace Release Coordinates:"
 echo "  Registry Host : ${REGISTRY_HOST}"
@@ -61,56 +219,7 @@ echo "  Dry Run       : ${DRY_RUN}"
 echo ""
 
 if [[ "$DRY_RUN" == "false" ]]; then
-  python3 - "$REPO_ROOT" "$IMAGE_REPO" "$IMAGE_URI" "$VERSION" <<'PY'
-import pathlib, re, sys
-
-root = pathlib.Path(sys.argv[1])
-image_repo = sys.argv[2]
-image_uri = sys.argv[3]
-version = sys.argv[4]
-
-# 1. deploy/cloudformation/fargate.yaml
-cfn_path = root / "deploy/cloudformation/fargate.yaml"
-cfn = cfn_path.read_text()
-cfn_new, n = re.subn(
-    r'(ContainerImageUri:\n\s+Type:\s+String\n\s+Default:\s+)"[^"]+"',
-    rf'\1"{image_uri}"',
-    cfn,
-    count=1,
-)
-if n != 1:
-    raise SystemExit("Failed to update ContainerImageUri in deploy/cloudformation/fargate.yaml")
-cfn_path.write_text(cfn_new)
-
-# 2. deploy/helm/bedrock-guard/Chart.yaml
-chart_path = root / "deploy/helm/bedrock-guard/Chart.yaml"
-chart = chart_path.read_text()
-chart = re.sub(r'(?m)^version:\s+.*$', f'version: {version}', chart, count=1)
-chart = re.sub(r'(?m)^appVersion:\s+.*$', f'appVersion: "{version}"', chart, count=1)
-chart_path.write_text(chart)
-
-# 3. deploy/helm/bedrock-guard/values.yaml
-vals_path = root / "deploy/helm/bedrock-guard/values.yaml"
-vals = vals_path.read_text()
-vals = re.sub(r'(?m)^(\s*repository:\s+).*$', rf'\g<1>{image_repo}', vals, count=1)
-vals = re.sub(r'(?m)^(\s*tag:\s+).*$', rf'\g<1>"{version}"', vals, count=1)
-vals_path.write_text(vals)
-
-# 4. deploy/terraform/main.tf
-tf_path = root / "deploy/terraform/main.tf"
-tf = tf_path.read_text()
-tf_new, n = re.subn(
-    r'(variable\s+"marketplace_ecr_image_uri"\s+\{[^}]*default\s+=\s+)"[^"]+"',
-    rf'\1"{image_uri}"',
-    tf,
-    count=1,
-)
-if n != 1:
-    raise SystemExit("Failed to update marketplace_ecr_image_uri in deploy/terraform/main.tf")
-tf_path.write_text(tf_new)
-PY
-
-  echo "Updated:"
+  echo "Verified & synchronized manifests:"
   echo "  - deploy/cloudformation/fargate.yaml"
   echo "  - deploy/helm/bedrock-guard/Chart.yaml"
   echo "  - deploy/helm/bedrock-guard/values.yaml"

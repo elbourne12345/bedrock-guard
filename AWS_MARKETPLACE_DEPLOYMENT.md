@@ -116,8 +116,17 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
    - **Refund policy:** copy from Section 3.5
    - **Offer availability:** `All countries`
 2. Complete **Step 4: Testing and integrations**:
-   - Subscribe to the `Limited` listing from your Seller AWS Account (or an allowlisted test AWS account).
-   - Verify `docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0` succeeds and `docker run --rm --read-only --cap-drop=ALL -e BG_UPSTREAM_MODE=stub <IMAGE_URI> healthcheck` exits `0` (after starting container) or test deploying `deploy/cloudformation/fargate.yaml`.
+   - Subscribe to the `Limited` listing from a subscribed test AWS account (or Seller AWS Account).
+   - Verify the subscribed account can pull the pinned `:1.0.0` tag and start **both** `linux/amd64` and `linux/arm64` images cleanly (and test launching `deploy/cloudformation/fargate.yaml`):
+     ```bash
+     for arch in linux/amd64 linux/arm64; do
+       docker pull --platform "$arch" "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0"
+     done
+     docker run -d --rm --name bg-mp-test --read-only --cap-drop=ALL -e BG_UPSTREAM_MODE=stub \
+       "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0"
+     docker exec bg-mp-test /bedrock-guard healthcheck
+     docker stop bg-mp-test
+     ```
 3. Click **View on AWS Marketplace** to verify formatting on the preview listing page.
 4. Click **Publish** → **Submit for review**.
    - Automated checks typically approve within hours; manual Seller Operations review takes 3–5 business days.
@@ -259,26 +268,31 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
   ```
 - **Helm release name:** `bedrock-guard`
 - **Helm installation namespace:** `bedrock-guard`
-- **Kubernetes service account name:** `bedrock-guard`
+- **Kubernetes service account name:** `bedrock-guard-bedrock-guard` *(default rendered when `serviceAccount.name` is unset)*
 - **Override parameters:**
   - `env.BG_PRIMARY_REGION` = `eu-west-2`
   - `env.BG_BUDGET_HOURLY_USD` = `25.00`
   - `env.BG_BUDGET_DAILY_USD` = `200.00`
-- **Usage instructions** *(780 / 4,000 chars max)*:
+- **Usage instructions** *(1,285 / 4,000 chars max)*:
   ```text
   1. Authenticate Helm to AWS Marketplace ECR:
      aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
 
-  2. Install the chart into your Amazon EKS cluster (associate an IAM Role for Service Accounts with bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream):
-     helm install bedrock-guard \
-       oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard \
-       --version 1.0.0 \
-       --namespace bedrock-guard --create-namespace \
-       --set env.BG_PRIMARY_REGION=eu-west-2 \
-       --set env.BG_BUDGET_HOURLY_USD=25.00 \
-       --set env.BG_BUDGET_DAILY_USD=200.00
+  2. Install into Amazon EKS (associate an IRSA role granting bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream).
+     - Single-replica in-memory budget ledger (zero DynamoDB dependency):
+       helm install bedrock-guard \
+         oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard \
+         --version 1.0.0 \
+         --namespace bedrock-guard --create-namespace \
+         --set replicaCount=1 \
+         --set env.BG_PRIMARY_REGION=eu-west-2 \
+         --set env.BG_BUDGET_HOURLY_USD=25.00 \
+         --set env.BG_BUDGET_DAILY_USD=200.00
 
-  3. Point in-cluster workloads at http://bedrock-guard.bedrock-guard.svc.cluster.local:8080.
+     - Multi-replica shared DynamoDB budget ledger (requires table pk:S + ttl:N and IRSA permissions dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:GetItem, dynamodb:ConditionCheckItem):
+       add --set replicaCount=2 --set env.BG_DYNAMODB_TABLE=bedrock-guard-ledger
+
+  3. Point in-cluster workloads at http://bedrock-guard-bedrock-guard.bedrock-guard.svc.cluster.local:8080.
   ```
 
 ---

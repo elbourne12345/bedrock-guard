@@ -1,3 +1,6 @@
+{{- if and (gt (int .Values.replicaCount) 1) (not (index .Values.env "BG_DYNAMODB_TABLE")) -}}
+{{- fail "bedrock-guard: replicaCount > 1 requires env.BG_DYNAMODB_TABLE so all pods share a single DynamoDB budget ledger (or set replicaCount=1 for in-memory mode)" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
