@@ -1409,6 +1409,14 @@ if [[ "${1:-}" == "add" && "${INJECT_RACE_AFTER_GIT_ADD:-0}" == "1" ]]; then
   printf '1.0.2\n' > VERSION
   exit 0
 fi
+if [[ "${1:-}" == "push" ]]; then
+  printf '%%s\n' "$*" > "${MOCK_STATE_DIR}/git-push-args.txt"
+  if [[ "${INJECT_CONCURRENT_COMMIT_BEFORE_PUSH:-0}" == "1" ]]; then
+    printf 'concurrent-local-only\n' > concurrent.txt
+    "$REAL_GIT" add concurrent.txt
+    "$REAL_GIT" commit -m "chore: concurrent local commit" >/dev/null
+  fi
+fi
 exec "$REAL_GIT" "$@"
 `, realGit)
 	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(gitShim), 0o755); err != nil {
@@ -1517,6 +1525,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 		out           string
 		runErr        error
 		actions       []string
+		pushArgs      string
 		ws            string
 		bareOrigin    string
 		initialHead   string
@@ -1614,6 +1623,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				actions = append(actions, strings.TrimSpace(line))
 			}
 		}
+		pushArgsBytes, _ := os.ReadFile(filepath.Join(stateDir, "git-push-args.txt"))
 
 		afterHead := runGit(ws, "rev-parse", "HEAD")
 		afterRemote := runGit(bareOrigin, "rev-parse", "refs/heads/main")
@@ -1621,6 +1631,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			out:           string(outBytes),
 			runErr:        runErr,
 			actions:       actions,
+			pushArgs:      strings.TrimSpace(string(pushArgsBytes)),
 			ws:            ws,
 			bareOrigin:    bareOrigin,
 			initialHead:   initialHead,
@@ -1943,6 +1954,40 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			}
 			if cachedAfterRace := runGit(raceAddRes.ws, "diff", "--cached", "--name-only"); cachedAfterRace != "" {
 				t.Fatalf("[%s] Git index was not unstaged cleanly after post-git-add drift: %q", ep, cachedAfterRace)
+			}
+
+			// D5. Concurrent commit on local main immediately before delegating `git push`:
+			//     Pushing `<release_commit_sha>:refs/heads/main` (without force) must push ONLY the verified release commit to origin,
+			//     leaving concurrent.txt and the extra commit strictly local!
+			concPushRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_CONCURRENT_COMMIT_BEFORE_PUSH": "1"},
+				nil,
+			)
+			if concPushRes.runErr != nil {
+				t.Fatalf("[%s] expected SHA-pinned push to succeed despite concurrent local commit, got err=%v:\n%s", ep, concPushRes.runErr, concPushRes.out)
+			}
+			wantPushArgs := fmt.Sprintf("push origin %s:refs/heads/main", concPushRes.afterRemote)
+			if concPushRes.pushArgs != wantPushArgs {
+				t.Fatalf("[%s] expected exact non-force SHA push %q, got %q", ep, wantPushArgs, concPushRes.pushArgs)
+			}
+			if concPushRes.afterHead == concPushRes.afterRemote {
+				t.Fatalf("[%s] expected concurrent local HEAD (%s) to differ from remote release tip (%s)", ep, concPushRes.afterHead, concPushRes.afterRemote)
+			}
+			if localParent := runGit(concPushRes.ws, "rev-parse", "HEAD^"); localParent != concPushRes.afterRemote {
+				t.Fatalf("[%s] expected concurrent local commit parent (%s) to be release commit (%s)", ep, localParent, concPushRes.afterRemote)
+			}
+			if remoteCount := runGit(concPushRes.bareOrigin, "rev-list", "--count", "refs/heads/main"); remoteCount != "2" {
+				t.Fatalf("[%s] expected bare origin refs/heads/main to have exactly 2 commits (baseline + release), got %s", ep, remoteCount)
+			}
+			if remoteConc := runGit(concPushRes.bareOrigin, "ls-tree", "-r", "--name-only", "refs/heads/main", "concurrent.txt"); remoteConc != "" {
+				t.Fatalf("[%s] concurrent.txt leaked to bare remote origin/main: %q", ep, remoteConc)
+			}
+			if err := exec.Command(realGit, "-C", concPushRes.bareOrigin, "cat-file", "-e", concPushRes.afterHead).Run(); err == nil {
+				t.Fatalf("[%s] concurrent commit object %s was unexpectedly transferred to bare remote!", ep, concPushRes.afterHead)
+			}
+			if localConcBytes, err := os.ReadFile(filepath.Join(concPushRes.ws, "concurrent.txt")); err != nil || string(localConcBytes) != "concurrent-local-only\n" {
+				t.Fatalf("[%s] concurrent.txt was not preserved locally: err=%v content=%q", ep, err, string(localConcBytes))
 			}
 
 			// E. Happy path: all gates pass -> promotions AND path-scoped git commit + git push run, and remote tip equals release commit!

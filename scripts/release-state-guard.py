@@ -423,10 +423,11 @@ def cmd_commit_and_push(args: argparse.Namespace) -> None:
         fatal("failed to resolve release commit SHA")
     release_commit_sha = rel_sha_res.stdout.decode("utf-8").strip()
 
-    parent_res = run_cmd(["git", "rev-parse", "--verify", f"{release_commit_sha}^"], repo_root)
-    if parent_res.returncode != 0 or parent_res.stdout.decode("utf-8").strip() != base_head:
+    parents_res = run_cmd(["git", "rev-list", "--parents", "-n", "1", release_commit_sha], repo_root)
+    parent_tokens = parents_res.stdout.decode("utf-8").strip().split() if parents_res.returncode == 0 else []
+    if len(parent_tokens) != 2 or parent_tokens[0] != release_commit_sha or parent_tokens[1] != base_head:
         fatal(
-            f"release commit parent disagrees with recorded base HEAD ({base_head}); refusing to push to origin/main"
+            f"release commit parents ({parent_tokens[1:]}) disagree with recorded base HEAD ({base_head}); refusing to push to origin/main"
         )
 
     dt_res = run_cmd(["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", release_commit_sha], repo_root)
@@ -438,8 +439,8 @@ def cmd_commit_and_push(args: argparse.Namespace) -> None:
         if cblob.returncode != 0 or sha256_bytes(cblob.stdout) != expected_hashes[rel]:
             fatal(f"committed blob for '{rel}' disagrees with recorded pre-test snapshot; refusing to push")
 
-    # 5. Push refs/heads/main to origin and verify live remote tip equals release_commit_sha.
-    push_res = run_cmd(["git", "push", "origin", "refs/heads/main:refs/heads/main"], repo_root)
+    # 5. Push the exact verified commit SHA (without force) rather than mutable local refs/heads/main, then verify live remote tip.
+    push_res = run_cmd(["git", "push", "origin", f"{release_commit_sha}:refs/heads/main"], repo_root)
     if push_res.returncode != 0:
         fatal(f"git push failed: {(push_res.stderr or push_res.stdout).decode('utf-8', errors='replace').strip()}")
 
