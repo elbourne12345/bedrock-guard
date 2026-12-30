@@ -801,12 +801,31 @@ def run_verification(
     if trip_cap:
         rej_before, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_budget_rejections_total")
 
+        def validate_stage7_wave_response(
+            r_code: int,
+            r_hdrs: Dict[str, str],
+            r_raw: bytes,
+            req_label: str,
+        ) -> bool:
+            if r_code == 200:
+                assert_effective_scope(r_hdrs, scope, req_label)
+                return False
+            if r_code == 429 and r_hdrs.get("x-bedrock-guard-block-reason") == "budget_exceeded":
+                return True
+            snippet = r_raw.decode("utf-8", errors="replace")[:200]
+            raise AssertionError(
+                f"{req_label} returned unexpected HTTP {r_code} "
+                f"(block_reason={r_hdrs.get('x-bedrock-guard-block-reason')!r}): {snippet}"
+            )
+
         saw_429 = False
         for wave_idx in range(30):
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 futs = []
+                sids = []
                 for worker_idx in range(6):
                     sid = f"e2e-cap-burst-{wave_idx}-{worker_idx}"
+                    sids.append(sid)
                     req_body = json.dumps(
                         {
                             "model": burst_model,
@@ -824,7 +843,11 @@ def run_verification(
                         )
                     )
                 results = [f.result() for f in futs]
-            if any(c == 429 and h.get("x-bedrock-guard-block-reason") == "budget_exceeded" for c, h, _ in results):
+            wave_saw_budget_429 = False
+            for sid, (c, h, raw_resp) in zip(sids, results):
+                if validate_stage7_wave_response(c, h, raw_resp, f"Stage 7 burst ({sid})"):
+                    wave_saw_budget_429 = True
+            if wave_saw_budget_429:
                 saw_429 = True
                 break
         if not saw_429:
@@ -843,13 +866,13 @@ def run_verification(
                     "messages": [{"role": "user", "content": f"[{drain_sid}] {burst_base}"}],
                 }
             ).encode("utf-8")
-            d_code, d_hdrs, _ = http_request(
+            d_code, d_hdrs, d_raw = http_request(
                 "POST",
                 f"{endpoint}/v1/messages",
                 body=drain_body,
                 headers={"Content-Type": "application/json", "X-Bedrock-Session-Id": drain_sid},
             )
-            if d_code == 429 and d_hdrs.get("x-bedrock-guard-block-reason") == "budget_exceeded":
+            if validate_stage7_wave_response(d_code, d_hdrs, d_raw, f"Stage 7 drain ({drain_sid})"):
                 settled_429 = True
                 break
         if not settled_429:
@@ -1328,6 +1351,64 @@ def run_offline_self_test() -> None:
             use_boto3=False,
             ddb_client_override=ddb_mock,
         )
+
+        # 5. Stage 7 burst and drain responses must fail closed on unexpected 503s or wrong X-Bedrock-Guard-Scope headers!
+        global http_request
+        orig_http_request = http_request
+        for target_sid in ("e2e-cap-burst-0-0", "e2e-cap-drain-0"):
+            for fault_mode in ("503", "wrong_scope_200"):
+                _reset_selftest_state()
+
+                def _fault_http_request(
+                    method: str,
+                    url: str,
+                    body: Optional[bytes] = None,
+                    headers: Optional[Dict[str, str]] = None,
+                    timeout: float = 20.0,
+                    _sid: str = target_sid,
+                    _mode: str = fault_mode,
+                ) -> Tuple[int, Dict[str, str], bytes]:
+                    req_sid = (headers or {}).get("X-Bedrock-Session-Id", "")
+                    if req_sid == _sid:
+                        if _mode == "503":
+                            return (
+                                503,
+                                {"content-type": "application/json", "x-bedrock-guard-block-reason": "ledger_uncertain"},
+                                b'{"error":{"message":"ledger unavailable"}}',
+                            )
+                        return (
+                            200,
+                            {"content-type": "application/json", "x-bedrock-guard-scope": "other"},
+                            b'{"id":"msg_1","type":"message","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":1,"output_tokens":1}}',
+                        )
+                    return orig_http_request(method, url, body, headers, timeout)
+
+                http_request = _fault_http_request
+                try:
+                    failed_closed = False
+                    try:
+                        run_verification(
+                            endpoint=base_url,
+                            replica_targets=[base_url],
+                            expected_replicas=1,
+                            region="eu-west-2",
+                            expect_backend="dynamodb",
+                            scope="default",
+                            model="eu.amazon.nova-lite-v1:0",
+                            cache_model="eu.anthropic.claude-3-5-haiku-20241022-v1:0",
+                            max_hourly_usd=0.50,
+                            verify_cache=False,
+                            trip_cap=True,
+                            dynamodb_table="",
+                            use_boto3=False,
+                        )
+                    except AssertionError:
+                        failed_closed = True
+                    if not failed_closed:
+                        raise AssertionError(f"Stage 7 failed to reject {fault_mode} on {target_sid}!")
+                finally:
+                    http_request = orig_http_request
+
         print("OK: offline self-test completed all 7 verification stages and safety regressions ($0.00, zero external calls)")
     finally:
         srv.shutdown()

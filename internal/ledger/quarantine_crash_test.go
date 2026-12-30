@@ -236,6 +236,13 @@ func TestQuarantineObstructionCurrentAndLegacyRecovery(t *testing.T) {
 	})
 }
 
+func killSelfAndPark() {
+	_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
 // TestQuarantineCrashSubprocessHelper executes exclusively inside a forked child test process
 // when BG_CRASH_TEST_SCENARIO is set, triggering an immediate OS-level SIGKILL at the requested
 // POSIX file-replacement boundary.
@@ -260,27 +267,27 @@ func TestQuarantineCrashSubprocessHelper(t *testing.T) {
 		switch scenario {
 		case "quarantine_after_tmp_sync":
 			if targetPath == qPath && stage == "after_tmp_sync" {
-				_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+				killSelfAndPark()
 			}
 		case "quarantine_after_second_rename":
 			if targetPath == qPath && stage == "after_rename" {
 				if qRenameCount.Add(1) == 2 {
-					_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+					killSelfAndPark()
 				}
 			}
 		case "quarantine_after_all_three_renamed":
 			if targetPath == qPath && stage == "after_rename" {
 				if qRenameCount.Add(1) == 3 {
-					_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+					killSelfAndPark()
 				}
 			}
 		case "active_wal_before_remove":
 			if targetPath == journalPath && stage == "before_remove" {
-				_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+				killSelfAndPark()
 			}
 		case "active_wal_rewrite_after_tmp_sync":
 			if targetPath == journalPath && stage == "after_tmp_sync" {
-				_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+				killSelfAndPark()
 			}
 		}
 	})
@@ -405,7 +412,9 @@ func stageExpiredAndOptionalFreshWAL(t *testing.T, journalPath string, flushMS i
 
 func runSIGKILLChild(t *testing.T, scenario, journalPath string, flushMS int, crashTime time.Time) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestQuarantineCrashSubprocessHelper$")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQuarantineCrashSubprocessHelper$")
 	cmd.Env = append(os.Environ(),
 		"BG_CRASH_TEST_SCENARIO="+scenario,
 		"BG_CRASH_JOURNAL_PATH="+journalPath,
@@ -413,6 +422,9 @@ func runSIGKILLChild(t *testing.T, scenario, journalPath string, flushMS int, cr
 		"BG_CRASH_NOW_UNIX="+strconv.FormatInt(crashTime.Unix(), 10),
 	)
 	out, err := cmd.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("scenario=%s: timed out waiting for SIGKILL child termination; output:\n%s", scenario, string(out))
+	}
 	if err == nil {
 		t.Fatalf("scenario=%s: expected child process to terminate via SIGKILL, but it exited 0; output:\n%s", scenario, string(out))
 	}

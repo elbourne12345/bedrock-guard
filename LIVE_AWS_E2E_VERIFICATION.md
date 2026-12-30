@@ -245,15 +245,20 @@ On the in-VPC runner, prove `429` failover + `eu.*` profile rewrite + per-region
 
 ### Phase 6 — Native `linux/arm64` (AWS Graviton) Verification (EC2 + Fargate `ARM64`)
 
+> **Important Release Status Note (`beaconmind/bedrock-guard:1.0.0` is `X86_64`-only):** The initial AWS Marketplace `:1.0.0` image packaged an `x86_64` binary inside its `linux/arm64` manifest (`exec format error` on Graviton; fixed in [`Dockerfile`](Dockerfile) at `9eddead`). **Do not run `:1.0.0` on Graviton or `CpuArchitecture=ARM64`.** Until Marketplace version `1.0.1+` is published and its `linux/arm64` digest is verified (`ELF e_machine == 183`), set `ARM64_IMAGE_URI` below to either the republished Marketplace `1.0.1+` URI or an ephemeral multi-arch image built from current `HEAD` (`docker buildx build --platform linux/amd64,linux/arm64 -t "$ARM64_IMAGE_URI" --push .`).
+
 1. **Direct Graviton `aarch64` Container Verification on the `t4g.small` Runner:**
    ```bash
    uname -m   # Must print: aarch64
-   aws ecr get-login-password --region us-east-1 \
-     | docker login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
-
-   docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0
-   docker image inspect 709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0 \
+   # Authenticate to the registry hosting $ARM64_IMAGE_URI (Marketplace ECR for 1.0.1+, or private ECR)
+   docker pull "$ARM64_IMAGE_URI"
+   docker image inspect "$ARM64_IMAGE_URI" \
      --format '{{.Os}}/{{.Architecture}}'   # Must print: linux/arm64
+
+   # Confirm the packaged /bedrock-guard binary is genuine AArch64 (ELF e_machine == 183)
+   CID=$(docker create "$ARM64_IMAGE_URI")
+   docker cp "$CID:/bedrock-guard" /tmp/bg-arm64-bin && docker rm -f "$CID"
+   python3 -c 'import struct; b=open("/tmp/bg-arm64-bin","rb").read(20); assert struct.unpack("<H", b[18:20])[0] == 183'
 
    docker run -d --rm --name bg-arm64 \
      --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --cap-drop=ALL \
@@ -261,7 +266,7 @@ On the in-VPC runner, prove `429` failover + `eu.*` profile rewrite + per-region
      -e BG_PRIMARY_REGION=eu-west-2 \
      -e BG_FAILOVER_TARGETS="eu-west-2,eu:eu-central-1" \
      -e BG_BUDGET_HOURLY_USD=0.05 \
-     709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0
+     "$ARM64_IMAGE_URI"
 
    docker exec bg-arm64 /bedrock-guard healthcheck
    python3 scripts/verify-live-endpoint.py \
@@ -274,7 +279,7 @@ On the in-VPC runner, prove `429` failover + `eu.*` profile rewrite + per-region
    docker stop bg-arm64
    ```
 2. **CloudFormation Graviton Fargate Rollout (`CpuArchitecture=ARM64`):**
-   - Re-run `aws cloudformation deploy` from Phase 1 with `CpuArchitecture="ARM64"` and `HourlyBudgetUsd="0.10"`, wait for ECS service steady state (`2/2` healthy `ARM64` Fargate tasks), and confirm `curl -fsS "$ALB_ENDPOINT/healthz"` returns `200`.
+   - Re-run `aws cloudformation deploy` from Phase 1 with `CpuArchitecture="ARM64"`, `ContainerImageUri="$ARM64_IMAGE_URI"`, and `HourlyBudgetUsd="0.10"`, wait for ECS service steady state (`2/2` healthy `ARM64` Fargate tasks), and confirm `curl -fsS "$ALB_ENDPOINT/healthz"` returns `200`.
 
 ---
 

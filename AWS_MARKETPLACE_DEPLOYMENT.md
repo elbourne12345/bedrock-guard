@@ -117,13 +117,19 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
    - **Offer availability:** `All countries`
 2. Complete **Step 4: Testing and integrations**:
    - Subscribe to the `Limited` listing from a subscribed test AWS account (or Seller AWS Account).
-   - Verify the subscribed account can pull the pinned `:1.0.0` tag and start **both** `linux/amd64` and `linux/arm64` images cleanly (and test launching `deploy/cloudformation/fargate.yaml`):
+   - Verify the subscribed account can pull the pinned release tag, confirm distinct published `linux/amd64` (`ELF e_machine=62`) and `linux/arm64` (`ELF e_machine=183`) binaries, and verify native startup on **both** `x86_64` and `aarch64` hosts **before** updating default repository image pins (note: initial Marketplace tag `beaconmind/bedrock-guard:1.0.0` is `linux/amd64` only until `1.0.1+` is published):
      ```bash
-     for arch in linux/amd64 linux/arm64; do
-       docker pull --platform "$arch" "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0"
+     docker buildx imagetools inspect "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>"
+     for spec in "linux/amd64:62" "linux/arm64:183"; do
+       arch="${spec%:*}"; want_em="${spec#*:}"
+       docker pull --platform "$arch" "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>"
+       cid=$(docker create --platform "$arch" "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>")
+       docker cp "$cid:/bedrock-guard" /tmp/bg-check && docker rm -f "$cid"
+       python3 -c "import struct; em=struct.unpack('<H', open('/tmp/bg-check','rb').read(20)[18:20])[0]; assert em == ${want_em}, em"
      done
+     # Run native healthcheck on both an x86_64 host and a Graviton aarch64 host:
      docker run -d --rm --name bg-mp-test --read-only --cap-drop=ALL -e BG_UPSTREAM_MODE=stub \
-       "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.0"
+       "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>"
      docker exec bg-mp-test /bedrock-guard healthcheck
      docker stop bg-mp-test
      ```
