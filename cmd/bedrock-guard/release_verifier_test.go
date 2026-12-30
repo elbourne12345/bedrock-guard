@@ -535,20 +535,26 @@ func TestVerifyReleaseArtifactsScriptFalsePositiveAndNegativeGuards(t *testing.T
 		}
 
 		for _, okMode := range []string{"not_found_buildkit", "not_found_manifest_unknown"} {
-			out, err := runVerifyReleaseScript(
-				t, prepared101, shimDir,
-				map[string]string{"MOCK_INSPECT_MODE": okMode},
-				"--check-tag-unused", mockImage101,
-				"--expected-version", "1.0.1",
-				"--skip-govulncheck",
-				"--skip-trivy",
-				"--out-dir", t.TempDir(),
-			)
-			if err != nil {
-				t.Fatalf("confirmed missing-tag mode %s unexpectedly failed: %v\n%s", okMode, err, out)
-			}
-			if !strings.Contains(out, "confirmed absent in registry") {
-				t.Fatalf("mode %s missing confirmation message:\n%s", okMode, out)
+			for _, candidateURI := range []string{
+				mockImage101,
+				"127.0.0.1:5000/beaconmind/bedrock-guard:1.0.1",
+				"500401403503.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.1",
+			} {
+				out, err := runVerifyReleaseScript(
+					t, prepared101, shimDir,
+					map[string]string{"MOCK_INSPECT_MODE": okMode},
+					"--check-tag-unused", candidateURI,
+					"--expected-version", "1.0.1",
+					"--skip-govulncheck",
+					"--skip-trivy",
+					"--out-dir", t.TempDir(),
+				)
+				if err != nil {
+					t.Fatalf("confirmed missing-tag mode %s (%s) unexpectedly failed: %v\n%s", okMode, candidateURI, err, out)
+				}
+				if !strings.Contains(out, "confirmed absent in registry") {
+					t.Fatalf("mode %s (%s) missing confirmation message:\n%s", okMode, candidateURI, out)
+				}
 			}
 		}
 	})

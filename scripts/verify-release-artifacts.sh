@@ -289,8 +289,12 @@ if not out:
         f"FATAL: registry lookup for '{uri}' exited {rc} with empty output; refusing to treat ambiguous error as unused tag"
     )
 
-lower = out.lower()
-disqualifiers = [
+# Strip occurrences of the target URI (and its /v2/<repo>/manifests/<tag> URL path) before matching status tokens
+# so ports like :5000 or 12-digit AWS account IDs containing 401/403/500/503 never collide with HTTP error codes.
+scrubbed = out.replace(uri, "<TARGET_URI>")
+scrubbed_lower = scrubbed.lower()
+
+phrase_disqualifiers = [
     "unauthorized",
     "authentication required",
     "no basic auth",
@@ -300,14 +304,7 @@ disqualifiers = [
     "token",
     "denied",
     "forbidden",
-    "401",
-    "403",
-    "429",
     "too many requests",
-    "500",
-    "502",
-    "503",
-    "504",
     "internal server error",
     "bad gateway",
     "service unavailable",
@@ -336,11 +333,18 @@ disqualifiers = [
     "name_unknown",
     "repository does not exist",
 ]
-for token in disqualifiers:
-    if token in lower:
+for token in phrase_disqualifiers:
+    if token in scrubbed_lower:
         raise SystemExit(
             f"FATAL: registry lookup error while checking '{uri}' (matched '{token}', exit {rc}):\n{out}"
         )
+
+m_http = re.search(r"(?:status(?:\s+code)?|http[/\s]\d(?:\.\d)?)[^\n]{0,40}\b(401|403|408|429|500|502|503|504)\b|\b(401|403|429|500|502|503|504)\s+(?:unauthorized|forbidden|too many|internal|bad gateway|service unavailable|gateway timeout)", scrubbed_lower)
+if m_http:
+    code = m_http.group(1) or m_http.group(2)
+    raise SystemExit(
+        f"FATAL: registry lookup error (HTTP {code}) while checking '{uri}' (exit {rc}):\n{out}"
+    )
 
 escaped_uri = re.escape(uri)
 confirmed_missing_patterns = [
