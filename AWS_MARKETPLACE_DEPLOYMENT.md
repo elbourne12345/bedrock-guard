@@ -87,7 +87,9 @@ Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` 
     --expected-image-uri "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
     --expected-chart-oci-prefix "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts"
 
-  # 0b. Verify binary version and full race-detector test suite on the prepared tree
+  # 0b. Pin GOTOOLCHAIN to go.mod toolchain and verify binary version + full race-detector test suite
+  GO_MOD_VER="$(awk '$1=="go"{print $2; exit}' go.mod)"
+  export GOTOOLCHAIN="go${GO_MOD_VER}"
   test "$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v<VERSION>"
   go test -race -count=1 ./...
 
@@ -115,6 +117,7 @@ Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` 
     docker buildx create --use --name bg-mp-builder
   fi
   docker buildx build --platform linux/amd64,linux/arm64 \
+    --provenance=false --sbom=false \
     --build-arg RELEASE_VERSION="<VERSION>" \
     --metadata-file "${CANDIDATE_DIR}/build-metadata.json" \
     -t "${STAGING_IMAGE_REPO}:<VERSION>-candidate" \
