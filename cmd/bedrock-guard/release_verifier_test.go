@@ -1167,6 +1167,7 @@ SHIM_DIR=%q
 AMD64_BIN=%q
 ARM64_BIN=%q
 DIGEST_A=%q
+REAL_GIT=%q
 
 if [[ "${1:-}" == "login" ]]; then
   cat >/dev/null
@@ -1198,6 +1199,9 @@ if [[ "${1:-}" == "buildx" && "${2:-}" == "build" ]]; then
   printf '{"containerimage.digest":"%%s"}\n' "$DIGEST_A" > "$META_FILE"
   if [[ "${INJECT_DRIFT_BEFORE_PROMOTE:-0}" == "1" ]]; then
     printf '\n# operator mid-build edit\n' >> deploy/terraform/main.tf
+  fi
+  if [[ "${INJECT_PENDING_MERGE_BEFORE_PROMOTE:-0}" == "1" ]]; then
+    "$REAL_GIT" merge --no-ff --no-commit fixture >/dev/null 2>&1
   fi
   exit 0
 fi
@@ -1276,7 +1280,7 @@ fi
 
 echo "unexpected docker args: $*" >&2
 exit 2
-`, shimDir, amd64Bin, arm64Bin, digestA)
+`, shimDir, amd64Bin, arm64Bin, digestA, realGit)
 	if err := os.WriteFile(filepath.Join(shimDir, "docker"), []byte(dockerShim), 0o755); err != nil {
 		t.Fatalf("write docker shim: %v", err)
 	}
@@ -1316,6 +1320,7 @@ exit 0
 	helmShim := fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 REAL_HELM=%q
+REAL_GIT=%q
 
 if [[ "${1:-}" == "registry" && "${2:-}" == "login" ]]; then
   cat >/dev/null
@@ -1341,6 +1346,9 @@ if [[ "${1:-}" == "pull" ]]; then
   done
   if [[ "${INJECT_LATE_EDIT_ON_HELM_PULL:-0}" == "1" ]]; then
     printf '1.0.2\n' > VERSION
+  fi
+  if [[ "${INJECT_PENDING_MERGE_ON_HELM_PULL:-0}" == "1" ]]; then
+    "$REAL_GIT" merge --no-ff --no-commit fixture >/dev/null 2>&1
   fi
   cp "${MOCK_STATE_DIR}/pushed-chart.tgz" "${DEST}/bedrock-guard-${VER}.tgz"
   exit 0
@@ -1391,7 +1399,7 @@ if cmd == "package":
     raise SystemExit(0)
 raise SystemExit(f"unsupported fallback helm subcommand: {args}")
 PY
-`, realHelm)
+`, realHelm, realGit)
 	if err := os.WriteFile(filepath.Join(shimDir, "helm"), []byte(helmShim), 0o755); err != nil {
 		t.Fatalf("write helm shim: %v", err)
 	}
@@ -1404,6 +1412,10 @@ case "${1:-}" in
     echo "ACTION:git_${1}" >> "${MOCK_ACTION_LOG}"
     ;;
 esac
+if [[ "${1:-}" == "add" && "${INJECT_PENDING_MERGE_AT_GIT_ADD:-0}" == "1" ]]; then
+  "$REAL_GIT" merge --no-ff --no-commit fixture >/dev/null 2>&1
+  exec "$REAL_GIT" "$@"
+fi
 if [[ "${1:-}" == "add" && "${INJECT_RACE_AFTER_GIT_ADD:-0}" == "1" ]]; then
   "$REAL_GIT" "$@"
   printf '1.0.2\n' > VERSION
@@ -1517,23 +1529,29 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 	runGit(templateWS, "add", ".")
 	runGit(templateWS, "commit", "-m", "chore: baseline 1.0.0")
 	runGit(templateWS, "push", "-u", "origin", "main")
+	runGit(templateWS, "switch", "-c", "fixture")
+	runGit(templateWS, "commit", "--allow-empty", "-m", "chore: empty fixture commit")
+	fixtureCommitSHA := runGit(templateWS, "rev-parse", "HEAD")
+	runGit(templateWS, "switch", "main")
 	if prep101Out, err := runPrepareScript(t, templateWS, "beaconmind", "1.0.1"); err != nil {
 		t.Fatalf("prepare 1.0.1 in template git ws: %v\n%s", err, prep101Out)
 	}
 
 	type runResult struct {
-		out           string
-		runErr        error
-		actions       []string
-		pushArgs      string
-		ws            string
-		bareOrigin    string
-		initialHead   string
-		initialRemote string
-		afterHead     string
-		afterRemote   string
-		headChanged   bool
-		remoteChanged bool
+		out              string
+		runErr           error
+		actions          []string
+		pushArgs         string
+		ws               string
+		bareOrigin       string
+		initialHead      string
+		initialIndexTree string
+		initialRemote    string
+		afterHead        string
+		afterIndexTree   string
+		afterRemote      string
+		headChanged      bool
+		remoteChanged    bool
 	}
 
 	// Execute an entrypoint under plain `bash` (NO -e flag on the outer bash invocation!) against a fresh isolated copy.
@@ -1558,7 +1576,13 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 		if setup != nil {
 			setup(ws, bareOrigin)
 		}
-		initialHead := runGit(ws, "rev-parse", "HEAD")
+		execWS := ws
+		linkedWT := filepath.Join(caseBase, "linked-wt")
+		if info, err := os.Stat(linkedWT); err == nil && info.IsDir() {
+			execWS = linkedWT
+		}
+		initialHead := runGit(execWS, "rev-parse", "HEAD")
+		initialIndexTree := runGit(execWS, "write-tree")
 		initialRemote := runGit(bareOrigin, "rev-parse", "refs/heads/main")
 
 		stateDir := t.TempDir()
@@ -1587,12 +1611,12 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			if ov, ok := faultEnv["PUBLISH_TARGET_OVERRIDE"]; ok && ov != "" {
 				pubTarget = ov
 			}
-			pubArgs := append([]string{filepath.Join(ws, "scripts", "publish-marketplace-release.sh"), pubTarget, "1.0.1"}, extraPublishArgs...)
+			pubArgs := append([]string{filepath.Join(execWS, "scripts", "publish-marketplace-release.sh"), pubTarget, "1.0.1"}, extraPublishArgs...)
 			cmd = exec.Command("bash", pubArgs...)
 		default:
 			t.Fatalf("unknown entrypointKind %q", entrypointKind)
 		}
-		cmd.Dir = ws
+		cmd.Dir = execWS
 
 		env := make([]string, 0, len(os.Environ())+len(faultEnv)+5)
 		for _, kv := range os.Environ() {
@@ -1625,21 +1649,51 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 		}
 		pushArgsBytes, _ := os.ReadFile(filepath.Join(stateDir, "git-push-args.txt"))
 
-		afterHead := runGit(ws, "rev-parse", "HEAD")
+		afterHead := runGit(execWS, "rev-parse", "HEAD")
+		afterIndexTree := runGit(execWS, "write-tree")
 		afterRemote := runGit(bareOrigin, "rev-parse", "refs/heads/main")
 		return runResult{
-			out:           string(outBytes),
-			runErr:        runErr,
-			actions:       actions,
-			pushArgs:      strings.TrimSpace(string(pushArgsBytes)),
-			ws:            ws,
-			bareOrigin:    bareOrigin,
-			initialHead:   initialHead,
-			initialRemote: initialRemote,
-			afterHead:     afterHead,
-			afterRemote:   afterRemote,
-			headChanged:   afterHead != initialHead,
-			remoteChanged: afterRemote != initialRemote,
+			out:              string(outBytes),
+			runErr:           runErr,
+			actions:          actions,
+			pushArgs:         strings.TrimSpace(string(pushArgsBytes)),
+			ws:               execWS,
+			bareOrigin:       bareOrigin,
+			initialHead:      initialHead,
+			initialIndexTree: initialIndexTree,
+			initialRemote:    initialRemote,
+			afterHead:        afterHead,
+			afterIndexTree:   afterIndexTree,
+			afterRemote:      afterRemote,
+			headChanged:      afterHead != initialHead,
+			remoteChanged:    afterRemote != initialRemote,
+		}
+	}
+
+	assertPendingMergeIntact := func(t *testing.T, label string, res runResult, wantMergeHead string) {
+		t.Helper()
+		if res.headChanged || res.remoteChanged {
+			t.Fatalf("%s mutated HEAD or origin/main (headChanged=%v remoteChanged=%v)", label, res.headChanged, res.remoteChanged)
+		}
+		if res.afterIndexTree != res.initialIndexTree {
+			t.Fatalf("%s altered Git index tree: got %s, want %s", label, res.afterIndexTree, res.initialIndexTree)
+		}
+		if cached := runGit(res.ws, "diff", "--cached", "--name-only"); cached != "" {
+			t.Fatalf("%s left staged files in index: %q", label, cached)
+		}
+		mergeHeadPathRaw := runGit(res.ws, "rev-parse", "--git-path", "MERGE_HEAD")
+		mergeHeadPath := mergeHeadPathRaw
+		if !filepath.IsAbs(mergeHeadPath) {
+			mergeHeadPath = filepath.Join(res.ws, mergeHeadPath)
+		}
+		if _, err := os.Stat(mergeHeadPath); err != nil {
+			t.Fatalf("%s lost MERGE_HEAD at %s: %v", label, mergeHeadPath, err)
+		}
+		if gotMergeHead := runGit(res.ws, "rev-parse", "--verify", "MERGE_HEAD"); gotMergeHead != wantMergeHead {
+			t.Fatalf("%s altered MERGE_HEAD: got %s, want %s", label, gotMergeHead, wantMergeHead)
+		}
+		if gotVer := readExpectedReleaseVersion(t, res.ws); gotVer != "1.0.1" {
+			t.Fatalf("%s altered prepared working-tree VERSION: got %q, want '1.0.1'", label, gotVer)
 		}
 	}
 
@@ -1989,6 +2043,126 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			if localConcBytes, err := os.ReadFile(filepath.Join(concPushRes.ws, "concurrent.txt")); err != nil || string(localConcBytes) != "concurrent-local-only\n" {
 				t.Fatalf("[%s] concurrent.txt was not preserved locally: err=%v content=%q", ep, err, string(localConcBytes))
 			}
+
+			// D6a. Exact peer-review reproduction: from clean main matching origin/main, run `git merge --no-ff --no-commit fixture`
+			//      (where `fixture` has an empty commit, leaving MERGE_HEAD present and no extra files in the index), then prepare 1.0.1.
+			//      Must reject BEFORE qualification (0 actions, no promotion) and leave pending merge, HEAD, and index intact!
+			preMergeRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					runGit(ws, "checkout", "--", ".")
+					runGit(ws, "merge", "--no-ff", "--no-commit", "fixture")
+					if prepOut, err := runPrepareScript(t, ws, "beaconmind", "1.0.1"); err != nil {
+						t.Fatalf("prepare 1.0.1 over pending merge: %v\n%s", err, prepOut)
+					}
+				},
+			)
+			if preMergeRes.runErr == nil || !strings.Contains(preMergeRes.out, "pending Git merge detected (MERGE_HEAD present") {
+				t.Fatalf("[%s] expected pending merge to fail before qualification, got err=%v:\n%s", ep, preMergeRes.runErr, preMergeRes.out)
+			}
+			if len(preMergeRes.actions) != 0 {
+				t.Fatalf("[%s] expected ZERO build/qualification/promotion/Git actions on pending merge, got %v", ep, preMergeRes.actions)
+			}
+			assertPendingMergeIntact(t, fmt.Sprintf("[%s/pre-qualification-merge]", ep), preMergeRes, fixtureCommitSHA)
+
+			// D6b. Linked Git worktree (`git worktree add`) pending merge + clean linked-worktree happy path:
+			//      Verifies `git rev-parse --git-path MERGE_HEAD` resolves `<common_git_dir>/worktrees/linked-wt/MERGE_HEAD`
+			//      where `.git` in the checkout is a pointer file rather than a directory.
+			wtMergeRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					runGit(ws, "checkout", "--", ".")
+					runGit(ws, "switch", "-c", "parking")
+					wtDir := filepath.Join(filepath.Dir(ws), "linked-wt")
+					runGit(ws, "worktree", "add", wtDir, "main")
+					dotGitInfo, err := os.Stat(filepath.Join(wtDir, ".git"))
+					if err != nil || dotGitInfo.IsDir() {
+						t.Fatalf("expected linked worktree .git to be a regular file, got err=%v isDir=%v", err, dotGitInfo != nil && dotGitInfo.IsDir())
+					}
+					runGit(wtDir, "merge", "--no-ff", "--no-commit", "fixture")
+					if prepOut, err := runPrepareScript(t, wtDir, "beaconmind", "1.0.1"); err != nil {
+						t.Fatalf("prepare 1.0.1 in linked worktree: %v\n%s", err, prepOut)
+					}
+				},
+			)
+			if wtMergeRes.runErr == nil || !strings.Contains(wtMergeRes.out, "pending Git merge detected (MERGE_HEAD present") || !strings.Contains(wtMergeRes.out, "worktrees/linked-wt/MERGE_HEAD") {
+				t.Fatalf("[%s] expected linked-worktree pending merge failure citing worktrees/linked-wt/MERGE_HEAD, got err=%v:\n%s", ep, wtMergeRes.runErr, wtMergeRes.out)
+			}
+			if len(wtMergeRes.actions) != 0 {
+				t.Fatalf("[%s] expected ZERO actions on linked-worktree pending merge, got %v", ep, wtMergeRes.actions)
+			}
+			assertPendingMergeIntact(t, fmt.Sprintf("[%s/linked-worktree-merge]", ep), wtMergeRes, fixtureCommitSHA)
+
+			wtCleanRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					runGit(ws, "checkout", "--", ".")
+					runGit(ws, "switch", "-c", "parking")
+					wtDir := filepath.Join(filepath.Dir(ws), "linked-wt")
+					runGit(ws, "worktree", "add", wtDir, "main")
+					if prepOut, err := runPrepareScript(t, wtDir, "beaconmind", "1.0.1"); err != nil {
+						t.Fatalf("prepare 1.0.1 in clean linked worktree: %v\n%s", err, prepOut)
+					}
+				},
+			)
+			if wtCleanRes.runErr != nil || !wtCleanRes.headChanged || !wtCleanRes.remoteChanged || wtCleanRes.afterHead != wtCleanRes.afterRemote {
+				t.Fatalf("[%s] expected clean linked worktree release pipeline to succeed, got err=%v:\n%s", ep, wtCleanRes.runErr, wtCleanRes.out)
+			}
+
+			// D6c. Pending merge started mid-build (after `record`, before `verify-pre-promote`):
+			//      Must reject BEFORE promotion (0 imagetools create / helm push / Git actions) and keep pending merge, HEAD, and index intact!
+			prePromMergeRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_PENDING_MERGE_BEFORE_PROMOTE": "1"},
+				nil,
+			)
+			if prePromMergeRes.runErr == nil || !strings.Contains(prePromMergeRes.out, "pending Git merge detected (MERGE_HEAD present") {
+				t.Fatalf("[%s] expected verify-pre-promote to reject pending merge, got err=%v:\n%s", ep, prePromMergeRes.runErr, prePromMergeRes.out)
+			}
+			for _, forbidden := range []string{
+				"ACTION:promote_imagetools_create",
+				"ACTION:promote_helm_push",
+				"ACTION:git_add",
+				"ACTION:git_commit",
+				"ACTION:git_push",
+			} {
+				if containsAction(prePromMergeRes.actions, forbidden) {
+					t.Fatalf("[%s] %s ran despite pending merge before promotion! actions=%v", ep, forbidden, prePromMergeRes.actions)
+				}
+			}
+			assertPendingMergeIntact(t, fmt.Sprintf("[%s/pre-promote-merge]", ep), prePromMergeRes, fixtureCommitSHA)
+
+			// D6d. Pending merge started before committing (both pre-`git add` on helm pull AND race right at `git add` before `git commit`):
+			//      Must reject BEFORE `git commit`, leaving pending merge, HEAD, index, and origin/main intact!
+			preCommitMergeRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_PENDING_MERGE_ON_HELM_PULL": "1"},
+				nil,
+			)
+			if preCommitMergeRes.runErr == nil || !strings.Contains(preCommitMergeRes.out, "pending Git merge detected (MERGE_HEAD present") {
+				t.Fatalf("[%s] expected commit-and-push pre-staging check to reject pending merge, got err=%v:\n%s", ep, preCommitMergeRes.runErr, preCommitMergeRes.out)
+			}
+			for _, forbidden := range []string{"ACTION:git_add", "ACTION:git_commit", "ACTION:git_push"} {
+				if containsAction(preCommitMergeRes.actions, forbidden) {
+					t.Fatalf("[%s] %s ran despite pending merge before commit-and-push! actions=%v", ep, forbidden, preCommitMergeRes.actions)
+				}
+			}
+			assertPendingMergeIntact(t, fmt.Sprintf("[%s/pre-commit-merge]", ep), preCommitMergeRes, fixtureCommitSHA)
+
+			raceAddMergeRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_PENDING_MERGE_AT_GIT_ADD": "1"},
+				nil,
+			)
+			if raceAddMergeRes.runErr == nil || !strings.Contains(raceAddMergeRes.out, "pending Git merge detected (MERGE_HEAD present") {
+				t.Fatalf("[%s] expected commit-and-push post-add check to reject pending merge before git commit, got err=%v:\n%s", ep, raceAddMergeRes.runErr, raceAddMergeRes.out)
+			}
+			for _, forbidden := range []string{"ACTION:git_commit", "ACTION:git_push"} {
+				if containsAction(raceAddMergeRes.actions, forbidden) {
+					t.Fatalf("[%s] %s ran despite pending merge at git add! actions=%v", ep, forbidden, raceAddMergeRes.actions)
+				}
+			}
+			assertPendingMergeIntact(t, fmt.Sprintf("[%s/post-add-pre-commit-merge]", ep), raceAddMergeRes, fixtureCommitSHA)
 
 			// E. Happy path: all gates pass -> promotions AND path-scoped git commit + git push run, and remote tip equals release commit!
 			okRes := runEntrypointUnderPlainBash(t, ep, nil, nil, nil)

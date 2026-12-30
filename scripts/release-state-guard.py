@@ -12,17 +12,21 @@ prepare-marketplace-release.sh, and AWS_MARKETPLACE_DEPLOYMENT.md:
    single-/multi-replica `helm template` Deployment container images.
 
 2. Immutable prepared-file snapshot & Git publication integrity:
-   - `record`: Before testing/building, verifies Git branch=='main', HEAD==live origin/main,
-     zero pre-staged index entries, and zero unrelated/untracked worktree changes (unless
-     --no-git-push), then records base HEAD SHA and SHA-256 digests of all 6 release files.
+   - `record`: Before testing/building, verifies Git branch=='main', no pending Git merge
+     or sequencer operation (`git rev-parse --git-path MERGE_HEAD` etc., supporting linked
+     worktrees), HEAD==live origin/main, zero pre-staged index entries, and zero unrelated/
+     untracked worktree changes (unless --no-git-push), then records base HEAD SHA and
+     SHA-256 digests of all 6 release files.
    - `verify-pre-promote`: Before pushing immutable tags to Marketplace ECR, re-verifies all
-     6 release file SHA-256 digests and (when Git push is enabled) Git branch, HEAD, live
-     origin/main, and clean index/worktree.
-   - `commit-and-push`: Re-verifies disk hashes + Git state, stages the 6 release paths,
-     verifies the EXACT staged Git index blobs (`:0:<path>`) and disk bytes against the
-     recorded pre-test SHA-256 snapshot (unstaging without touching working-tree edits on
-     any drift), commits directly from the verified index, pushes refs/heads/main, and
-     verifies the live remote origin/main tip equals the release commit SHA.
+     6 release file SHA-256 digests and (when Git push is enabled) Git branch, absence of
+     pending merge/sequencer state, HEAD, live origin/main, and clean index/worktree.
+   - `commit-and-push`: Re-verifies disk hashes + Git state (including absence of pending
+     merge/sequencer state), stages the 6 release paths, re-verifies absence of pending
+     merge/sequencer state plus the EXACT staged Git index blobs (`:0:<path>`) and disk
+     bytes against the recorded pre-test SHA-256 snapshot (unstaging without touching
+     working-tree edits or pending merge state on any drift), commits directly from the
+     verified index, verifies single parent == base HEAD, pushes `<release_sha>:refs/heads/main`,
+     and verifies the live remote origin/main tip equals the release commit SHA.
 """
 
 from __future__ import annotations
@@ -44,6 +48,16 @@ RELEASE_PATHS = (
     "deploy/helm/bedrock-guard/Chart.yaml",
     "deploy/helm/bedrock-guard/values.yaml",
     "deploy/terraform/main.tf",
+)
+
+GIT_OPERATION_MARKERS = (
+    ("MERGE_HEAD", "pending Git merge"),
+    ("CHERRY_PICK_HEAD", "pending Git cherry-pick"),
+    ("REVERT_HEAD", "pending Git revert"),
+    ("REBASE_HEAD", "in-progress Git rebase"),
+    ("rebase-merge", "in-progress Git rebase"),
+    ("rebase-apply", "in-progress Git rebase/am"),
+    ("BISECT_LOG", "in-progress Git bisect"),
 )
 
 
@@ -195,6 +209,32 @@ def verify_deployment_files_match_destination(
     return hashes
 
 
+def detect_pending_git_operation(repo_root: pathlib.Path) -> str:
+    cmd = ["git", "rev-parse"]
+    for marker, _ in GIT_OPERATION_MARKERS:
+        cmd.extend(["--git-path", marker])
+    gp_res = run_cmd(cmd, repo_root)
+    if gp_res.returncode != 0:
+        detail = (gp_res.stderr or gp_res.stdout).decode("utf-8", errors="replace").strip()
+        return f"failed to resolve Git operation paths: {detail}"
+    lines = gp_res.stdout.decode("utf-8", errors="surrogateescape").splitlines()
+    if len(lines) != len(GIT_OPERATION_MARKERS):
+        return (
+            f"git rev-parse --git-path returned {len(lines)} lines, "
+            f"expected {len(GIT_OPERATION_MARKERS)}"
+        )
+    for (marker, label), raw_path in zip(GIT_OPERATION_MARKERS, lines):
+        if not raw_path:
+            return f"git rev-parse --git-path {marker} returned an empty path"
+        resolved = repo_root / pathlib.Path(raw_path)
+        if os.path.lexists(resolved):
+            return (
+                f"{label} detected ({marker} present at {raw_path}); "
+                "aborting without altering pending Git state, HEAD, or index"
+            )
+    return ""
+
+
 def check_git_branch_and_remote_base(repo_root: pathlib.Path, expected_head_sha: str | None) -> str:
     prefix_res = run_cmd(["git", "rev-parse", "--show-prefix"], repo_root)
     if prefix_res.returncode != 0:
@@ -208,6 +248,10 @@ def check_git_branch_and_remote_base(repo_root: pathlib.Path, expected_head_sha:
         fatal(
             f"default Git release publication requires branch 'main' (current: '{cur_branch or 'detached-HEAD'}'); aborting without altering work"
         )
+
+    pending_op = detect_pending_git_operation(repo_root)
+    if pending_op:
+        fatal(pending_op)
 
     head_res = run_cmd(["git", "rev-parse", "--verify", "HEAD"], repo_root)
     if head_res.returncode != 0:
@@ -411,6 +455,10 @@ def cmd_commit_and_push(args: argparse.Namespace) -> None:
             unstage_preserving_worktree_and_abort(
                 f"unexpected concurrent working-tree or index entry '{xy} {path}' detected before commit; preserving edits and stopping Git publication"
             )
+
+    pending_op = detect_pending_git_operation(repo_root)
+    if pending_op:
+        unstage_preserving_worktree_and_abort(pending_op)
 
     # 4. Commit directly from the verified Git index (no `-- <paths>` re-read from working tree!) and verify commit blobs before pushing.
     commit_msg = f"chore(release): pin AWS Marketplace ECR image URI for v{want_ver}"
