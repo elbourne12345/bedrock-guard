@@ -820,3 +820,24 @@ func TestPrepareMarketplaceReleaseScriptValidationAndAtomicity(t *testing.T) {
 		assertSnapshotUnchanged(t, ws, before)
 	})
 }
+
+func TestDockerfileMultiArchTargetArchGuard(t *testing.T) {
+	root := repoRootDir(t)
+	raw, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+	df := string(raw)
+	if !strings.Contains(df, "FROM --platform=$BUILDPLATFORM golang:") {
+		t.Fatalf("Dockerfile builder stage must use FROM --platform=$BUILDPLATFORM so multi-arch builds cross-compile natively")
+	}
+	for _, forbidden := range []string{"ARG TARGETARCH=", "ARG TARGETOS="} {
+		if strings.Contains(df, forbidden) {
+			t.Fatalf("Dockerfile must not assign a default value in %q (shadows implicit BuildKit platform ARG or legacy host arch)", forbidden)
+		}
+	}
+	if !strings.Contains(df, "\nARG TARGETARCH\n") || !strings.Contains(df, "\nARG TARGETOS\n") {
+		t.Fatalf("Dockerfile must declare bare ARG TARGETOS and ARG TARGETARCH for BuildKit multi-platform builds")
+	}
+}
+

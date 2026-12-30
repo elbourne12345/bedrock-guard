@@ -49,3 +49,12 @@ jobs:
             -H "Content-Type: application/json" \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
           docker rm -f bg-ci
+
+      - name: Verify linux/arm64 distroless cross-build produces genuine EM_AARCH64 ELF
+        run: |
+          docker buildx build --platform linux/arm64 --load -t bedrock-guard:ci-arm64 .
+          CID=$(docker create --platform linux/arm64 bedrock-guard:ci-arm64)
+          docker cp "$CID:/bedrock-guard" /tmp/bg-ci-arm64
+          docker rm -f "$CID"
+          python3 -c 'import struct; b=open("/tmp/bg-ci-arm64","rb").read(20); em=struct.unpack("<H", b[18:20])[0]; assert em == 183, f"expected EM_AARCH64 (183), got {em}"'
+          rm -f /tmp/bg-ci-arm64

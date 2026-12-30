@@ -97,6 +97,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prompt-caching-capable model ID for --verify-prompt-cache.",
     )
     p.add_argument(
+        "--burst-model",
+        type=str,
+        default="",
+        help="Optional model ID for --trip-budget-cap waves (defaults to --cache-model when --verify-prompt-cache is set, otherwise --model).",
+    )
+    p.add_argument(
         "--max-allowed-hourly-budget-usd",
         type=float,
         default=0.50,
@@ -287,7 +293,7 @@ def build_large_cacheable_system_prompt() -> str:
         "residency-locked SigV4 regional failover, binary EventStream zero-buffer pass-through, "
         "stateless tool-call loop detection, and lossless cachePoint prompt-cache injection.\n"
     )
-    return section * 36  # > 9,000 chars (~1,600+ tokens, well above 4,096 chars and 1,024 tokens)
+    return section * 40  # ~10,360 chars (~2,360 tokens, well above 4,096 chars and 1,024-token cache minimum)
 
 
 def validate_target_preflight(
@@ -475,6 +481,7 @@ def run_verification(
     use_boto3: bool,
     require_stub_mode: bool = False,
     ddb_client_override: Any = None,
+    burst_model_override: str = "",
 ) -> None:
     # 0. Strict scope & finite ceiling check BEFORE any inference request
     if scope != "default":
@@ -781,34 +788,72 @@ def run_verification(
     # 7. Multi-replica USD budget cap trip, ALB replica participation (before direct probes!) & DynamoDB audit
     rejected_probe_reserve_micros = 0
     rej_before = 0.0
-    burst_model = "anthropic.claude-opus-4-1-20250805-v1:0" if require_stub_mode else (cache_model if verify_cache else model)
-    burst_prompt = "Provide a concise 120-word explanation of two-phase distributed budget reservations." * (8 if require_stub_mode else 1)
+    burst_model = (
+        "anthropic.claude-opus-4-1-20250805-v1:0"
+        if require_stub_mode
+        else (burst_model_override or (cache_model if verify_cache else model))
+    )
+    burst_base = (
+        "Provide a concise 120-word explanation of two-phase distributed budget reservations. "
+        * (8 if require_stub_mode else 32)
+    )
 
     if trip_cap:
         rej_before, _ = scrape_cluster_metric(replica_targets, "bedrock_guard_budget_rejections_total")
-        burst_body = json.dumps(
-            {"model": burst_model, "max_tokens": 512, "messages": [{"role": "user", "content": burst_prompt}]}
-        ).encode("utf-8")
 
         saw_429 = False
-        for _ in range(30):
+        for wave_idx in range(30):
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                futs = [
-                    pool.submit(
-                        http_request,
-                        "POST",
-                        f"{endpoint}/v1/messages",
-                        burst_body,
-                        {"Content-Type": "application/json"},
+                futs = []
+                for worker_idx in range(6):
+                    sid = f"e2e-cap-burst-{wave_idx}-{worker_idx}"
+                    req_body = json.dumps(
+                        {
+                            "model": burst_model,
+                            "max_tokens": 512,
+                            "messages": [{"role": "user", "content": f"[{sid}] {burst_base}"}],
+                        }
+                    ).encode("utf-8")
+                    futs.append(
+                        pool.submit(
+                            http_request,
+                            "POST",
+                            f"{endpoint}/v1/messages",
+                            req_body,
+                            {"Content-Type": "application/json", "X-Bedrock-Session-Id": sid},
+                        )
                     )
-                    for _ in range(6)
-                ]
                 results = [f.result() for f in futs]
             if any(c == 429 and h.get("x-bedrock-guard-block-reason") == "budget_exceeded" for c, h, _ in results):
                 saw_429 = True
                 break
         if not saw_429:
             raise AssertionError("Budget cap did not trip HTTP 429 (budget_exceeded) within bounded request waves")
+
+        # Concurrent waves reserve max_tokens across 6 in-flight requests simultaneously; when winners settle
+        # fewer output tokens than max_tokens, their unused reservation is refunded. Drain any small post-settlement
+        # refund headroom sequentially (inFlight=0) until a single sequential request is also rejected with 429.
+        settled_429 = False
+        for drain_idx in range(12):
+            drain_sid = f"e2e-cap-drain-{drain_idx}"
+            drain_body = json.dumps(
+                {
+                    "model": burst_model,
+                    "max_tokens": 512,
+                    "messages": [{"role": "user", "content": f"[{drain_sid}] {burst_base}"}],
+                }
+            ).encode("utf-8")
+            d_code, d_hdrs, _ = http_request(
+                "POST",
+                f"{endpoint}/v1/messages",
+                body=drain_body,
+                headers={"Content-Type": "application/json", "X-Bedrock-Session-Id": drain_sid},
+            )
+            if d_code == 429 and d_hdrs.get("x-bedrock-guard-block-reason") == "budget_exceeded":
+                settled_429 = True
+                break
+        if not settled_429:
+            raise AssertionError("Sequential post-settlement drain did not reach settled HTTP 429 (budget_exceeded)")
 
     # Verify every replica participated in serving ALB traffic BEFORE any direct per-replica probes are sent
     # (direct probes increment each server's request counter even on 429 rejections).
@@ -823,15 +868,20 @@ def run_verification(
 
     if trip_cap:
         # Separate assertion: confirm post-cap 429 rejection on primary endpoint AND directly on every replica!
-        probe_payload = json.dumps(
-            {"model": burst_model, "max_tokens": 512, "messages": [{"role": "user", "content": burst_prompt}]}
-        ).encode("utf-8")
-        for check_target in list(dict.fromkeys([endpoint] + replica_targets)):
+        for probe_idx, check_target in enumerate(list(dict.fromkeys([endpoint] + replica_targets))):
+            probe_sid = f"e2e-postcap-probe-{probe_idx}"
+            probe_payload = json.dumps(
+                {
+                    "model": burst_model,
+                    "max_tokens": 512,
+                    "messages": [{"role": "user", "content": f"[{probe_sid}] {burst_base}"}],
+                }
+            ).encode("utf-8")
             post_code, post_hdrs, post_err_raw = http_request(
                 "POST",
                 f"{check_target}/v1/chat/completions",
                 body=probe_payload,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Bedrock-Session-Id": probe_sid},
             )
             if post_code != 429 or post_hdrs.get("x-bedrock-guard-block-reason") != "budget_exceeded":
                 raise AssertionError(
@@ -1338,6 +1388,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             dynamodb_table="",
             use_boto3=False,
             require_stub_mode=True,
+            burst_model_override=args.burst_model.strip(),
         )
         return 0
 
@@ -1373,6 +1424,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         trip_cap=args.trip_budget_cap,
         dynamodb_table=args.dynamodb_table.strip(),
         use_boto3=True,
+        burst_model_override=args.burst_model.strip(),
     )
     return 0
 
