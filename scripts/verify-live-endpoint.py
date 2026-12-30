@@ -1226,9 +1226,15 @@ def _reset_selftest_state() -> None:
     _SelfTestMockHandler.override_budgets = None
 
 
+class _SelfTestHTTPServer(ThreadingHTTPServer):
+    # Default HTTPServer.request_queue_size is 5, which can RST the 6th concurrent SYN
+    # from Stage 7's 6-worker burst on BSD/macOS loopback sockets.
+    request_queue_size = 64
+
+
 def run_offline_self_test() -> None:
     _reset_selftest_state()
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SelfTestMockHandler)
+    srv = _SelfTestHTTPServer(("127.0.0.1", 0), _SelfTestMockHandler)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -1301,7 +1307,7 @@ def run_offline_self_test() -> None:
             omit_state_backend = False
             override_budgets = None
 
-        srv40 = ThreadingHTTPServer(("127.0.0.1", 0), _Conflict40MockHandler)
+        srv40 = _SelfTestHTTPServer(("127.0.0.1", 0), _Conflict40MockHandler)
         t40 = threading.Thread(target=srv40.serve_forever, daemon=True)
         t40.start()
         try:
@@ -1352,11 +1358,15 @@ def run_offline_self_test() -> None:
             ddb_client_override=ddb_mock,
         )
 
-        # 5. Stage 7 burst and drain responses must fail closed on unexpected 503s or wrong X-Bedrock-Guard-Scope headers!
+        # 5. Stage 7 burst and drain responses must fail closed on unexpected 503s or wrong X-Bedrock-Guard-Scope headers,
+        #    with each failure reporting the exact injected session ID and specific fault reason!
         global http_request
         orig_http_request = http_request
         for target_sid in ("e2e-cap-burst-0-0", "e2e-cap-drain-0"):
-            for fault_mode in ("503", "wrong_scope_200"):
+            for fault_mode, expected_snippets in (
+                ("503", (f"({target_sid})", "unexpected HTTP 503", "ledger_uncertain")),
+                ("wrong_scope_200", (f"({target_sid})", "routed to scope 'other' instead of verified scope 'default'")),
+            ):
                 _reset_selftest_state()
 
                 def _fault_http_request(
@@ -1385,7 +1395,7 @@ def run_offline_self_test() -> None:
 
                 http_request = _fault_http_request
                 try:
-                    failed_closed = False
+                    caught_msg = ""
                     try:
                         run_verification(
                             endpoint=base_url,
@@ -1402,10 +1412,16 @@ def run_offline_self_test() -> None:
                             dynamodb_table="",
                             use_boto3=False,
                         )
-                    except AssertionError:
-                        failed_closed = True
-                    if not failed_closed:
+                    except AssertionError as exc:
+                        caught_msg = str(exc)
+                    if not caught_msg:
                         raise AssertionError(f"Stage 7 failed to reject {fault_mode} on {target_sid}!")
+                    for want_snip in expected_snippets:
+                        if want_snip not in caught_msg:
+                            raise AssertionError(
+                                f"Stage 7 {fault_mode} on {target_sid} failed for wrong reason: "
+                                f"missing {want_snip!r} in {caught_msg!r}"
+                            )
                 finally:
                     http_request = orig_http_request
 
