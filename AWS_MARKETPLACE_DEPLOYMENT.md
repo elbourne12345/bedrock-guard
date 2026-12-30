@@ -71,13 +71,71 @@ chmod +x ./scripts/prepare-marketplace-release.sh ./scripts/publish-marketplace-
 
 This atomically updates `VERSION`, `cmd/bedrock-guard/main.go`, `deploy/cloudformation/fargate.yaml`, `deploy/helm/bedrock-guard/Chart.yaml`, `deploy/helm/bedrock-guard/values.yaml`, and `deploy/terraform/main.tf` so the compiled binary (`bedrock-guard v<VERSION>`) and all four deployment templates reference `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>`.
 
-Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` (or execute the identical single fail-fast `set -euo pipefail` subshell printed by `prepare-marketplace-release.sh`) so any failure during testing, staging qualification, unused-tag precheck, or delivered-tag verification immediately aborts before running downstream promotion or Git operations:
+Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` (or execute the identical single fail-fast `set -euo pipefail` subshell printed by `prepare-marketplace-release.sh`; pass `--no-git-push` to `publish-marketplace-release.sh` only when intentionally skipping the `main` branch Git commit/push) so any Git branch/index mismatch, test failure, staging qualification error, unused-tag precheck error, or delivered-tag mismatch immediately aborts without altering your work or running downstream steps:
 
 ```bash
 (
   set -euo pipefail
 
-  # 0. Verify binary version and full race-detector test suite on the prepared tree
+  RELEASE_PATHS=(
+    VERSION
+    cmd/bedrock-guard/main.go
+    deploy/cloudformation/fargate.yaml
+    deploy/helm/bedrock-guard/Chart.yaml
+    deploy/helm/bedrock-guard/values.yaml
+    deploy/terraform/main.tf
+  )
+
+  # 0a. Preflight default Git publication state BEFORE any build or immutable registry promotion
+  if [[ -n "$(git rev-parse --show-prefix)" ]]; then
+    echo "FATAL: run release publication from the repository root" >&2
+    exit 1
+  fi
+  CURRENT_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
+  if [[ "${CURRENT_BRANCH}" != "main" ]]; then
+    echo "FATAL: default Git release publication requires branch 'main' (current: '${CURRENT_BRANCH:-detached-HEAD}'); aborting without altering work" >&2
+    exit 1
+  fi
+  LOCAL_HEAD_SHA="$(git rev-parse --verify HEAD)"
+  if ! LS_REMOTE_MAIN="$(git ls-remote --exit-code --heads origin refs/heads/main 2>&1)"; then
+    echo "FATAL: failed to resolve live origin/main before publication: ${LS_REMOTE_MAIN}" >&2
+    exit 1
+  fi
+  REMOTE_MAIN_SHA="$(printf '%s\n' "${LS_REMOTE_MAIN}" | awk 'NR==1 {print $1}')"
+  if [[ -z "${REMOTE_MAIN_SHA}" || "${LOCAL_HEAD_SHA}" != "${REMOTE_MAIN_SHA}" ]]; then
+    echo "FATAL: local HEAD (${LOCAL_HEAD_SHA}) is not based on current origin/main (${REMOTE_MAIN_SHA:-missing}); aborting without altering work" >&2
+    exit 1
+  fi
+  if git show-ref --verify --quiet refs/remotes/origin/main; then
+    TRACKING_MAIN_SHA="$(git rev-parse --verify refs/remotes/origin/main)"
+    if [[ "${LOCAL_HEAD_SHA}" != "${TRACKING_MAIN_SHA}" ]]; then
+      echo "FATAL: local HEAD (${LOCAL_HEAD_SHA}) disagrees with refs/remotes/origin/main (${TRACKING_MAIN_SHA}); aborting without altering work" >&2
+      exit 1
+    fi
+  fi
+  python3 - "${RELEASE_PATHS[@]}" <<'PY'
+import subprocess, sys
+allowed = set(sys.argv[1:])
+raw = subprocess.check_output(["git", "status", "--porcelain=v1", "-z", "-uall"])
+entries = [e for e in raw.decode("utf-8", errors="surrogateescape").split(chr(0)) if e]
+if not entries:
+    raise SystemExit("FATAL: no prepared release file changes found in working tree (run prepare-marketplace-release.sh first)")
+i = 0
+while i < len(entries):
+    rec = entries[i]
+    xy, path = rec[:2], rec[3:]
+    i += 1
+    if xy[0] in ("R", "C") and i < len(entries):
+        i += 1
+    if xy == "??":
+        raise SystemExit(f"FATAL: untracked file '{path}' present in working tree; aborting without altering work")
+    if xy[0] != " ":
+        raise SystemExit(f"FATAL: pre-existing staged/index change '{xy} {path}' detected; aborting without altering index")
+    if path not in allowed or xy[1] != "M":
+        raise SystemExit(f"FATAL: unrelated working tree change '{xy} {path}' outside the 6 release files; aborting")
+PY
+
+  # 0b. Verify binary version and full race-detector test suite on the prepared tree
   test "$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v<VERSION>"
   go test -race -count=1 ./...
 
@@ -144,10 +202,24 @@ Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` 
     --chart-oci-uri "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard" \
     --out-dir "${CANDIDATE_DIR}/verified"
 
-  # 5. Commit and push synchronized release pin once artifacts are live and verified in Marketplace ECR
-  git add VERSION cmd/bedrock-guard/main.go deploy/cloudformation/fargate.yaml deploy/helm/bedrock-guard/Chart.yaml deploy/helm/bedrock-guard/values.yaml deploy/terraform/main.tf
-  git commit -m "chore(release): pin AWS Marketplace ECR image URI for v<VERSION>"
-  git push origin main
+  # 5. Commit ONLY the 6 synchronized release files on main, push refs/heads/main, and verify live remote tip equals release commit
+  if [[ "$(git symbolic-ref --quiet --short HEAD || true)" != "main" ]]; then
+    echo "FATAL: refusing to commit release pin outside branch 'main'" >&2
+    exit 1
+  fi
+  if [[ -n "$(git diff --cached --name-only)" ]]; then
+    echo "FATAL: unexpected pre-staged changes in Git index before release commit" >&2
+    exit 1
+  fi
+  git add -- "${RELEASE_PATHS[@]}"
+  git commit --only -m "chore(release): pin AWS Marketplace ECR image URI for v<VERSION>" -- "${RELEASE_PATHS[@]}"
+  RELEASE_COMMIT_SHA="$(git rev-parse --verify HEAD)"
+  git push origin refs/heads/main:refs/heads/main
+  REMOTE_TIP_SHA="$(git ls-remote --exit-code --heads origin refs/heads/main | awk 'NR==1 {print $1}')"
+  if [[ "${REMOTE_TIP_SHA}" != "${RELEASE_COMMIT_SHA}" ]]; then
+    echo "FATAL: remote origin/main tip (${REMOTE_TIP_SHA:-empty}) does not equal release commit (${RELEASE_COMMIT_SHA})" >&2
+    exit 1
+  fi
 )
 ```
 

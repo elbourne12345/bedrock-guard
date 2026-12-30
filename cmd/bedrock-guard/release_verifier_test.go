@@ -1488,8 +1488,28 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 		t.Fatalf("prepare 1.0.1 in template git ws: %v\n%s", err, prep101Out)
 	}
 
+	type runResult struct {
+		out           string
+		runErr        error
+		actions       []string
+		ws            string
+		bareOrigin    string
+		initialHead   string
+		initialRemote string
+		afterHead     string
+		afterRemote   string
+		headChanged   bool
+		remoteChanged bool
+	}
+
 	// Execute an entrypoint under plain `bash` (NO -e flag on the outer bash invocation!) against a fresh isolated copy.
-	runEntrypointUnderPlainBash := func(t *testing.T, entrypointKind string, faultEnv map[string]string) (out string, runErr error, actions []string, headChanged bool, remoteChanged bool) {
+	runEntrypointUnderPlainBash := func(
+		t *testing.T,
+		entrypointKind string,
+		extraPublishArgs []string,
+		faultEnv map[string]string,
+		setup func(ws, bareOrigin string),
+	) runResult {
 		t.Helper()
 		caseBase := t.TempDir()
 		bareOrigin := filepath.Join(caseBase, "origin.git")
@@ -1501,6 +1521,9 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			}
 		}
 		runGit(ws, "remote", "set-url", "origin", bareOrigin)
+		if setup != nil {
+			setup(ws, bareOrigin)
+		}
 		initialHead := runGit(ws, "rev-parse", "HEAD")
 		initialRemote := runGit(bareOrigin, "rev-parse", "refs/heads/main")
 
@@ -1514,8 +1537,6 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 		var cmd *exec.Cmd
 		switch entrypointKind {
 		case "generated_subshell":
-			// Append a trailing marker AFTER a non-zero command would abort the subshell ONLY if run as the subshell script;
-			// write exact generated subshell to scratch.sh and execute with plain `bash scratch.sh` (NO -e flag!).
 			scratch := filepath.Join(stateDir, "generated-scratch.sh")
 			if err := os.WriteFile(scratch, []byte(generatedSubshell+"\n"), 0o644); err != nil {
 				t.Fatalf("write generated scratch: %v", err)
@@ -1528,7 +1549,8 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			}
 			cmd = exec.Command("bash", scratch)
 		case "publish_script":
-			cmd = exec.Command("bash", filepath.Join(ws, "scripts", "publish-marketplace-release.sh"), "beaconmind", "1.0.1")
+			pubArgs := append([]string{filepath.Join(ws, "scripts", "publish-marketplace-release.sh"), "beaconmind", "1.0.1"}, extraPublishArgs...)
+			cmd = exec.Command("bash", pubArgs...)
 		default:
 			t.Fatalf("unknown entrypointKind %q", entrypointKind)
 		}
@@ -1557,6 +1579,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 		if err != nil {
 			t.Fatalf("read action log: %v", err)
 		}
+		var actions []string
 		for _, line := range strings.Split(strings.TrimSpace(string(logBytes)), "\n") {
 			if strings.TrimSpace(line) != "" {
 				actions = append(actions, strings.TrimSpace(line))
@@ -1565,7 +1588,19 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 
 		afterHead := runGit(ws, "rev-parse", "HEAD")
 		afterRemote := runGit(bareOrigin, "rev-parse", "refs/heads/main")
-		return string(outBytes), runErr, actions, afterHead != initialHead, afterRemote != initialRemote
+		return runResult{
+			out:           string(outBytes),
+			runErr:        runErr,
+			actions:       actions,
+			ws:            ws,
+			bareOrigin:    bareOrigin,
+			initialHead:   initialHead,
+			initialRemote: initialRemote,
+			afterHead:     afterHead,
+			afterRemote:   afterRemote,
+			headChanged:   afterHead != initialHead,
+			remoteChanged: afterRemote != initialRemote,
+		}
 	}
 
 	containsAction := func(actions []string, target string) bool {
@@ -1581,13 +1616,136 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 
 	for _, ep := range entrypoints {
 		t.Run(ep, func(t *testing.T) {
-			// A. Injected failed qualification (Stage 2) -> must exit non-zero under plain bash; ZERO promotion or Git actions!
-			qualOut, qualErr, qualActions, qualHeadChanged, qualRemoteChanged := runEntrypointUnderPlainBash(
-				t, ep,
-				map[string]string{"INJECT_QUALIFICATION_FAIL_TRIVY": "1"},
+			// G1. Exact peer-review Git reproduction #1: `git switch -c review` before starting.
+			//     Must abort BEFORE any test/build/promotion/Git write without altering operator's branch or files!
+			revRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					runGit(ws, "switch", "-c", "review")
+				},
 			)
-			if qualErr == nil || !strings.Contains(qualOut, "CRITICAL CVE in staging candidate") {
-				t.Fatalf("[%s] expected failed qualification containing 'CRITICAL CVE in staging candidate', got err=%v:\n%s", ep, qualErr, qualOut)
+			if revRes.runErr == nil || !strings.Contains(revRes.out, "requires branch 'main' (current: 'review')") {
+				t.Fatalf("[%s] expected non-main branch 'review' to fail preflight, got err=%v:\n%s", ep, revRes.runErr, revRes.out)
+			}
+			if len(revRes.actions) != 0 {
+				t.Fatalf("[%s] expected ZERO actions on non-main branch 'review', got %v", ep, revRes.actions)
+			}
+			if revRes.headChanged || revRes.remoteChanged {
+				t.Fatalf("[%s] non-main branch 'review' mutated HEAD or origin/main", ep)
+			}
+			if gotBranch := runGit(revRes.ws, "symbolic-ref", "--short", "HEAD"); gotBranch != "review" {
+				t.Fatalf("[%s] operator branch altered: got %q, want 'review'", ep, gotBranch)
+			}
+			if gotVer := readExpectedReleaseVersion(t, revRes.ws); gotVer != "1.0.1" {
+				t.Fatalf("[%s] operator prepared 1.0.1 files were altered: VERSION=%q", ep, gotVer)
+			}
+
+			// G2. Exact peer-review Git reproduction #2: create and stage an unrelated file on main before starting.
+			//     Must abort BEFORE any build/promotion/Git write, leaving operator's staged file & index untouched and remote free of unrelated.txt!
+			stagedRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					if err := os.WriteFile(filepath.Join(ws, "unrelated.txt"), []byte("operator-wip\n"), 0o644); err != nil {
+						t.Fatalf("write unrelated.txt: %v", err)
+					}
+					runGit(ws, "add", "unrelated.txt")
+				},
+			)
+			if stagedRes.runErr == nil || !strings.Contains(stagedRes.out, "pre-existing staged/index change") {
+				t.Fatalf("[%s] expected staged unrelated.txt to fail preflight, got err=%v:\n%s", ep, stagedRes.runErr, stagedRes.out)
+			}
+			if len(stagedRes.actions) != 0 {
+				t.Fatalf("[%s] expected ZERO actions when unrelated.txt is staged, got %v", ep, stagedRes.actions)
+			}
+			if stagedRes.headChanged || stagedRes.remoteChanged {
+				t.Fatalf("[%s] staged unrelated.txt test mutated HEAD or origin/main", ep)
+			}
+			if cachedNow := runGit(stagedRes.ws, "diff", "--cached", "--name-only"); cachedNow != "unrelated.txt" {
+				t.Fatalf("[%s] operator's staged index was altered: got %q, want 'unrelated.txt'", ep, cachedNow)
+			}
+			if rawUnrel, err := os.ReadFile(filepath.Join(stagedRes.ws, "unrelated.txt")); err != nil || string(rawUnrel) != "operator-wip\n" {
+				t.Fatalf("[%s] operator's unrelated.txt content was altered: err=%v content=%q", ep, err, string(rawUnrel))
+			}
+			if remoteUnrel := runGit(stagedRes.bareOrigin, "ls-tree", "-r", "--name-only", "refs/heads/main", "unrelated.txt"); remoteUnrel != "" {
+				t.Fatalf("[%s] unrelated.txt leaked to bare remote origin/main: %q", ep, remoteUnrel)
+			}
+
+			// G3. Untracked unrelated file AND unstaged modified non-release file AND origin/main divergence must also abort at Stage 0!
+			untrackedRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					if err := os.WriteFile(filepath.Join(ws, "untracked-note.txt"), []byte("note\n"), 0o644); err != nil {
+						t.Fatalf("write untracked-note.txt: %v", err)
+					}
+				},
+			)
+			if untrackedRes.runErr == nil || !strings.Contains(untrackedRes.out, "untracked file 'untracked-note.txt'") || len(untrackedRes.actions) != 0 {
+				t.Fatalf("[%s] expected untracked file preflight abort with 0 actions, got err=%v actions=%v:\n%s", ep, untrackedRes.runErr, untrackedRes.actions, untrackedRes.out)
+			}
+
+			unstagedOtherRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					readmePath := filepath.Join(ws, "README.md")
+					orig, err := os.ReadFile(readmePath)
+					if err != nil {
+						t.Fatalf("read README.md: %v", err)
+					}
+					if err := os.WriteFile(readmePath, append(orig, []byte("\nlocal edit\n")...), 0o644); err != nil {
+						t.Fatalf("write README.md: %v", err)
+					}
+				},
+			)
+			if unstagedOtherRes.runErr == nil || !strings.Contains(unstagedOtherRes.out, "unrelated working tree change") || len(unstagedOtherRes.actions) != 0 {
+				t.Fatalf("[%s] expected unstaged README.md preflight abort with 0 actions, got err=%v actions=%v:\n%s", ep, unstagedOtherRes.runErr, unstagedOtherRes.actions, unstagedOtherRes.out)
+			}
+
+			// Remote origin/main moved ahead of local HEAD (stale local base).
+			staleBaseRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(_, bareOrigin string) {
+					peerClone := filepath.Join(t.TempDir(), "peer")
+					runGit(t.TempDir(), "clone", bareOrigin, peerClone)
+					runGit(peerClone, "config", "user.email", "peer@example.com")
+					runGit(peerClone, "config", "user.name", "Peer")
+					if err := os.WriteFile(filepath.Join(peerClone, "PEER.md"), []byte("peer\n"), 0o644); err != nil {
+						t.Fatalf("write PEER.md: %v", err)
+					}
+					runGit(peerClone, "add", "PEER.md")
+					runGit(peerClone, "commit", "-m", "chore: peer advance")
+					runGit(peerClone, "push", "origin", "main")
+				},
+			)
+			if staleBaseRes.runErr == nil || !strings.Contains(staleBaseRes.out, "is not based on current origin/main") || len(staleBaseRes.actions) != 0 {
+				t.Fatalf("[%s] expected stale origin/main preflight abort with 0 actions, got err=%v actions=%v:\n%s", ep, staleBaseRes.runErr, staleBaseRes.actions, staleBaseRes.out)
+			}
+
+			// Local main ahead of origin/main with an unpushed non-release commit.
+			localAheadRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					if err := os.WriteFile(filepath.Join(ws, "LOCAL_UNPUSHED.md"), []byte("unpushed\n"), 0o644); err != nil {
+						t.Fatalf("write LOCAL_UNPUSHED.md: %v", err)
+					}
+					runGit(ws, "add", "LOCAL_UNPUSHED.md")
+					runGit(ws, "commit", "--only", "-m", "chore: unpushed local commit", "--", "LOCAL_UNPUSHED.md")
+				},
+			)
+			if localAheadRes.runErr == nil || !strings.Contains(localAheadRes.out, "is not based on current origin/main") || len(localAheadRes.actions) != 0 {
+				t.Fatalf("[%s] expected ahead-of-origin/main preflight abort with 0 actions, got err=%v actions=%v:\n%s", ep, localAheadRes.runErr, localAheadRes.actions, localAheadRes.out)
+			}
+			if localAheadRes.remoteChanged {
+				t.Fatalf("[%s] unpushed local commit leaked to origin/main", ep)
+			}
+
+			// A. Injected failed qualification (Stage 2) -> must exit non-zero under plain bash; ZERO promotion or Git actions!
+			qualRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_QUALIFICATION_FAIL_TRIVY": "1"},
+				nil,
+			)
+			if qualRes.runErr == nil || !strings.Contains(qualRes.out, "CRITICAL CVE in staging candidate") {
+				t.Fatalf("[%s] expected failed qualification containing 'CRITICAL CVE in staging candidate', got err=%v:\n%s", ep, qualRes.runErr, qualRes.out)
 			}
 			for _, forbidden := range []string{
 				"ACTION:promote_imagetools_create",
@@ -1596,12 +1754,12 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				"ACTION:git_commit",
 				"ACTION:git_push",
 			} {
-				if containsAction(qualActions, forbidden) {
-					t.Fatalf("[%s] downstream action %s ran after failed qualification! actions=%v\n%s", ep, forbidden, qualActions, qualOut)
+				if containsAction(qualRes.actions, forbidden) {
+					t.Fatalf("[%s] downstream action %s ran after failed qualification! actions=%v\n%s", ep, forbidden, qualRes.actions, qualRes.out)
 				}
 			}
-			if qualHeadChanged || qualRemoteChanged {
-				t.Fatalf("[%s] git commit/push mutated repo after failed qualification (headChanged=%v remoteChanged=%v)", ep, qualHeadChanged, qualRemoteChanged)
+			if qualRes.headChanged || qualRes.remoteChanged {
+				t.Fatalf("[%s] git commit/push mutated repo after failed qualification (headChanged=%v remoteChanged=%v)", ep, qualRes.headChanged, qualRes.remoteChanged)
 			}
 
 			// B. Injected failed precheck (Stage 3: 401 Unauthorized AND existing tag) -> must exit non-zero; ZERO promotion or Git actions!
@@ -1612,12 +1770,13 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				{"unauthorized_401", "registry lookup error"},
 				{"existing_tag", "already exists in the registry"},
 			} {
-				preOut, preErr, preActions, preHeadChanged, preRemoteChanged := runEntrypointUnderPlainBash(
-					t, ep,
+				preRes := runEntrypointUnderPlainBash(
+					t, ep, nil,
 					map[string]string{"INJECT_PRECHECK_MODE": preMode.mode},
+					nil,
 				)
-				if preErr == nil || !strings.Contains(preOut, preMode.want) {
-					t.Fatalf("[%s/%s] expected precheck failure containing %q, got err=%v:\n%s", ep, preMode.mode, preMode.want, preErr, preOut)
+				if preRes.runErr == nil || !strings.Contains(preRes.out, preMode.want) {
+					t.Fatalf("[%s/%s] expected precheck failure containing %q, got err=%v:\n%s", ep, preMode.mode, preMode.want, preRes.runErr, preRes.out)
 				}
 				for _, forbidden := range []string{
 					"ACTION:promote_imagetools_create",
@@ -1626,36 +1785,37 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 					"ACTION:git_commit",
 					"ACTION:git_push",
 				} {
-					if containsAction(preActions, forbidden) {
-						t.Fatalf("[%s/%s] downstream action %s ran after failed precheck! actions=%v\n%s", ep, preMode.mode, forbidden, preActions, preOut)
+					if containsAction(preRes.actions, forbidden) {
+						t.Fatalf("[%s/%s] downstream action %s ran after failed precheck! actions=%v\n%s", ep, preMode.mode, forbidden, preRes.actions, preRes.out)
 					}
 				}
-				if preHeadChanged || preRemoteChanged {
+				if preRes.headChanged || preRes.remoteChanged {
 					t.Fatalf("[%s/%s] git commit/push mutated repo after failed precheck", ep, preMode.mode)
 				}
 			}
 
 			// C. Injected failed final verification (Stage 4: destination serves wrong digest B != A) -> must exit non-zero; ZERO Git actions!
-			finOut, finErr, finActions, finHeadChanged, finRemoteChanged := runEntrypointUnderPlainBash(
-				t, ep,
+			finRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
 				map[string]string{"INJECT_FINAL_VERIFY_WRONG_DIGEST_B": "1"},
+				nil,
 			)
-			if finErr == nil || !strings.Contains(finOut, "does not match expected candidate digest") {
-				t.Fatalf("[%s] expected final delivery check failure, got err=%v:\n%s", ep, finErr, finOut)
+			if finRes.runErr == nil || !strings.Contains(finRes.out, "does not match expected candidate digest") {
+				t.Fatalf("[%s] expected final delivery check failure, got err=%v:\n%s", ep, finRes.runErr, finRes.out)
 			}
 			for _, forbidden := range []string{"ACTION:git_add", "ACTION:git_commit", "ACTION:git_push"} {
-				if containsAction(finActions, forbidden) {
-					t.Fatalf("[%s] Git action %s ran after failed final delivery verification! actions=%v\n%s", ep, forbidden, finActions, finOut)
+				if containsAction(finRes.actions, forbidden) {
+					t.Fatalf("[%s] Git action %s ran after failed final delivery verification! actions=%v\n%s", ep, forbidden, finRes.actions, finRes.out)
 				}
 			}
-			if finHeadChanged || finRemoteChanged {
-				t.Fatalf("[%s] git commit/push mutated repo after failed final delivery verification (headChanged=%v remoteChanged=%v)", ep, finHeadChanged, finRemoteChanged)
+			if finRes.headChanged || finRes.remoteChanged {
+				t.Fatalf("[%s] git commit/push mutated repo after failed final delivery verification (headChanged=%v remoteChanged=%v)", ep, finRes.headChanged, finRes.remoteChanged)
 			}
 
-			// D. Happy path: all gates pass -> promotions AND git commit + git push origin main run in exact order!
-			okOut, okErr, okActions, okHeadChanged, okRemoteChanged := runEntrypointUnderPlainBash(t, ep, nil)
-			if okErr != nil {
-				t.Fatalf("[%s] happy-path release pipeline failed: %v\nactions=%v\n%s", ep, okErr, okActions, okOut)
+			// D. Happy path: all gates pass -> promotions AND path-scoped git commit + git push run, and remote tip equals release commit!
+			okRes := runEntrypointUnderPlainBash(t, ep, nil, nil, nil)
+			if okRes.runErr != nil {
+				t.Fatalf("[%s] happy-path release pipeline failed: %v\nactions=%v\n%s", ep, okRes.runErr, okRes.actions, okRes.out)
 			}
 			wantOrder := []string{
 				"ACTION:go_run",
@@ -1669,12 +1829,67 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				"ACTION:git_commit",
 				"ACTION:git_push",
 			}
-			if strings.Join(okActions, ",") != strings.Join(wantOrder, ",") {
-				t.Fatalf("[%s] unexpected happy-path action sequence:\n got: %v\nwant: %v", ep, okActions, wantOrder)
+			if strings.Join(okRes.actions, ",") != strings.Join(wantOrder, ",") {
+				t.Fatalf("[%s] unexpected happy-path action sequence:\n got: %v\nwant: %v", ep, okRes.actions, wantOrder)
 			}
-			if !okHeadChanged || !okRemoteChanged {
-				t.Fatalf("[%s] expected happy-path git commit and push to advance local HEAD and origin/main", ep)
+			if !okRes.headChanged || !okRes.remoteChanged || okRes.afterHead != okRes.afterRemote {
+				t.Fatalf("[%s] expected remote tip (%s) to advance and equal release commit (%s)", ep, okRes.afterRemote, okRes.afterHead)
+			}
+			committedFiles := strings.Split(strings.TrimSpace(runGit(okRes.bareOrigin, "diff-tree", "--no-commit-id", "--name-only", "-r", "refs/heads/main")), "\n")
+			wantFiles := []string{
+				"VERSION",
+				"cmd/bedrock-guard/main.go",
+				"deploy/cloudformation/fargate.yaml",
+				"deploy/helm/bedrock-guard/Chart.yaml",
+				"deploy/helm/bedrock-guard/values.yaml",
+				"deploy/terraform/main.tf",
+			}
+			if strings.Join(committedFiles, ",") != strings.Join(wantFiles, ",") {
+				t.Fatalf("[%s] release commit modified unexpected file set:\n got: %v\nwant: %v", ep, committedFiles, wantFiles)
 			}
 		})
 	}
+
+	// 3. Separate --no-git-push case on publish-marketplace-release.sh:
+	//    Even on a non-main branch ('review') with a pre-staged file ('unrelated.txt'), --no-git-push succeeds
+	//    through build, qualification, promotion, and delivered-tag verification without touching Git or altering index/HEAD/origin!
+	t.Run("publish_script_no_git_push", func(t *testing.T) {
+		noGitRes := runEntrypointUnderPlainBash(
+			t, "publish_script", []string{"--no-git-push"}, nil,
+			func(ws, _ string) {
+				runGit(ws, "switch", "-c", "review")
+				if err := os.WriteFile(filepath.Join(ws, "unrelated.txt"), []byte("keep-staged\n"), 0o644); err != nil {
+					t.Fatalf("write unrelated.txt: %v", err)
+				}
+				runGit(ws, "add", "unrelated.txt")
+			},
+		)
+		if noGitRes.runErr != nil {
+			t.Fatalf("publish-marketplace-release.sh --no-git-push failed: %v\nactions=%v\n%s", noGitRes.runErr, noGitRes.actions, noGitRes.out)
+		}
+		wantNoGitOrder := []string{
+			"ACTION:go_run",
+			"ACTION:go_test",
+			"ACTION:docker_buildx_build_staging",
+			"ACTION:govulncheck",
+			"ACTION:promote_imagetools_create",
+			"ACTION:promote_helm_push",
+			"ACTION:govulncheck",
+		}
+		if strings.Join(noGitRes.actions, ",") != strings.Join(wantNoGitOrder, ",") {
+			t.Fatalf("unexpected --no-git-push action sequence:\n got: %v\nwant: %v", noGitRes.actions, wantNoGitOrder)
+		}
+		if noGitRes.headChanged || noGitRes.remoteChanged {
+			t.Fatalf("--no-git-push unexpectedly mutated HEAD or origin/main")
+		}
+		if gotBranch := runGit(noGitRes.ws, "symbolic-ref", "--short", "HEAD"); gotBranch != "review" {
+			t.Fatalf("--no-git-push altered branch: got %q, want 'review'", gotBranch)
+		}
+		if cachedNow := runGit(noGitRes.ws, "diff", "--cached", "--name-only"); cachedNow != "unrelated.txt" {
+			t.Fatalf("--no-git-push altered staged index: got %q, want 'unrelated.txt'", cachedNow)
+		}
+		if remoteUnrel := runGit(noGitRes.bareOrigin, "ls-tree", "-r", "--name-only", "refs/heads/main", "unrelated.txt"); remoteUnrel != "" {
+			t.Fatalf("unrelated.txt leaked to bare remote under --no-git-push: %q", remoteUnrel)
+		}
+	})
 }

@@ -3,16 +3,19 @@ set -euo pipefail
 
 # publish-marketplace-release.sh
 # Fail-fast AWS Marketplace release publication pipeline for an already-prepared release tree:
-#   0. Verifies compiled binary version and full Go race-detector test suite.
+#   0. When publishing with default Git behavior (unless --no-git-push), verifies BEFORE any
+#      build or registry promotion that the checkout is at the repository root on branch 'main',
+#      based on the live 'origin/main' tip, with zero pre-staged index entries and zero unrelated
+#      or untracked files outside the 6 release files (aborting without altering operator work).
+#      Then verifies compiled binary version and full Go race-detector test suite.
 #   1. Authenticates Docker & Helm to Seller private staging ECR and AWS Marketplace ECR.
 #   2. Builds multi-arch candidate into staging with BuildKit --metadata-file and qualifies
 #      both child platform digests + per-platform Trivy/SBOMs + single Helm .tgz (--save-candidate-file).
 #   3. Verifies Marketplace destination tag is confirmed unused (--check-tag-unused), then promotes
 #      the exact tested OCI index by digest (imagetools create) and saved Helm .tgz (helm push).
 #   4. Verifies delivered Marketplace tag & OCI chart layer against saved candidate-attestation.json.
-#   5. Commits and pushes the 6 synchronized release files to origin/main (unless --no-git-push).
-#
-# Any failure at any gate aborts immediately (set -euo pipefail) before running downstream promotion or Git steps.
+#   5. Commits ONLY the 6 expected release files on 'main', pushes refs/heads/main to origin,
+#      and verifies the live remote origin/main tip equals the release commit (unless --no-git-push).
 
 usage() {
   echo "Usage: $0 <seller-alias|ecr-seller-prefix|ecr-repo-uri> <version> [--no-git-push]" >&2
@@ -104,7 +107,67 @@ CHART_OCI_PREFIX="oci://${ECR_PREFIX}/charts"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-# 0. Verify binary version and full race-detector test suite on the prepared tree
+RELEASE_PATHS=(
+  VERSION
+  cmd/bedrock-guard/main.go
+  deploy/cloudformation/fargate.yaml
+  deploy/helm/bedrock-guard/Chart.yaml
+  deploy/helm/bedrock-guard/values.yaml
+  deploy/terraform/main.tf
+)
+
+# 0a. Preflight default Git publication state BEFORE any build or immutable registry promotion
+if [[ "$NO_GIT_PUSH" != "true" ]]; then
+  if [[ -n "$(git rev-parse --show-prefix)" ]]; then
+    echo "FATAL: run release publication from the repository root" >&2
+    exit 1
+  fi
+  CURRENT_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
+  if [[ "${CURRENT_BRANCH}" != "main" ]]; then
+    echo "FATAL: default Git release publication requires branch 'main' (current: '${CURRENT_BRANCH:-detached-HEAD}'); aborting without altering work" >&2
+    exit 1
+  fi
+  LOCAL_HEAD_SHA="$(git rev-parse --verify HEAD)"
+  if ! LS_REMOTE_MAIN="$(git ls-remote --exit-code --heads origin refs/heads/main 2>&1)"; then
+    echo "FATAL: failed to resolve live origin/main before publication: ${LS_REMOTE_MAIN}" >&2
+    exit 1
+  fi
+  REMOTE_MAIN_SHA="$(printf '%s\n' "${LS_REMOTE_MAIN}" | awk 'NR==1 {print $1}')"
+  if [[ -z "${REMOTE_MAIN_SHA}" || "${LOCAL_HEAD_SHA}" != "${REMOTE_MAIN_SHA}" ]]; then
+    echo "FATAL: local HEAD (${LOCAL_HEAD_SHA}) is not based on current origin/main (${REMOTE_MAIN_SHA:-missing}); aborting without altering work" >&2
+    exit 1
+  fi
+  if git show-ref --verify --quiet refs/remotes/origin/main; then
+    TRACKING_MAIN_SHA="$(git rev-parse --verify refs/remotes/origin/main)"
+    if [[ "${LOCAL_HEAD_SHA}" != "${TRACKING_MAIN_SHA}" ]]; then
+      echo "FATAL: local HEAD (${LOCAL_HEAD_SHA}) disagrees with refs/remotes/origin/main (${TRACKING_MAIN_SHA}); aborting without altering work" >&2
+      exit 1
+    fi
+  fi
+  python3 - "${RELEASE_PATHS[@]}" <<'PY'
+import subprocess, sys
+allowed = set(sys.argv[1:])
+raw = subprocess.check_output(["git", "status", "--porcelain=v1", "-z", "-uall"])
+entries = [e for e in raw.decode("utf-8", errors="surrogateescape").split(chr(0)) if e]
+if not entries:
+    raise SystemExit("FATAL: no prepared release file changes found in working tree (run prepare-marketplace-release.sh first)")
+i = 0
+while i < len(entries):
+    rec = entries[i]
+    xy, path = rec[:2], rec[3:]
+    i += 1
+    if xy[0] in ("R", "C") and i < len(entries):
+        i += 1
+    if xy == "??":
+        raise SystemExit(f"FATAL: untracked file '{path}' present in working tree; aborting without altering work")
+    if xy[0] != " ":
+        raise SystemExit(f"FATAL: pre-existing staged/index change '{xy} {path}' detected; aborting without altering index")
+    if path not in allowed or xy[1] != "M":
+        raise SystemExit(f"FATAL: unrelated working tree change '{xy} {path}' outside the 6 release files; aborting")
+PY
+fi
+
+# 0b. Verify binary version and full race-detector test suite on the prepared tree
 test "$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v${VERSION}"
 go test -race -count=1 ./...
 
@@ -171,9 +234,23 @@ helm push "${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \
   --chart-oci-uri "${CHART_OCI_PREFIX}/bedrock-guard" \
   --out-dir "${CANDIDATE_DIR}/verified"
 
-# 5. Commit and push synchronized release pin once artifacts are live and verified in Marketplace ECR
+# 5. Commit ONLY the 6 synchronized release files on main, push refs/heads/main, and verify live remote tip equals release commit
 if [[ "$NO_GIT_PUSH" != "true" ]]; then
-  git add VERSION cmd/bedrock-guard/main.go deploy/cloudformation/fargate.yaml deploy/helm/bedrock-guard/Chart.yaml deploy/helm/bedrock-guard/values.yaml deploy/terraform/main.tf
-  git commit -m "chore(release): pin AWS Marketplace ECR image URI for v${VERSION}"
-  git push origin main
+  if [[ "$(git symbolic-ref --quiet --short HEAD || true)" != "main" ]]; then
+    echo "FATAL: refusing to commit release pin outside branch 'main'" >&2
+    exit 1
+  fi
+  if [[ -n "$(git diff --cached --name-only)" ]]; then
+    echo "FATAL: unexpected pre-staged changes in Git index before release commit" >&2
+    exit 1
+  fi
+  git add -- "${RELEASE_PATHS[@]}"
+  git commit --only -m "chore(release): pin AWS Marketplace ECR image URI for v${VERSION}" -- "${RELEASE_PATHS[@]}"
+  RELEASE_COMMIT_SHA="$(git rev-parse --verify HEAD)"
+  git push origin refs/heads/main:refs/heads/main
+  REMOTE_TIP_SHA="$(git ls-remote --exit-code --heads origin refs/heads/main | awk 'NR==1 {print $1}')"
+  if [[ "${REMOTE_TIP_SHA}" != "${RELEASE_COMMIT_SHA}" ]]; then
+    echo "FATAL: remote origin/main tip (${REMOTE_TIP_SHA:-empty}) does not equal release commit (${RELEASE_COMMIT_SHA})" >&2
+    exit 1
+  fi
 fi
