@@ -125,7 +125,10 @@ if [[ "$NO_GIT_PUSH" == "true" ]]; then
 fi
 python3 ./scripts/release-state-guard.py "${RECORD_ARGS[@]}"
 
-# 0b. Verify binary version and full race-detector test suite on the prepared tree
+# 0b. Pin GOTOOLCHAIN to go.mod toolchain and verify binary version + full race-detector test suite
+GO_MOD_VER="$(awk '$1=="go"{print $2; exit}' go.mod)"
+test -n "${GO_MOD_VER}"
+export GOTOOLCHAIN="go${GO_MOD_VER}"
 test "$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v${VERSION}"
 go test -race -count=1 ./...
 
@@ -153,6 +156,7 @@ else
   docker buildx create --use --name bg-mp-builder
 fi
 docker buildx build --platform linux/amd64,linux/arm64 \
+  --provenance=false --sbom=false \
   --build-arg RELEASE_VERSION="${VERSION}" \
   --metadata-file "${CANDIDATE_DIR}/build-metadata.json" \
   -t "${STAGING_IMAGE_REPO}:${VERSION}-candidate" \
@@ -179,6 +183,18 @@ test "${CANDIDATE_BUILD_DIGEST}" != "null"
   --skip-govulncheck --skip-trivy
 python3 ./scripts/release-state-guard.py verify-pre-promote \
   --snapshot-file "${RELEASE_SNAPSHOT_FILE}"
+
+# Verify staging index contains ONLY linux/amd64 and linux/arm64 image manifests (zero OCI attestations) before Marketplace push
+docker buildx imagetools inspect --raw "${STAGING_IMAGE_REPO}@${CANDIDATE_BUILD_DIGEST}" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+manifests = doc.get('manifests') or []
+plats = sorted(f"{m.get('platform',{}).get('os','')}/{m.get('platform',{}).get('architecture','')}" for m in manifests)
+bad = [m for m in manifests if m.get('artifactType') or 'attestation' in str(m.get('annotations',{})) or m.get('platform',{}).get('os') == 'unknown']
+if bad or plats != ['linux/amd64', 'linux/arm64'] or len(manifests) != 2:
+    raise SystemExit(f'FATAL: staging index must contain only linux/amd64 + linux/arm64 image manifests; got plats={plats} bad={len(bad)}')
+print('    OK: staging index verified attestation-free:', plats)
+'
 
 docker buildx imagetools create \
   -t "${IMAGE_URI}" \

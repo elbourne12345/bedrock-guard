@@ -44,7 +44,7 @@ def check_url_resolves(url: str, timeout: float = 15.0) -> tuple[bool, int, str]
         return False, 0, f"non-HTTP(S) URL scheme in {clean_url!r}"
     req = urllib.request.Request(
         clean_url,
-        headers={"User-Agent": "bedrock-guard-listing-qa/1.0.1"},
+        headers={"User-Agent": "bedrock-guard-listing-qa/1.0.2"},
         method="GET",
     )
     try:
@@ -219,7 +219,7 @@ def build_changesets(entity_id: str, seller_alias: str, version: str, placeholde
                                     "   curl -fsSLO https://raw.githubusercontent.com/elbourne12345/bedrock-guard/main/deploy/cloudformation/fargate.yaml\n"
                                     f"   aws cloudformation deploy --stack-name bedrock-guard --template-file fargate.yaml --capabilities CAPABILITY_IAM --parameter-overrides VpcId=<VPC_ID> PrivateSubnets=<SUBNET_A>,<SUBNET_B> ContainerImageUri={image_uri}\n\n"
                                     "3. Send a real Bedrock request with zero SDK changes:\n"
-                                    "   AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://127.0.0.1:8080 AWS_MAX_ATTEMPTS=1 aws bedrock-runtime converse --region eu-west-2 --model-id amazon.nova-lite-v1:0 --messages '[{\"role\":\"user\",\"content\":[{\"text\":\"ping\"}]}]'"
+                                    "   AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://127.0.0.1:8080 AWS_MAX_ATTEMPTS=1 aws bedrock-runtime converse --region eu-west-2 --model-id amazon.nova-micro-v1:0 --messages '[{\"role\":\"user\",\"content\":[{\"text\":\"ping\"}]}]'"
                                 ),
                                 "DeploymentResources": [
                                     {
@@ -290,7 +290,7 @@ def main() -> int:
     parser.add_argument("--audit-live", action="store_true", help="Inspect live AWS Marketplace Catalog entity via boto3")
     parser.add_argument("--entity-id", default="prod-cf5t4jswonwty", help="AWS Marketplace ContainerProduct EntityId")
     parser.add_argument("--seller-alias", default="beaconmind", help="AWS Marketplace ECR seller alias")
-    parser.add_argument("--target-version", default="1.0.1", help="Target SemVer release for ChangeSet generation")
+    parser.add_argument("--target-version", default="1.0.2", help="Target SemVer release for ChangeSet generation")
     parser.add_argument("--emit-changeset-json", default="", help="Optional path to write generated ChangeSet JSON")
     parser.add_argument("--fail-on-live-findings", action="store_true", help="Exit non-zero if live entity still has findings")
     args = parser.parse_args()

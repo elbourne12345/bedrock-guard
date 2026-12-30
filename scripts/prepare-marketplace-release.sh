@@ -541,7 +541,9 @@ Next fail-fast release publication (run ./scripts/publish-marketplace-release.sh
     --expected-image-uri "${IMAGE_URI}" \\
     --expected-chart-oci-prefix "${CHART_OCI_PREFIX}"
 
-  # 0b. Verify binary version and full race-detector test suite on the prepared tree
+  # 0b. Pin GOTOOLCHAIN to go.mod toolchain and verify binary version + full race-detector test suite
+  GO_MOD_VER="\$(awk '\$1=="go"{print \$2; exit}' go.mod)"
+  export GOTOOLCHAIN="go\${GO_MOD_VER}"
   test "\$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v${VERSION}"
   go test -race -count=1 ./...
 
@@ -569,6 +571,7 @@ Next fail-fast release publication (run ./scripts/publish-marketplace-release.sh
     docker buildx create --use --name bg-mp-builder
   fi
   docker buildx build --platform linux/amd64,linux/arm64 \\
+    --provenance=false --sbom=false \\
     --build-arg RELEASE_VERSION="${VERSION}" \\
     --metadata-file "\${CANDIDATE_DIR}/build-metadata.json" \\
     -t "\${STAGING_IMAGE_REPO}:${VERSION}-candidate" \\

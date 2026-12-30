@@ -600,8 +600,9 @@ PY
 fi
 
 if [[ "$SKIP_GOVULNCHECK" != "true" ]]; then
-  echo "==> Running govulncheck ./..."
-  (cd "$REPO_ROOT" && govulncheck ./...)
+  GO_MOD_VER="$(awk '$1=="go"{print $2; exit}' "$REPO_ROOT/go.mod")"
+  echo "==> Running govulncheck ./... (GOTOOLCHAIN=go${GO_MOD_VER})"
+  (cd "$REPO_ROOT" && GOTOOLCHAIN="go${GO_MOD_VER}" govulncheck ./...)
   echo "    OK: 0 reachable Go vulnerabilities."
 fi
 
@@ -764,8 +765,8 @@ for m in manifests:
     p = m.get("platform", {})
     os_name = p.get("os", "")
     arch = p.get("architecture", "")
-    if os_name == "unknown" or arch == "unknown":
-        continue
+    if os_name == "unknown" or arch == "unknown" or m.get("artifactType") or "attestation" in str(m.get("annotations", {})):
+        raise SystemExit(f"FATAL: manifest list contains disallowed attestation/unknown entry ({os_name}/{arch}); rebuild with --provenance=false --sbom=false")
     digest = m.get("digest", "")
     plat_key = f"{os_name}/{arch}"
     resolved_by_plat[plat_key] = digest
@@ -998,134 +999,3 @@ elif [[ -z "$CHART_TGZ" ]]; then
   helm package "${REPO_ROOT}/deploy/helm/bedrock-guard" -d "$OUT_DIR" >/dev/null
   CHART_TGZ="${OUT_DIR}/bedrock-guard-${EXPECTED_VERSION}.tgz"
   if [[ ! -f "$CHART_TGZ" ]]; then
-    echo "FATAL: expected packaged chart '${CHART_TGZ}' was not produced" >&2
-    exit 1
-  fi
-  verify_chart_target_and_archive "$CHART_TGZ" "$CHART_TGZ" "packaged-candidate"
-  CHART_SHA256="sha256:$(sha256sum "$CHART_TGZ" | awk '{print $1}')"
-  echo "    OK: candidate Helm chart packaged & saved for promotion at ${CHART_TGZ} (${CHART_SHA256})"
-  if [[ -n "$EXPECTED_CHART_SHA256" ]]; then
-    if [[ "$CHART_SHA256" != "$EXPECTED_CHART_SHA256" ]]; then
-      echo "FATAL: packaged Helm chart digest '${CHART_SHA256}' does not match --expected-chart-sha256 '${EXPECTED_CHART_SHA256}' (pass --chart-tgz <saved-candidate.tgz> to reuse a previously packaged archive)" >&2
-      exit 1
-    fi
-    CHART_DIGEST_VERIFIED="true"
-  fi
-fi
-
-python3 - \
-  "$OUT_DIR/release-gate-report.json" \
-  "$EXPECTED_VERSION" \
-  "$GIT_HEAD_SHA" \
-  "$VERIFICATION_MODE" \
-  "$DELIVERED_TAG_VERIFIED" \
-  "$MANIFEST_URI" \
-  "$MANIFEST_DIGEST" \
-  "$EXPECTED_INDEX_DIGEST" \
-  "$INDEX_DIGEST_VERIFIED" \
-  "$CHART_TGZ" \
-  "$CHART_SHA256" \
-  "$CHART_OCI_URI" \
-  "$PULLED_CHART_SHA256" \
-  "$EXPECTED_CHART_SHA256" \
-  "$CHART_DIGEST_VERIFIED" \
-  "$OCI_CHART_LAYER_VERIFIED" \
-  "$PLATFORMS_NDJSON" \
-  "$SCANS_NDJSON" \
-  "$SAVE_CANDIDATE_FILE" \
-  "$FROM_CANDIDATE_FILE" <<'PY'
-import datetime, json, os, sys
-
-(
-    out_path,
-    expected_ver,
-    git_head_sha,
-    verification_mode,
-    delivered_tag_verified_s,
-    manifest_uri,
-    manifest_digest,
-    expected_index_digest,
-    index_verified_s,
-    chart_tgz,
-    chart_sha,
-    chart_oci_uri,
-    pulled_chart_sha,
-    expected_chart_sha,
-    chart_verified_s,
-    oci_chart_verified_s,
-    platforms_ndjson,
-    scans_ndjson,
-    save_candidate_file,
-    from_candidate_file,
-) = sys.argv[1:22]
-
-platforms = []
-with open(platforms_ndjson, "r", encoding="utf-8") as fh:
-    for line in fh:
-        if line.strip():
-            platforms.append(json.loads(line))
-
-scans = []
-with open(scans_ndjson, "r", encoding="utf-8") as fh:
-    for line in fh:
-        if line.strip():
-            scans.append(json.loads(line))
-
-child_digests = {p["platform"]: p["childDigest"] for p in platforms if p.get("childDigest")}
-sbom_by_platform = {s["platform"]: s["sbomSha256"] for s in scans}
-now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
-abs_chart_tgz = os.path.abspath(chart_tgz) if chart_tgz else ""
-
-report = {
-    "timestampUtc": now_utc,
-    "expectedVersion": expected_ver,
-    "gitHeadSha": git_head_sha,
-    "verificationMode": verification_mode,
-    "deliveredTagVerified": delivered_tag_verified_s == "true",
-    "candidateAttestationSource": from_candidate_file,
-    "manifestUri": manifest_uri,
-    "manifestDigest": manifest_digest,
-    "manifestIndexDigest": manifest_digest,
-    "expectedIndexDigest": expected_index_digest,
-    "candidateIndexDigestVerified": index_verified_s == "true",
-    "childPlatformDigests": child_digests,
-    "verifiedPlatforms": platforms,
-    "perPlatformSecurityScans": scans,
-    "sbomSha256ByPlatform": sbom_by_platform,
-    "chartPackage": abs_chart_tgz,
-    "chartSha256": chart_sha,
-    "chartOciUri": chart_oci_uri,
-    "pulledChartSha256": pulled_chart_sha,
-    "expectedChartSha256": expected_chart_sha,
-    "candidateChartDigestVerified": chart_verified_s == "true",
-    "ociChartLayerByteIdentical": oci_chart_verified_s == "true",
-    "status": "PASS",
-}
-with open(out_path, "w", encoding="utf-8") as fh:
-    json.dump(report, fh, indent=2)
-print(f"==> Release gate summary written to {out_path}")
-
-if save_candidate_file:
-    for req_plat in ("linux/amd64", "linux/arm64"):
-        if not child_digests.get(req_plat):
-            raise SystemExit(
-                f"FATAL: --save-candidate-file requires verified child digest for {req_plat}, found {child_digests}"
-            )
-    cand_dir = os.path.dirname(os.path.abspath(save_candidate_file))
-    if cand_dir:
-        os.makedirs(cand_dir, exist_ok=True)
-    attestation = {
-        "timestampUtc": now_utc,
-        "expectedVersion": expected_ver,
-        "gitHeadSha": git_head_sha,
-        "verificationMode": verification_mode,
-        "candidateManifestUri": manifest_uri,
-        "candidateManifestIndexDigest": manifest_digest,
-        "candidateChildPlatformDigests": child_digests,
-        "candidateChartTgz": abs_chart_tgz,
-        "candidateChartSha256": chart_sha,
-    }
-    with open(save_candidate_file, "w", encoding="utf-8") as fh:
-        json.dump(attestation, fh, indent=2)
-    print(f"==> Saved pre-promotion candidate attestation to {save_candidate_file}")
-PY

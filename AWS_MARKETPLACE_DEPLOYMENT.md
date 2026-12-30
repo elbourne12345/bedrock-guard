@@ -256,19 +256,19 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 
 ---
 
-### 3.2 Version Information (`v1.0.1`)
+### 3.2 Version Information (`v1.0.2`)
 
 - **Version title** *(5 / 64 chars max)*:
   ```text
-  1.0.1
+  1.0.2
   ```
 - **Release notes**:
   ```text
-  v1.0.1 AWS Marketplace release of Bedrock Guard:
-  - Multi-Arch Graviton Fix: Native linux/amd64 (EM_X86_64) and linux/arm64 (EM_AARCH64) distroless binaries verified natively on x86_64 and AWS Graviton (ECS Fargate, Amazon EKS, and EC2 Docker).
-  - Long-Stream & Rolling-Upgrade Resilience: CloudFormation InternalALB now configures AlbIdleTimeoutSeconds (default 300s) to prevent silent 60s stream cut-offs, paired with 60s target deregistration, BG_DRAIN_DELAY readiness draining, and BG_SHUTDOWN_TIMEOUT=55s graceful SIGTERM stream completion.
-  - Clean-Buyer VPC Defaults: CloudFormation AllowedCallerCidr now defaults to RFC1918 private VPC ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) when left blank so default AWS VPCs work out-of-the-box without opening public ingress.
-  - Multimodal, Claude Code & Dec 2026 Model Catalog: Base64 image/PDF translation across Anthropic (/v1/messages) and OpenAI (/v1/chat/completions), /v1/messages/count_tokens support, X-Bedrock-Guard-Pricing transparency header, and embedded pricing for Claude Sonnet 4.6 / 5.x, Haiku 4.5 / 5.5, Llama 4, and Titan/Cohere Embeddings.
+  v1.0.2 AWS Marketplace release of Bedrock Guard:
+  - True Multi-Arch Container (linux/amd64 & linux/arm64): Native EM_X86_64 and EM_AARCH64 distroless binaries verified on x86_64 and AWS Graviton (ECS Fargate, Amazon EKS, and EC2 Docker). Replaces v1.0.0 (whose arm64 layer shipped an x86-64 binary) and supersedes tag 1.0.1 (which was unusable due to an OCI attestation manifest push error).
+  - Long-Stream & Rolling-Upgrade Resilience: CloudFormation InternalALB configures AlbIdleTimeoutSeconds (default 300s) to prevent silent 60s stream cut-offs, paired with 60s target deregistration, BG_DRAIN_DELAY readiness draining, and BG_SHUTDOWN_TIMEOUT=55s graceful SIGTERM stream completion.
+  - Clean-Buyer Docs & Defaults: Fixes Helm Service DNS (bedrock-guard-bedrock-guard.bedrock-guard.svc.cluster.local:8080), defaults Helm replicaCount to 1 with in-memory ledger (DynamoDB for >1), documents EC2 IMDSv2 hop-limit / credential passing, CloudFormation private subnets with NAT egress, node ECR pull auth, and direct vs inference-profile model IDs.
+  - Multimodal, Claude Code & Dec 2026 Model Catalog: Base64 image/PDF translation across Anthropic (/v1/messages) and OpenAI (/v1/chat/completions), /v1/messages/count_tokens support, X-Bedrock-Guard-Pricing transparency header, and embedded pricing for Claude, Nova, Llama, and Embeddings models.
   ```
 
 ---
@@ -277,7 +277,7 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 
 - **Delivery method:** `Container image`
 - **Supported services:** `Amazon ECS`, `Amazon EKS`, `Amazon ECS Anywhere`, `Amazon EKS Anywhere / Self-managed Kubernetes`
-- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.1`
+- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2`
 - **Delivery option title** *(56 / 72 chars max)*:
   ```text
   Bedrock Guard Container Image (ECS Fargate, EKS, Docker)
@@ -289,13 +289,16 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 - **Deployment templates** *(optional, up to 4 public HTTPS URLs)*:
   - **Resource title:** `ECS Fargate + DynamoDB CloudFormation Template`
   - **Resource URL:** `https://raw.githubusercontent.com/elbourne12345/bedrock-guard/main/deploy/cloudformation/fargate.yaml`
-- **Usage instructions** *(2,340 / 4,000 chars max)*:
+- **Usage instructions** *(<= 4,000 chars max)*:
   ```text
-  1. Pull the subscribed image from AWS Marketplace ECR:
+  1. Authenticate and pull the subscribed multi-arch image (linux/amd64 & linux/arm64) from AWS Marketplace ECR:
      aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
-     docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.1
+     docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2
 
-  2A. Path A - Standalone Docker (requires IAM credentials with bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream; on EC2 bridge networks ensure IMDSv2 hop-limit >= 2 via aws ec2 modify-instance-metadata-options --instance-id <ID> --http-put-response-hop-limit 2, or add --network host):
+  2A. Path A - Standalone Docker (requires IAM credentials with bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream):
+     - On EC2 with an instance role on default bridge networking, raise IMDSv2 hop limit to 2 so the container can reach IMDS:
+       aws ec2 modify-instance-metadata-options --instance-id <INSTANCE_ID> --http-put-response-hop-limit 2
+     - Alternatively use --network host, pass -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN, or run on ECS Fargate where task IAM roles work automatically.
      docker run -d --name bedrock-guard \
        --read-only --cap-drop=ALL --tmpfs /tmp:rw,noexec,nosuid,size=16m \
        -p 127.0.0.1:8080:8080 \
@@ -303,23 +306,24 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
        -e BG_FAILOVER_TARGETS="eu-west-2,eu:eu-central-1,eu:eu-west-1" \
        -e BG_BUDGET_HOURLY_USD=25.00 \
        -e BG_BUDGET_DAILY_USD=200.00 \
-       709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.1
+       709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2
 
-  2B. Path B - 2-Replica ECS Fargate + Internal ALB + DynamoDB via CloudFormation (pass your VPC ID and two subnets that have outbound HTTPS access to Bedrock and DynamoDB):
+  2B. Path B - 2-Replica ECS Fargate + Internal ALB + DynamoDB via CloudFormation (requires VpcId and two PRIVATE subnets with NAT Gateway egress; AssignPublicIp is DISABLED):
      curl -fsSLO https://raw.githubusercontent.com/elbourne12345/bedrock-guard/main/deploy/cloudformation/fargate.yaml
      aws cloudformation deploy --stack-name bedrock-guard --template-file fargate.yaml \
        --capabilities CAPABILITY_IAM \
-       --parameter-overrides VpcId=<VPC_ID> PrivateSubnets=<SUBNET_1>,<SUBNET_2> \
-         ContainerImageUri=709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.1
+       --parameter-overrides VpcId=<VPC_ID> PrivateSubnets=<PRIVATE_SUBNET_1>,<PRIVATE_SUBNET_2> \
+         ContainerImageUri=709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2
      ENDPOINT=$(aws cloudformation describe-stacks --stack-name bedrock-guard \
        --query "Stacks[0].Outputs[?OutputKey=='BedrockRuntimeEndpointUrl'].OutputValue" --output text)
 
   3. Verify health and run a real Amazon Bedrock call with zero SDK changes (use ENDPOINT=http://127.0.0.1:8080 for Docker or the CloudFormation ENDPOINT inside your VPC):
      curl -fsS "${ENDPOINT:-http://127.0.0.1:8080}/healthz"
      AWS_ENDPOINT_URL_BEDROCK_RUNTIME="${ENDPOINT:-http://127.0.0.1:8080}" AWS_MAX_ATTEMPTS=1 \
-       aws bedrock-runtime converse --region eu-west-2 --model-id amazon.nova-lite-v1:0 \
+       aws bedrock-runtime converse --region eu-west-2 --model-id amazon.nova-micro-v1:0 \
        --messages '[{"role":"user","content":[{"text":"Reply OK"}]}]'
-     # Or set ANTHROPIC_BASE_URL=${ENDPOINT} (Anthropic SDK / Claude Code) or OPENAI_BASE_URL=${ENDPOINT}/v1 (OpenAI SDK).
+     # Note: amazon.nova-micro-v1:0 works directly in eu-west-2; newer models (e.g. Claude Haiku 4.5 or Nova 2 Lite) require an inference profile ID such as eu.anthropic.claude-haiku-4-5-20251001-v1:0 or eu.amazon.nova-2-lite-v1:0.
+     # For Anthropic SDK / Claude Code set ANTHROPIC_BASE_URL=${ENDPOINT}; for OpenAI SDK set OPENAI_BASE_URL=${ENDPOINT}/v1.
   ```
   *(Remember to replace `<SELLER_ALIAS>` with your actual AWS Marketplace seller alias before submitting!)*
 
@@ -329,8 +333,8 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 
 - **Delivery method:** `Helm chart`
 - **Supported services:** `Amazon EKS`, `Amazon EKS Anywhere / Self-managed Kubernetes`
-- **Helm chart URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard:1.0.1`
-- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.1`
+- **Helm chart URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard:1.0.2`
+- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2`
 - **Delivery option title** *(40 / 72 chars max)*:
   ```text
   Bedrock Guard Helm Chart for Amazon EKS
@@ -342,36 +346,33 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 - **Helm release name:** `bedrock-guard`
 - **Helm installation namespace:** `bedrock-guard`
 - **Kubernetes service account name:** `bedrock-guard-bedrock-guard` *(default rendered when `serviceAccount.name` is unset)*
-- **Override parameters:**
-  - `env.BG_PRIMARY_REGION` = `eu-west-2`
-  - `env.BG_BUDGET_HOURLY_USD` = `25.00`
-  - `env.BG_BUDGET_DAILY_USD` = `200.00`
-- **Usage instructions** *(1,960 / 4,000 chars max)*:
+- **Usage instructions** *(<= 4,000 chars max)*:
   ```text
-  1. Authenticate Helm to AWS Marketplace ECR:
+  1. Ensure your cluster worker nodes' IAM role (or instance profile) has ECR pull permissions (AmazonEC2ContainerRegistryReadOnly) in the subscribed AWS account so kubelet can pull the Marketplace image, then authenticate Helm to AWS Marketplace ECR:
      aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
 
   2. Grant bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream to service account bedrock-guard-bedrock-guard in namespace bedrock-guard via EITHER:
      - IRSA: pass --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::<ACCOUNT_ID>:role/<ROLE_NAME>
      - EKS Pod Identity: associate your IAM role with namespace bedrock-guard and service account bedrock-guard-bedrock-guard via aws eks create-pod-identity-association.
 
-  3. Install the chart (single-replica in-memory ledger; for multi-replica HA add --set replicaCount=2 --set env.BG_STATE_BACKEND=dynamodb --set env.BG_DYNAMODB_TABLE=<TABLE_NAME> and table-scoped DynamoDB PutItem/UpdateItem/GetItem/ConditionCheckItem permissions):
+  3. Install the chart (default replicaCount=1 uses the in-memory budget ledger; for replicaCount > 1 add --set env.BG_STATE_BACKEND=dynamodb --set env.BG_DYNAMODB_TABLE=<TABLE_NAME> and table-scoped DynamoDB permissions):
      helm install bedrock-guard \
        oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard \
-       --version 1.0.1 \
+       --version 1.0.2 \
        --namespace bedrock-guard --create-namespace \
        --set replicaCount=1 \
        --set env.BG_PRIMARY_REGION=eu-west-2 \
        --set env.BG_BUDGET_HOURLY_USD=25.00 \
        --set env.BG_BUDGET_DAILY_USD=200.00
 
-  4. Verify from inside the cluster against http://bedrock-guard-bedrock-guard.bedrock-guard.svc.cluster.local:8080:
+  4. Verify from inside the cluster against the rendered Service DNS http://bedrock-guard-bedrock-guard.bedrock-guard.svc.cluster.local:8080:
      kubectl -n bedrock-guard rollout status deploy/bedrock-guard-bedrock-guard
      kubectl -n bedrock-guard run bg-verify --rm -i --restart=Never --image=public.ecr.aws/aws-cli/aws-cli:latest \
        --env="AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://bedrock-guard-bedrock-guard.bedrock-guard.svc.cluster.local:8080" \
        --env="AWS_MAX_ATTEMPTS=1" --env="AWS_EC2_METADATA_DISABLED=false" -- \
-       bedrock-runtime converse --region eu-west-2 --model-id amazon.nova-lite-v1:0 \
+       bedrock-runtime converse --region eu-west-2 --model-id amazon.nova-micro-v1:0 \
        --messages '[{"role":"user","content":[{"text":"Reply OK"}]}]'
+     # Note: amazon.nova-micro-v1:0 works directly in eu-west-2; newer models (e.g. Claude Haiku 4.5 or Nova 2 Lite) require an inference profile ID such as eu.anthropic.claude-haiku-4-5-20251001-v1:0.
   ```
 
 ---
