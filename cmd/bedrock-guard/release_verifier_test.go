@@ -88,8 +88,21 @@ func makeDeterministicChartTgz(t *testing.T, chartDir, dstTgz string, mtime time
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+func symlinkDirectPython3(t *testing.T, shimDir string) {
+	t.Helper()
+	out, err := exec.Command("python3", "-c", "import sys; print(sys.executable)").Output()
+	if err != nil {
+		return
+	}
+	pyBin := strings.TrimSpace(string(out))
+	if pyBin != "" {
+		_ = os.Symlink(pyBin, filepath.Join(shimDir, "python3"))
+	}
+}
+
 func writeVerifierToolShims(t *testing.T, shimDir, amd64Bin, arm64Bin, manifestJSON string) {
 	t.Helper()
+	symlinkDirectPython3(t, shimDir)
 	if err := os.WriteFile(filepath.Join(shimDir, "manifest.json"), []byte(manifestJSON), 0o644); err != nil {
 		t.Fatalf("write manifest.json: %v", err)
 	}
@@ -1086,6 +1099,7 @@ func extractSubshellFromText(t *testing.T, label, text string) string {
 
 func writePublishPipelineToolShims(t *testing.T, shimDir, amd64Bin, arm64Bin, manifestA, digestA, manifestB string) {
 	t.Helper()
+	symlinkDirectPython3(t, shimDir)
 
 	realGit, err := exec.LookPath("git")
 	if err != nil {
@@ -1182,6 +1196,9 @@ if [[ "${1:-}" == "buildx" && "${2:-}" == "build" ]]; then
   fi
   mkdir -p "$(dirname "$META_FILE")"
   printf '{"containerimage.digest":"%%s"}\n' "$DIGEST_A" > "$META_FILE"
+  if [[ "${INJECT_DRIFT_BEFORE_PROMOTE:-0}" == "1" ]]; then
+    printf '\n# operator mid-build edit\n' >> deploy/terraform/main.tf
+  fi
   exit 0
 fi
 
@@ -1322,6 +1339,9 @@ if [[ "${1:-}" == "pull" ]]; then
       VER="${ARGS[$((i+1))]}"
     fi
   done
+  if [[ "${INJECT_LATE_EDIT_ON_HELM_PULL:-0}" == "1" ]]; then
+    printf '1.0.2\n' > VERSION
+  fi
   cp "${MOCK_STATE_DIR}/pushed-chart.tgz" "${DEST}/bedrock-guard-${VER}.tgz"
   exit 0
 fi
@@ -1384,6 +1404,11 @@ case "${1:-}" in
     echo "ACTION:git_${1}" >> "${MOCK_ACTION_LOG}"
     ;;
 esac
+if [[ "${1:-}" == "add" && "${INJECT_RACE_AFTER_GIT_ADD:-0}" == "1" ]]; then
+  "$REAL_GIT" "$@"
+  printf '1.0.2\n' > VERSION
+  exit 0
+fi
 exec "$REAL_GIT" "$@"
 `, realGit)
 	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(gitShim), 0o755); err != nil {
@@ -1549,7 +1574,11 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			}
 			cmd = exec.Command("bash", scratch)
 		case "publish_script":
-			pubArgs := append([]string{filepath.Join(ws, "scripts", "publish-marketplace-release.sh"), "beaconmind", "1.0.1"}, extraPublishArgs...)
+			pubTarget := "beaconmind"
+			if ov, ok := faultEnv["PUBLISH_TARGET_OVERRIDE"]; ok && ov != "" {
+				pubTarget = ov
+			}
+			pubArgs := append([]string{filepath.Join(ws, "scripts", "publish-marketplace-release.sh"), pubTarget, "1.0.1"}, extraPublishArgs...)
 			cmd = exec.Command("bash", pubArgs...)
 		default:
 			t.Fatalf("unknown entrypointKind %q", entrypointKind)
@@ -1812,7 +1841,111 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				t.Fatalf("[%s] git commit/push mutated repo after failed final delivery verification (headChanged=%v remoteChanged=%v)", ep, finRes.headChanged, finRes.remoteChanged)
 			}
 
-			// D. Happy path: all gates pass -> promotions AND path-scoped git commit + git push run, and remote tip equals release commit!
+			// D1. Destination coordinates differ from deployment files (e.g. files prepared for otheralias or different registry host):
+			//     Must abort BEFORE staging (0 actions) across all 3 entrypoints!
+			for _, badPrepTarget := range []string{
+				"otheralias",
+				"999988887777.dkr.ecr.us-east-1.amazonaws.com/beaconmind",
+			} {
+				destMismatchRes := runEntrypointUnderPlainBash(
+					t, ep, nil, nil,
+					func(ws, _ string) {
+						if prepOut, err := runPrepareScript(t, ws, badPrepTarget, "1.0.1"); err != nil {
+							t.Fatalf("prepare %s 1.0.1: %v\n%s", badPrepTarget, err, prepOut)
+						}
+					},
+				)
+				if destMismatchRes.runErr == nil || !strings.Contains(destMismatchRes.out, "does not match destination image URI") {
+					t.Fatalf("[%s/%s] expected destination image URI mismatch to fail before staging, got err=%v:\n%s", ep, badPrepTarget, destMismatchRes.runErr, destMismatchRes.out)
+				}
+				if len(destMismatchRes.actions) != 0 {
+					t.Fatalf("[%s/%s] expected ZERO actions on destination image URI mismatch, got %v", ep, badPrepTarget, destMismatchRes.actions)
+				}
+				if destMismatchRes.headChanged || destMismatchRes.remoteChanged {
+					t.Fatalf("[%s/%s] destination image URI mismatch mutated HEAD or origin/main", ep, badPrepTarget)
+				}
+			}
+
+			// D2. Drift AFTER pre-test snapshot & BEFORE promotion (during build):
+			//     Must abort BEFORE promotion (0 imagetools create / helm push / Git actions) and preserve operator's edit!
+			prePromDriftRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_DRIFT_BEFORE_PROMOTE": "1"},
+				nil,
+			)
+			if prePromDriftRes.runErr == nil || !strings.Contains(prePromDriftRes.out, "drifted from recorded pre-test snapshot before promotion") {
+				t.Fatalf("[%s] expected pre-promotion file drift to abort, got err=%v:\n%s", ep, prePromDriftRes.runErr, prePromDriftRes.out)
+			}
+			for _, forbidden := range []string{
+				"ACTION:promote_imagetools_create",
+				"ACTION:promote_helm_push",
+				"ACTION:git_add",
+				"ACTION:git_commit",
+				"ACTION:git_push",
+			} {
+				if containsAction(prePromDriftRes.actions, forbidden) {
+					t.Fatalf("[%s] downstream action %s ran after pre-promotion file drift! actions=%v\n%s", ep, forbidden, prePromDriftRes.actions, prePromDriftRes.out)
+				}
+			}
+			tfBytes, err := os.ReadFile(filepath.Join(prePromDriftRes.ws, "deploy", "terraform", "main.tf"))
+			if err != nil || !strings.Contains(string(tfBytes), "# operator mid-build edit") {
+				t.Fatalf("[%s] operator mid-build edit was not preserved in main.tf (err=%v)", ep, err)
+			}
+
+			// D3. Exact peer-review reproduction #2: late edit writes 1.0.2 to VERSION during Stage 4 `helm pull` right before copying 1.0.1 chart.
+			//     Must abort BEFORE committing, preserve 1.0.2 in VERSION on disk, leave index empty, and keep remote main:VERSION at 1.0.0!
+			lateEditRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_LATE_EDIT_ON_HELM_PULL": "1"},
+				nil,
+			)
+			if lateEditRes.runErr == nil || !strings.Contains(lateEditRes.out, "drifted from recorded pre-test snapshot before git-commit") {
+				t.Fatalf("[%s] expected late edit to VERSION during helm pull to stop Git publication, got err=%v:\n%s", ep, lateEditRes.runErr, lateEditRes.out)
+			}
+			for _, forbidden := range []string{"ACTION:git_add", "ACTION:git_commit", "ACTION:git_push"} {
+				if containsAction(lateEditRes.actions, forbidden) {
+					t.Fatalf("[%s] Git action %s ran after late edit to VERSION! actions=%v\n%s", ep, forbidden, lateEditRes.actions, lateEditRes.out)
+				}
+			}
+			if lateEditRes.headChanged || lateEditRes.remoteChanged {
+				t.Fatalf("[%s] late edit to VERSION mutated HEAD or origin/main", ep)
+			}
+			if diskVer := readExpectedReleaseVersion(t, lateEditRes.ws); diskVer != "1.0.2" {
+				t.Fatalf("[%s] operator's late edit to VERSION was not preserved: got %q, want '1.0.2'", ep, diskVer)
+			}
+			if cachedAfterLate := runGit(lateEditRes.ws, "diff", "--cached", "--name-only"); cachedAfterLate != "" {
+				t.Fatalf("[%s] Git index was left dirty after late edit abort: %q", ep, cachedAfterLate)
+			}
+			if remoteVer := runGit(lateEditRes.bareOrigin, "show", "refs/heads/main:VERSION"); remoteVer != "1.0.0" {
+				t.Fatalf("[%s] bare origin refs/heads/main:VERSION = %q, want '1.0.0'", ep, remoteVer)
+			}
+
+			// D4. Post-`git add` race: VERSION edited to 1.0.2 immediately after `git add` stages 1.0.1.
+			//     Must unstage cleanly (restoring empty index), preserve 1.0.2 in VERSION on disk, and never run `git commit` or `git push`!
+			raceAddRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_RACE_AFTER_GIT_ADD": "1"},
+				nil,
+			)
+			if raceAddRes.runErr == nil || !strings.Contains(raceAddRes.out, "staged or working-tree snapshot for 'VERSION' drifted") {
+				t.Fatalf("[%s] expected post-git-add race to abort before commit, got err=%v:\n%s", ep, raceAddRes.runErr, raceAddRes.out)
+			}
+			for _, forbidden := range []string{"ACTION:git_commit", "ACTION:git_push"} {
+				if containsAction(raceAddRes.actions, forbidden) {
+					t.Fatalf("[%s] %s ran despite post-git-add snapshot drift! actions=%v", ep, forbidden, raceAddRes.actions)
+				}
+			}
+			if raceAddRes.headChanged || raceAddRes.remoteChanged {
+				t.Fatalf("[%s] post-git-add race mutated HEAD or origin/main", ep)
+			}
+			if diskVer := readExpectedReleaseVersion(t, raceAddRes.ws); diskVer != "1.0.2" {
+				t.Fatalf("[%s] operator's post-git-add edit to VERSION was not preserved: got %q, want '1.0.2'", ep, diskVer)
+			}
+			if cachedAfterRace := runGit(raceAddRes.ws, "diff", "--cached", "--name-only"); cachedAfterRace != "" {
+				t.Fatalf("[%s] Git index was not unstaged cleanly after post-git-add drift: %q", ep, cachedAfterRace)
+			}
+
+			// E. Happy path: all gates pass -> promotions AND path-scoped git commit + git push run, and remote tip equals release commit!
 			okRes := runEntrypointUnderPlainBash(t, ep, nil, nil, nil)
 			if okRes.runErr != nil {
 				t.Fatalf("[%s] happy-path release pipeline failed: %v\nactions=%v\n%s", ep, okRes.runErr, okRes.actions, okRes.out)
@@ -1850,7 +1983,78 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 		})
 	}
 
-	// 3. Separate --no-git-push case on publish-marketplace-release.sh:
+	// 3. Publisher target coordinate checks:
+	//    - Exact peer-review reproduction #1: prepare beaconmind 1.0.1, then pass otheralias 1.0.1 (or mismatched registry host) -> must fail before staging!
+	//    - Equivalent alias, seller-prefix, and full-URI forms for beaconmind -> must all succeed!
+	t.Run("publish_script_destination_coordinate_mismatch_and_equivalent_forms", func(t *testing.T) {
+		mismatchedTargets := []struct {
+			target    string
+			extraArgs []string
+		}{
+			{"otheralias", nil},
+			{"otheralias", []string{"--no-git-push"}},
+			{"709825985650.dkr.ecr.us-east-1.amazonaws.com/otheralias", nil},
+			{"709825985650.dkr.ecr.us-east-1.amazonaws.com/otheralias/bedrock-guard", nil},
+			{"999988887777.dkr.ecr.us-east-1.amazonaws.com/beaconmind", nil},
+			{"999988887777.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard", nil},
+		}
+		for _, tc := range mismatchedTargets {
+			res := runEntrypointUnderPlainBash(
+				t, "publish_script", tc.extraArgs,
+				map[string]string{"PUBLISH_TARGET_OVERRIDE": tc.target},
+				nil,
+			)
+			if res.runErr == nil || !strings.Contains(res.out, "does not match destination image URI") {
+				t.Fatalf("target %q (%v): expected pre-staging destination image URI failure, got err=%v:\n%s", tc.target, tc.extraArgs, res.runErr, res.out)
+			}
+			if len(res.actions) != 0 {
+				t.Fatalf("target %q (%v): expected ZERO build/promotion/Git actions, got %v", tc.target, tc.extraArgs, res.actions)
+			}
+			if res.headChanged || res.remoteChanged {
+				t.Fatalf("target %q (%v): mutated HEAD or origin/main", tc.target, tc.extraArgs)
+			}
+		}
+
+		// Direct verifier check: verify-release-artifacts.sh itself also rejects mismatched seller or registry host on delivered tags!
+		for _, badManifestURI := range []string{
+			"709825985650.dkr.ecr.us-east-1.amazonaws.com/otheralias/bedrock-guard:1.0.1",
+			"999988887777.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.1",
+		} {
+			vOut, vErr := runVerifyReleaseScript(
+				t, alignWS, shimDir, nil,
+				"--verify-delivered-tag",
+				"--manifest-uri", badManifestURI,
+				"--expected-version", "1.0.1",
+				"--skip-govulncheck",
+				"--skip-trivy",
+				"--out-dir", t.TempDir(),
+			)
+			if vErr == nil || !strings.Contains(vOut, "disagrees with destination image URI") {
+				t.Fatalf("expected verify-release-artifacts.sh to reject mismatched destination URI %q, got err=%v:\n%s", badManifestURI, vErr, vOut)
+			}
+		}
+
+		// Equivalent alias, seller-prefix, and full repository URI forms MUST all normalize identically and succeed!
+		for _, equivTarget := range []string{
+			"beaconmind",
+			"709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind",
+			"709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard",
+		} {
+			okRes := runEntrypointUnderPlainBash(
+				t, "publish_script", nil,
+				map[string]string{"PUBLISH_TARGET_OVERRIDE": equivTarget},
+				nil,
+			)
+			if okRes.runErr != nil {
+				t.Fatalf("equivalent target %q unexpectedly failed: %v\n%s", equivTarget, okRes.runErr, okRes.out)
+			}
+			if !okRes.headChanged || !okRes.remoteChanged || okRes.afterHead != okRes.afterRemote {
+				t.Fatalf("equivalent target %q did not push verified release commit to origin/main", equivTarget)
+			}
+		}
+	})
+
+	// 4. Separate --no-git-push case on publish-marketplace-release.sh:
 	//    Even on a non-main branch ('review') with a pre-staged file ('unrelated.txt'), --no-git-push succeeds
 	//    through build, qualification, promotion, and delivered-tag verification without touching Git or altering index/HEAD/origin!
 	t.Run("publish_script_no_git_push", func(t *testing.T) {

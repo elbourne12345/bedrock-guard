@@ -26,6 +26,7 @@ AMD64_IMAGE=""
 ARM64_IMAGE=""
 CHECK_TAG_UNUSED=""
 EXPECTED_VERSION=""
+EXPECTED_IMAGE_URI=""
 EXPECTED_INDEX_DIGEST=""
 EXPECTED_CHILD_DIGESTS_JSON=""
 CANDIDATE_SOURCE_URI=""
@@ -49,6 +50,7 @@ Usage: $0 [options]
   --amd64-image <ref>             Local or remote linux/amd64 image reference
   --arm64-image <ref>             Local or remote linux/arm64 image reference
   --expected-version <ver>        Expected SemVer tag across binary, manifests, and Helm chart (defaults to ./VERSION)
+  --expected-image-uri <uri>      Expected full destination image URI (<host>/<seller>/bedrock-guard:<ver>) across CloudFormation, Terraform, and rendered Helm
   --expected-index-digest <dig>   Expected sha256:<hex> digest of the multi-arch manifest index (from pre-promotion candidate build)
   --save-candidate-file <path>    Save verified pre-promotion candidate attestation JSON (index digest, child digests, chart .tgz & SHA-256)
   --from-candidate-file <path>    Load expected version, index digest, child digests, and chart SHA-256 from a saved candidate attestation JSON (implies --verify-delivered-tag)
@@ -76,6 +78,8 @@ while [[ $# -gt 0 ]]; do
       ARM64_IMAGE="$2"; shift 2 ;;
     --expected-version)
       EXPECTED_VERSION="$2"; shift 2 ;;
+    --expected-image-uri)
+      EXPECTED_IMAGE_URI="$2"; shift 2 ;;
     --expected-index-digest)
       EXPECTED_INDEX_DIGEST="$2"; shift 2 ;;
     --save-candidate-file)
@@ -334,6 +338,32 @@ PY
   IFS='|' read -r VERIFICATION_MODE MANIFEST_REPO_BASE PINNED_URI_DIGEST <<< "$PARSED_MANIFEST_REF"
 fi
 
+if [[ -z "$EXPECTED_IMAGE_URI" && "$VERIFICATION_MODE" == "delivered_tag" && "$HELM_PLAIN_HTTP" != "true" ]]; then
+  EXPECTED_IMAGE_URI="$MANIFEST_URI"
+fi
+
+if [[ -n "$EXPECTED_IMAGE_URI" ]]; then
+  if [[ "$EXPECTED_IMAGE_URI" != *"/bedrock-guard:${EXPECTED_VERSION}" ]]; then
+    echo "FATAL: --expected-image-uri '${EXPECTED_IMAGE_URI}' must end with '/bedrock-guard:${EXPECTED_VERSION}'" >&2
+    exit 1
+  fi
+  if [[ "$VERIFICATION_MODE" == "delivered_tag" && "$MANIFEST_URI" != "$EXPECTED_IMAGE_URI" ]]; then
+    echo "FATAL: --manifest-uri '${MANIFEST_URI}' disagrees with --expected-image-uri '${EXPECTED_IMAGE_URI}'" >&2
+    exit 1
+  fi
+  if [[ -n "$CHECK_TAG_UNUSED" && "$CHECK_TAG_UNUSED" != "$EXPECTED_IMAGE_URI" ]]; then
+    echo "FATAL: --check-tag-unused '${CHECK_TAG_UNUSED}' disagrees with --expected-image-uri '${EXPECTED_IMAGE_URI}'" >&2
+    exit 1
+  fi
+  if [[ -n "$CHART_OCI_URI" ]]; then
+    WANT_CHART_OCI_URI="oci://${EXPECTED_IMAGE_URI%/bedrock-guard:${EXPECTED_VERSION}}/charts/bedrock-guard"
+    if [[ "$CHART_OCI_URI" != "$WANT_CHART_OCI_URI" ]]; then
+      echo "FATAL: --chart-oci-uri '${CHART_OCI_URI}' disagrees with expected destination chart URI '${WANT_CHART_OCI_URI}'" >&2
+      exit 1
+    fi
+  fi
+fi
+
 GIT_HEAD_SHA=""
 if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   GIT_HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
@@ -355,13 +385,14 @@ elif [[ "$REQUIRE_CLEAN_GIT_COMMIT" == "true" ]]; then
 fi
 
 # 1. Verify checked-out release files (VERSION, main.go, Chart.yaml, values.yaml, CloudFormation, Terraform)
-#    all agree with EXPECTED_VERSION before running any registry or packaging step.
+#    all agree with EXPECTED_VERSION and full normalized destination image URI before running any registry or packaging step.
 echo "==> Verifying checked-out release tree agrees with expected version ${EXPECTED_VERSION}..."
-python3 - "$REPO_ROOT" "$EXPECTED_VERSION" <<'PY'
+python3 - "$REPO_ROOT" "$EXPECTED_VERSION" "$EXPECTED_IMAGE_URI" <<'PY'
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
 want = sys.argv[2]
+want_uri = sys.argv[3].strip()
 
 ver_file = (root / "VERSION").read_text(encoding="utf-8").strip()
 if ver_file != want:
@@ -386,11 +417,33 @@ if len(c_ver) != 1 or len(c_app) != 1 or c_ver[0] != want or c_app[0] != want:
     )
 
 vals = (root / "deploy/helm/bedrock-guard/values.yaml").read_text(encoding="utf-8")
-v_tag = re.findall(r'(?m)^image:\s*\n(?:[ \t]+[^\n]+\n)*?[ \t]+tag:\s+"([^"]+)"\s*(?:#.*)?$', vals)
+in_image = False
+v_repo = []
+v_tag = []
+for line in vals.splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    if not line.startswith((" ", "\t")):
+        in_image = re.match(r"^image:\s*(?:#.*)?$", line) is not None
+        continue
+    if in_image:
+        mr = re.match(r'^[ \t]+repository:[ \t]+"?([^"\s#]+)"?[ \t]*(?:#.*)?$', line)
+        if mr:
+            v_repo.append(mr.group(1))
+        mt = re.match(r'^[ \t]+tag:[ \t]+"([^"]+)"[ \t]*(?:#.*)?$', line)
+        if mt:
+            v_tag.append(mt.group(1))
+
 if len(v_tag) != 1 or v_tag[0] != want:
     raise SystemExit(
         f"FATAL: deploy/helm/bedrock-guard/values.yaml image.tag ({v_tag}) disagrees with expected '{want}'"
     )
+if len(v_repo) != 1:
+    raise SystemExit(
+        f"FATAL: deploy/helm/bedrock-guard/values.yaml image.repository ({v_repo}) missing or ambiguous"
+    )
+helm_uri = f"{v_repo[0]}:{v_tag[0]}"
 
 cfn = (root / "deploy/cloudformation/fargate.yaml").read_text(encoding="utf-8")
 m_cfn = re.findall(r'ContainerImageUri:\n[ \t]+Type:[ \t]+String\n[ \t]+Default:[ \t]+"([^"]+)"', cfn)
@@ -405,6 +458,25 @@ if len(m_tf) != 1 or not m_tf[0].endswith(f":{want}"):
     raise SystemExit(
         f"FATAL: deploy/terraform/main.tf marketplace_ecr_image_uri default ({m_tf}) does not end with ':{want}'"
     )
+
+if m_cfn[0] != helm_uri or m_tf[0] != helm_uri:
+    raise SystemExit(
+        f"FATAL: deployment manifest image URIs disagree across templates (cfn='{m_cfn[0]}', tf='{m_tf[0]}', helm='{helm_uri}')"
+    )
+
+if want_uri:
+    if m_cfn[0] != want_uri:
+        raise SystemExit(
+            f"FATAL: deploy/cloudformation/fargate.yaml ContainerImageUri default '{m_cfn[0]}' disagrees with destination image URI '{want_uri}'"
+        )
+    if m_tf[0] != want_uri:
+        raise SystemExit(
+            f"FATAL: deploy/terraform/main.tf marketplace_ecr_image_uri default '{m_tf[0]}' disagrees with destination image URI '{want_uri}'"
+        )
+    if helm_uri != want_uri:
+        raise SystemExit(
+            f"FATAL: deploy/helm/bedrock-guard/values.yaml image '{helm_uri}' disagrees with destination image URI '{want_uri}'"
+        )
 PY
 echo "    OK: VERSION, main.go, Chart.yaml, values.yaml, fargate.yaml, and main.tf all match ${EXPECTED_VERSION}."
 
@@ -766,11 +838,12 @@ verify_chart_target_and_archive() {
     --set env.BG_STATE_BACKEND=dynamodb \
     --set env.BG_DYNAMODB_TABLE=bedrock-guard-ledger)"
 
-  python3 - "$REPO_ROOT/deploy/helm/bedrock-guard" "$archive_path" "$EXPECTED_VERSION" "$rendered_single" "$rendered_multi" "$label" <<'PY'
+  python3 - "$REPO_ROOT/deploy/helm/bedrock-guard" "$archive_path" "$EXPECTED_VERSION" "$EXPECTED_IMAGE_URI" "$rendered_single" "$rendered_multi" "$label" <<'PY'
 import pathlib, re, sys, tarfile
 
 chart_dir = pathlib.Path(sys.argv[1])
-archive_path, want, rendered_single, rendered_multi, label = sys.argv[2:7]
+archive_path, want, want_uri, rendered_single, rendered_multi, label = sys.argv[2:8]
+want_uri = want_uri.strip()
 
 archive_files = {}
 with tarfile.open(archive_path, "r:gz") as tf:
@@ -813,10 +886,32 @@ if c_name != ["bedrock-guard"] or c_ver != [want] or c_app != [want]:
         f"FATAL: {label} archive Chart.yaml name/version/appVersion ({c_name}/{c_ver}/{c_app}) disagrees with expected 'bedrock-guard'/'{want}'"
     )
 
-v_tag = re.findall(r'(?m)^image:\s*\n(?:[ \t]+[^\n]+\n)*?[ \t]+tag:\s+"([^"]+)"\s*(?:#.*)?$', vals_txt)
-if v_tag != [want]:
+in_image = False
+v_repo = []
+v_tag = []
+for line in vals_txt.splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    if not line.startswith((" ", "\t")):
+        in_image = re.match(r"^image:\s*(?:#.*)?$", line) is not None
+        continue
+    if in_image:
+        mr = re.match(r'^[ \t]+repository:[ \t]+"?([^"\s#]+)"?[ \t]*(?:#.*)?$', line)
+        if mr:
+            v_repo.append(mr.group(1))
+        mt = re.match(r'^[ \t]+tag:[ \t]+"([^"]+)"[ \t]*(?:#.*)?$', line)
+        if mt:
+            v_tag.append(mt.group(1))
+
+if len(v_repo) != 1 or v_tag != [want]:
     raise SystemExit(
-        f"FATAL: {label} archive values.yaml image.tag ({v_tag}) disagrees with expected '{want}'"
+        f"FATAL: {label} archive values.yaml image ({v_repo}:{v_tag}) disagrees with expected tag '{want}'"
+    )
+archive_image_uri = f"{v_repo[0]}:{v_tag[0]}"
+if want_uri and archive_image_uri != want_uri:
+    raise SystemExit(
+        f"FATAL: {label} archive values.yaml image '{archive_image_uri}' disagrees with destination image URI '{want_uri}'"
     )
 
 for mode_name, rendered in (("single-replica", rendered_single), ("multi-replica", rendered_multi)):
@@ -824,9 +919,13 @@ for mode_name, rendered in (("single-replica", rendered_single), ("multi-replica
     if not imgs:
         raise SystemExit(f"FATAL: {label} {mode_name} helm template produced zero container image lines")
     for img in imgs:
-        if not img.endswith(f":{want}"):
+        if img != archive_image_uri:
             raise SystemExit(
-                f"FATAL: {label} {mode_name} rendered container image '{img}' does not match expected tag ':{want}'"
+                f"FATAL: {label} {mode_name} rendered container image '{img}' does not match chart image '{archive_image_uri}'"
+            )
+        if want_uri and img != want_uri:
+            raise SystemExit(
+                f"FATAL: {label} {mode_name} rendered container image '{img}' does not match destination image URI '{want_uri}'"
             )
 PY
 }

@@ -3,19 +3,21 @@ set -euo pipefail
 
 # publish-marketplace-release.sh
 # Fail-fast AWS Marketplace release publication pipeline for an already-prepared release tree:
-#   0. When publishing with default Git behavior (unless --no-git-push), verifies BEFORE any
-#      build or registry promotion that the checkout is at the repository root on branch 'main',
-#      based on the live 'origin/main' tip, with zero pre-staged index entries and zero unrelated
-#      or untracked files outside the 6 release files (aborting without altering operator work).
+#   0. Compares the full normalized destination image URI (<host>/<seller>/bedrock-guard:<version>)
+#      and chart OCI prefix against VERSION, main.go, CloudFormation, Terraform, Helm Chart.yaml,
+#      Helm values.yaml, and rendered single-/multi-replica `helm template` output BEFORE staging,
+#      and records base Git HEAD + SHA-256 hashes of all 6 release files (scripts/release-state-guard.py).
 #      Then verifies compiled binary version and full Go race-detector test suite.
 #   1. Authenticates Docker & Helm to Seller private staging ECR and AWS Marketplace ECR.
 #   2. Builds multi-arch candidate into staging with BuildKit --metadata-file and qualifies
 #      both child platform digests + per-platform Trivy/SBOMs + single Helm .tgz (--save-candidate-file).
-#   3. Verifies Marketplace destination tag is confirmed unused (--check-tag-unused), then promotes
-#      the exact tested OCI index by digest (imagetools create) and saved Helm .tgz (helm push).
+#   3. Verifies Marketplace destination tag is confirmed unused (--check-tag-unused), rechecks
+#      prepared file hashes + base HEAD (verify-pre-promote), then promotes the exact tested OCI
+#      index by digest (imagetools create) and saved Helm .tgz (helm push).
 #   4. Verifies delivered Marketplace tag & OCI chart layer against saved candidate-attestation.json.
-#   5. Commits ONLY the 6 expected release files on 'main', pushes refs/heads/main to origin,
-#      and verifies the live remote origin/main tip equals the release commit (unless --no-git-push).
+#   5. Verifies the exact staged Git index snapshot against the recorded pre-test SHA-256 hashes
+#      (preserving operator edits and stopping Git publication on drift), commits only the 6
+#      release paths on 'main', pushes refs/heads/main, and verifies remote tip == release commit.
 
 usage() {
   echo "Usage: $0 <seller-alias|ecr-seller-prefix|ecr-repo-uri> <version> [--no-git-push]" >&2
@@ -107,65 +109,21 @@ CHART_OCI_PREFIX="oci://${ECR_PREFIX}/charts"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-RELEASE_PATHS=(
-  VERSION
-  cmd/bedrock-guard/main.go
-  deploy/cloudformation/fargate.yaml
-  deploy/helm/bedrock-guard/Chart.yaml
-  deploy/helm/bedrock-guard/values.yaml
-  deploy/terraform/main.tf
-)
+CANDIDATE_DIR="${BG_CANDIDATE_DIR:-/tmp/bedrock-guard-candidate-${VERSION}}"
+RELEASE_SNAPSHOT_FILE="${CANDIDATE_DIR}/prepared-release-snapshot.json"
 
-# 0a. Preflight default Git publication state BEFORE any build or immutable registry promotion
-if [[ "$NO_GIT_PUSH" != "true" ]]; then
-  if [[ -n "$(git rev-parse --show-prefix)" ]]; then
-    echo "FATAL: run release publication from the repository root" >&2
-    exit 1
-  fi
-  CURRENT_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
-  if [[ "${CURRENT_BRANCH}" != "main" ]]; then
-    echo "FATAL: default Git release publication requires branch 'main' (current: '${CURRENT_BRANCH:-detached-HEAD}'); aborting without altering work" >&2
-    exit 1
-  fi
-  LOCAL_HEAD_SHA="$(git rev-parse --verify HEAD)"
-  if ! LS_REMOTE_MAIN="$(git ls-remote --exit-code --heads origin refs/heads/main 2>&1)"; then
-    echo "FATAL: failed to resolve live origin/main before publication: ${LS_REMOTE_MAIN}" >&2
-    exit 1
-  fi
-  REMOTE_MAIN_SHA="$(printf '%s\n' "${LS_REMOTE_MAIN}" | awk 'NR==1 {print $1}')"
-  if [[ -z "${REMOTE_MAIN_SHA}" || "${LOCAL_HEAD_SHA}" != "${REMOTE_MAIN_SHA}" ]]; then
-    echo "FATAL: local HEAD (${LOCAL_HEAD_SHA}) is not based on current origin/main (${REMOTE_MAIN_SHA:-missing}); aborting without altering work" >&2
-    exit 1
-  fi
-  if git show-ref --verify --quiet refs/remotes/origin/main; then
-    TRACKING_MAIN_SHA="$(git rev-parse --verify refs/remotes/origin/main)"
-    if [[ "${LOCAL_HEAD_SHA}" != "${TRACKING_MAIN_SHA}" ]]; then
-      echo "FATAL: local HEAD (${LOCAL_HEAD_SHA}) disagrees with refs/remotes/origin/main (${TRACKING_MAIN_SHA}); aborting without altering work" >&2
-      exit 1
-    fi
-  fi
-  python3 - "${RELEASE_PATHS[@]}" <<'PY'
-import subprocess, sys
-allowed = set(sys.argv[1:])
-raw = subprocess.check_output(["git", "status", "--porcelain=v1", "-z", "-uall"])
-entries = [e for e in raw.decode("utf-8", errors="surrogateescape").split(chr(0)) if e]
-if not entries:
-    raise SystemExit("FATAL: no prepared release file changes found in working tree (run prepare-marketplace-release.sh first)")
-i = 0
-while i < len(entries):
-    rec = entries[i]
-    xy, path = rec[:2], rec[3:]
-    i += 1
-    if xy[0] in ("R", "C") and i < len(entries):
-        i += 1
-    if xy == "??":
-        raise SystemExit(f"FATAL: untracked file '{path}' present in working tree; aborting without altering work")
-    if xy[0] != " ":
-        raise SystemExit(f"FATAL: pre-existing staged/index change '{xy} {path}' detected; aborting without altering index")
-    if path not in allowed or xy[1] != "M":
-        raise SystemExit(f"FATAL: unrelated working tree change '{xy} {path}' outside the 6 release files; aborting")
-PY
+# 0a. Verify full destination image URI across all manifests + rendered Helm & record pre-test file hashes + base Git HEAD
+RECORD_ARGS=(
+  record
+  --snapshot-file "${RELEASE_SNAPSHOT_FILE}"
+  --expected-version "${VERSION}"
+  --expected-image-uri "${IMAGE_URI}"
+  --expected-chart-oci-prefix "${CHART_OCI_PREFIX}"
+)
+if [[ "$NO_GIT_PUSH" == "true" ]]; then
+  RECORD_ARGS+=(--no-git-push)
 fi
+python3 ./scripts/release-state-guard.py "${RECORD_ARGS[@]}"
 
 # 0b. Verify binary version and full race-detector test suite on the prepared tree
 test "$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v${VERSION}"
@@ -188,7 +146,6 @@ aws ecr get-login-password --region us-east-1 | \
 
 # 2. Build multi-arch candidate into Seller staging ECR, capture index digest from BuildKit --metadata-file,
 #    verify both child platform digests + per-platform Trivy/SBOMs, package Helm chart once, and save candidate-attestation.json
-CANDIDATE_DIR="${BG_CANDIDATE_DIR:-/tmp/bedrock-guard-candidate-${VERSION}}"
 mkdir -p "${CANDIDATE_DIR}"
 if docker buildx inspect bg-mp-builder >/dev/null 2>&1; then
   docker buildx use bg-mp-builder
@@ -207,17 +164,21 @@ test "${CANDIDATE_BUILD_DIGEST}" != "null"
 ./scripts/verify-release-artifacts.sh \
   --manifest-uri "${STAGING_IMAGE_REPO}@${CANDIDATE_BUILD_DIGEST}" \
   --expected-version "${VERSION}" \
+  --expected-image-uri "${IMAGE_URI}" \
   --expected-index-digest "${CANDIDATE_BUILD_DIGEST}" \
   --save-candidate-file "${CANDIDATE_DIR}/candidate-attestation.json" \
   --out-dir "${CANDIDATE_DIR}"
 
-# 3. Confirm Marketplace destination tag is confirmed absent, then promote the EXACT tested index by digest + saved .tgz archive
+# 3. Confirm Marketplace destination tag is confirmed absent, recheck recorded release hashes + base HEAD, then promote exact index + saved .tgz
 ./scripts/verify-release-artifacts.sh \
   --check-tag-unused "${IMAGE_URI}" \
   --expected-version "${VERSION}" \
+  --expected-image-uri "${IMAGE_URI}" \
   --chart-tgz "${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \
   --out-dir "${CANDIDATE_DIR}/prepush-check" \
   --skip-govulncheck --skip-trivy
+python3 ./scripts/release-state-guard.py verify-pre-promote \
+  --snapshot-file "${RELEASE_SNAPSHOT_FILE}"
 
 docker buildx imagetools create \
   -t "${IMAGE_URI}" \
@@ -230,27 +191,11 @@ helm push "${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \
   --require-candidate-digests \
   --verify-delivered-tag \
   --from-candidate-file "${CANDIDATE_DIR}/candidate-attestation.json" \
+  --expected-image-uri "${IMAGE_URI}" \
   --manifest-uri "${IMAGE_URI}" \
   --chart-oci-uri "${CHART_OCI_PREFIX}/bedrock-guard" \
   --out-dir "${CANDIDATE_DIR}/verified"
 
-# 5. Commit ONLY the 6 synchronized release files on main, push refs/heads/main, and verify live remote tip equals release commit
-if [[ "$NO_GIT_PUSH" != "true" ]]; then
-  if [[ "$(git symbolic-ref --quiet --short HEAD || true)" != "main" ]]; then
-    echo "FATAL: refusing to commit release pin outside branch 'main'" >&2
-    exit 1
-  fi
-  if [[ -n "$(git diff --cached --name-only)" ]]; then
-    echo "FATAL: unexpected pre-staged changes in Git index before release commit" >&2
-    exit 1
-  fi
-  git add -- "${RELEASE_PATHS[@]}"
-  git commit --only -m "chore(release): pin AWS Marketplace ECR image URI for v${VERSION}" -- "${RELEASE_PATHS[@]}"
-  RELEASE_COMMIT_SHA="$(git rev-parse --verify HEAD)"
-  git push origin refs/heads/main:refs/heads/main
-  REMOTE_TIP_SHA="$(git ls-remote --exit-code --heads origin refs/heads/main | awk 'NR==1 {print $1}')"
-  if [[ "${REMOTE_TIP_SHA}" != "${RELEASE_COMMIT_SHA}" ]]; then
-    echo "FATAL: remote origin/main tip (${REMOTE_TIP_SHA:-empty}) does not equal release commit (${RELEASE_COMMIT_SHA})" >&2
-    exit 1
-  fi
-fi
+# 5. Verify exact staged snapshot against recorded pre-test hashes, commit ONLY the 6 release paths on main, push, and verify remote tip
+python3 ./scripts/release-state-guard.py commit-and-push \
+  --snapshot-file "${RELEASE_SNAPSHOT_FILE}"
