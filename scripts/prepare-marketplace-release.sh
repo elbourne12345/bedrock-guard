@@ -526,41 +526,59 @@ if [[ "$DRY_RUN" == "false" ]]; then
 fi
 
 cat <<EOF
-Next commands to verify, authenticate, push, and audit your artifacts on AWS Marketplace ECR:
+Next commands to stage, qualify, promote by exact digest, and audit your artifacts on AWS Marketplace ECR:
 
 # 0. Verify binary version and full race-detector test suite against the prepared tree before publishing
 go run "${REPO_ROOT}/cmd/bedrock-guard" -version
 go test -race -count=1 "${REPO_ROOT}/..."
 
-# 1. Authenticate Docker & Helm to AWS Marketplace ECR (us-east-1) using your Seller AWS Account
+# 1. Authenticate Docker & Helm to your Seller private staging ECR and AWS Marketplace ECR (us-east-1)
+SELLER_ACCOUNT_ID="\$(aws sts get-caller-identity --query Account --output text)"
+STAGING_REGISTRY="\${SELLER_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com"
+STAGING_IMAGE_REPO="\${STAGING_REGISTRY}/bedrock-guard-staging"
+aws ecr describe-repositories --region us-east-1 --repository-names bedrock-guard-staging >/dev/null 2>&1 || \\
+  aws ecr create-repository --region us-east-1 --repository-name bedrock-guard-staging >/dev/null
+aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "\${STAGING_REGISTRY}"
 aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin ${REGISTRY_HOST}
 aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin ${REGISTRY_HOST}
 
-# 2. Confirm target tag is confirmed absent, package & save candidate Helm chart once, and push both artifacts
+# 2. Build & qualify candidate in staging first, capturing the OCI index digest directly from BuildKit (--metadata-file)
+#    and saving candidate-attestation.json + single bedrock-guard-${VERSION}.tgz archive BEFORE touching Marketplace ECR
 CANDIDATE_DIR="/tmp/bedrock-guard-candidate-${VERSION}"
+mkdir -p "\${CANDIDATE_DIR}"
+docker buildx build --platform linux/amd64,linux/arm64 \\
+  --build-arg RELEASE_VERSION=${VERSION} \\
+  --metadata-file "\${CANDIDATE_DIR}/build-metadata.json" \\
+  -t "\${STAGING_IMAGE_REPO}:${VERSION}-candidate" \\
+  --push "${REPO_ROOT}"
+CANDIDATE_BUILD_DIGEST="\$(jq -r '.["containerimage.digest"]' "\${CANDIDATE_DIR}/build-metadata.json")"
+
+"${REPO_ROOT}/scripts/verify-release-artifacts.sh" \\
+  --manifest-uri "\${STAGING_IMAGE_REPO}@\${CANDIDATE_BUILD_DIGEST}" \\
+  --expected-version ${VERSION} \\
+  --expected-index-digest "\${CANDIDATE_BUILD_DIGEST}" \\
+  --save-candidate-file "\${CANDIDATE_DIR}/candidate-attestation.json" \\
+  --out-dir "\${CANDIDATE_DIR}"
+
+# 3. Confirm Marketplace destination tag is unused, then promote the EXACT tested OCI index by digest and saved .tgz archive
 "${REPO_ROOT}/scripts/verify-release-artifacts.sh" \\
   --check-tag-unused ${IMAGE_URI} \\
   --expected-version ${VERSION} \\
-  --out-dir "\${CANDIDATE_DIR}" \\
+  --chart-tgz "\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \\
+  --out-dir "\${CANDIDATE_DIR}/prepush-check" \\
   --skip-govulncheck --skip-trivy
-CANDIDATE_CHART="\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz"
-CANDIDATE_CHART_SHA="sha256:\$(sha256sum "\${CANDIDATE_CHART}" | awk '{print \$1}')"
-helm push "\${CANDIDATE_CHART}" ${CHART_OCI_PREFIX}
 
-docker buildx build --platform linux/amd64,linux/arm64 \\
-  --build-arg RELEASE_VERSION=${VERSION} \\
+docker buildx imagetools create \\
   -t ${IMAGE_URI} \\
-  --push "${REPO_ROOT}"
-CANDIDATE_INDEX_DIGEST="sha256:\$(docker buildx imagetools inspect --raw ${IMAGE_URI} | sha256sum | awk '{print \$1}')"
+  "\${STAGING_IMAGE_REPO}@\${CANDIDATE_BUILD_DIGEST}"
+helm push "\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" ${CHART_OCI_PREFIX}
 
-# 3. Verify every pushed child platform digest (ELF + version + per-platform Trivy/SBOM) and compare index + pulled OCI chart digests
+# 4. Verify the delivered Marketplace tag & OCI chart layer against the saved pre-promotion candidate attestation
 "${REPO_ROOT}/scripts/verify-release-artifacts.sh" \\
   --require-candidate-digests \\
+  --verify-delivered-tag \\
+  --from-candidate-file "\${CANDIDATE_DIR}/candidate-attestation.json" \\
   --manifest-uri ${IMAGE_URI} \\
-  --expected-version ${VERSION} \\
-  --expected-index-digest "\${CANDIDATE_INDEX_DIGEST}" \\
-  --chart-tgz "\${CANDIDATE_CHART}" \\
   --chart-oci-uri ${CHART_OCI_PREFIX}/bedrock-guard \\
-  --expected-chart-sha256 "\${CANDIDATE_CHART_SHA}" \\
   --out-dir "\${CANDIDATE_DIR}/verified"
 EOF

@@ -71,50 +71,69 @@ chmod +x ./scripts/prepare-marketplace-release.sh
 
 This atomically updates `VERSION`, `cmd/bedrock-guard/main.go`, `deploy/cloudformation/fargate.yaml`, `deploy/helm/bedrock-guard/Chart.yaml`, `deploy/helm/bedrock-guard/values.yaml`, and `deploy/terraform/main.tf` so the compiled binary (`bedrock-guard v<VERSION>`) and all four deployment templates reference `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>`.
 
-Verify the prepared tree locally, authenticate, push both artifacts to AWS Marketplace ECR (`us-east-1`), and verify every pushed child platform digest before committing the new default pin to `main`:
+Verify the prepared tree locally, build and qualify the candidate in your Seller private staging ECR (capturing the index digest directly from BuildKit `--metadata-file` and saving `candidate-attestation.json`), promote that exact tested index and single saved `.tgz` archive to AWS Marketplace ECR (`us-east-1`), and verify the delivered Marketplace tag against the saved candidate attestation before committing the new default pin to `main`:
 
 ```bash
 # Verify binary version and full race-detector test suite on the prepared tree
 go run ./cmd/bedrock-guard -version
 go test -race -count=1 ./...
 
-# Authenticate Docker & Helm to AWS Marketplace ECR
+# Authenticate Docker & Helm to your Seller staging ECR and AWS Marketplace ECR
+SELLER_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+STAGING_REGISTRY="${SELLER_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com"
+STAGING_IMAGE_REPO="${STAGING_REGISTRY}/bedrock-guard-staging"
+aws ecr describe-repositories --region us-east-1 --repository-names bedrock-guard-staging >/dev/null 2>&1 || \
+  aws ecr create-repository --region us-east-1 --repository-name bedrock-guard-staging >/dev/null
+aws ecr get-login-password --region us-east-1 | \
+  docker login --username AWS --password-stdin "${STAGING_REGISTRY}"
 aws ecr get-login-password --region us-east-1 | \
   docker login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
 aws ecr get-login-password --region us-east-1 | \
   helm registry login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
 
-# Confirm target tag is confirmed absent, package candidate Helm chart once, and push that exact saved .tgz archive
+# Stage 1: Build multi-arch candidate into Seller staging ECR, capture index digest from BuildKit --metadata-file,
+#          verify both child platform digests + per-platform Trivy/SBOMs, package Helm chart once, and save candidate-attestation.json
 CANDIDATE_DIR="/tmp/bedrock-guard-candidate-<VERSION>"
-./scripts/verify-release-artifacts.sh \
-  --check-tag-unused "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
-  --expected-version "<VERSION>" \
-  --out-dir "${CANDIDATE_DIR}" \
-  --skip-govulncheck --skip-trivy
-CANDIDATE_CHART="${CANDIDATE_DIR}/bedrock-guard-<VERSION>.tgz"
-CANDIDATE_CHART_SHA="sha256:$(sha256sum "${CANDIDATE_CHART}" | awk '{print $1}')"
-helm push "${CANDIDATE_CHART}" \
-  "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts"
-
+mkdir -p "${CANDIDATE_DIR}"
 docker buildx create --use --name bg-mp-builder 2>/dev/null || true
 docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg RELEASE_VERSION="<VERSION>" \
-  -t "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
+  --metadata-file "${CANDIDATE_DIR}/build-metadata.json" \
+  -t "${STAGING_IMAGE_REPO}:<VERSION>-candidate" \
   --push .
-CANDIDATE_INDEX_DIGEST="sha256:$(docker buildx imagetools inspect --raw "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" | sha256sum | awk '{print $1}')"
+CANDIDATE_BUILD_DIGEST="$(jq -r '.["containerimage.digest"]' "${CANDIDATE_DIR}/build-metadata.json")"
 
-# Extract /bedrock-guard from every pushed child digest, run per-platform Trivy/SBOM, and verify index + pulled OCI chart digests
+./scripts/verify-release-artifacts.sh \
+  --manifest-uri "${STAGING_IMAGE_REPO}@${CANDIDATE_BUILD_DIGEST}" \
+  --expected-version "<VERSION>" \
+  --expected-index-digest "${CANDIDATE_BUILD_DIGEST}" \
+  --save-candidate-file "${CANDIDATE_DIR}/candidate-attestation.json" \
+  --out-dir "${CANDIDATE_DIR}"
+
+# Stage 2: Confirm Marketplace destination tag is confirmed absent, then promote the EXACT tested index by digest + saved .tgz archive
+./scripts/verify-release-artifacts.sh \
+  --check-tag-unused "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
+  --expected-version "<VERSION>" \
+  --chart-tgz "${CANDIDATE_DIR}/bedrock-guard-<VERSION>.tgz" \
+  --out-dir "${CANDIDATE_DIR}/prepush-check" \
+  --skip-govulncheck --skip-trivy
+
+docker buildx imagetools create \
+  -t "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
+  "${STAGING_IMAGE_REPO}@${CANDIDATE_BUILD_DIGEST}"
+helm push "${CANDIDATE_DIR}/bedrock-guard-<VERSION>.tgz" \
+  "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts"
+
+# Stage 3: Verify the delivered Marketplace tag & pulled OCI chart layer against the saved pre-promotion candidate attestation
 ./scripts/verify-release-artifacts.sh \
   --require-candidate-digests \
+  --verify-delivered-tag \
+  --from-candidate-file "${CANDIDATE_DIR}/candidate-attestation.json" \
   --manifest-uri "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
-  --expected-version "<VERSION>" \
-  --expected-index-digest "${CANDIDATE_INDEX_DIGEST}" \
-  --chart-tgz "${CANDIDATE_CHART}" \
   --chart-oci-uri "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard" \
-  --expected-chart-sha256 "${CANDIDATE_CHART_SHA}" \
   --out-dir "${CANDIDATE_DIR}/verified"
 
-# Commit and push synchronized release pin once artifacts are live in Marketplace ECR
+# Commit and push synchronized release pin once artifacts are live and verified in Marketplace ECR
 git add VERSION cmd/bedrock-guard/main.go deploy/cloudformation/fargate.yaml deploy/helm/bedrock-guard/Chart.yaml deploy/helm/bedrock-guard/values.yaml deploy/terraform/main.tf
 git commit -m "chore(release): pin AWS Marketplace ECR image URI for v<VERSION>"
 git push origin main
@@ -141,11 +160,13 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
    - **Offer availability:** `All countries`
 2. **Stage 6A — Pre-Publication Candidate Qualification (Separate Allowlisted Buyer AWS Account):**
    - Allowlist a separate clean buyer AWS account on the `Limited` `<VERSION>` candidate before making `<VERSION>` public (subscribing to the public listing prior to publication only delivers `1.0.0` and does **not** qualify the `<VERSION>` candidate).
-   - Pull the candidate tag from `709825985650.dkr.ecr.us-east-1.amazonaws.com`, verify every child platform digest (`ELF e_machine=62` for `linux/amd64`, `ELF e_machine=183` for `linux/arm64`) and packaged binary version (`bedrock-guard v<VERSION>`), and execute all three buyer paths (`docker run`, CloudFormation `fargate.yaml`, and EKS Helm) against real Bedrock:
+   - Pull the candidate tag from `709825985650.dkr.ecr.us-east-1.amazonaws.com`, verify the delivered `:<VERSION>` tag against the saved `candidate-attestation.json` (or `candidateManifestIndexDigest` / `candidateChartSha256`) and every child platform digest (`ELF e_machine=62` for `linux/amd64`, `ELF e_machine=183` for `linux/arm64`) and packaged binary version (`bedrock-guard v<VERSION>`), and execute all three buyer paths (`docker run`, CloudFormation `fargate.yaml`, and EKS Helm) against real Bedrock:
      ```bash
      ./scripts/verify-release-artifacts.sh \
+       --verify-delivered-tag \
        --manifest-uri "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
-       --expected-version "<VERSION>"
+       --expected-version "<VERSION>" \
+       --expected-index-digest "<CANDIDATE_MANIFEST_INDEX_DIGEST_FROM_ATTESTATION>"
      docker run -d --rm --name bg-mp-test --read-only --cap-drop=ALL -e BG_UPSTREAM_MODE=stub \
        "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>"
      docker exec bg-mp-test /bedrock-guard -version

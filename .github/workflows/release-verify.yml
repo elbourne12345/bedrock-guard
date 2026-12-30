@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       expected_index_digest:
-        description: "Independently recorded candidate multi-arch manifest index digest (sha256:...)"
+        description: "Pre-promotion candidateManifestIndexDigest from Stage 1 candidate-attestation.json / BuildKit --metadata-file (sha256:..., never read back from manifest_uri)"
         required: true
         type: string
       chart_oci_uri:
@@ -24,7 +24,7 @@ on:
         required: true
         type: string
       expected_chart_sha256:
-        description: "Independently recorded SHA-256 of the saved & promoted candidate bedrock-guard-<version>.tgz archive (sha256:...)"
+        description: "Pre-promotion candidateChartSha256 from Stage 1 candidate-attestation.json of the saved & promoted bedrock-guard-<version>.tgz archive (sha256:...)"
         required: true
         type: string
       aws_role_arn:
@@ -77,17 +77,20 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
 
-      - name: Verify release commit, per-platform child digests, per-platform Trivy/SBOM, and candidate index/chart digests
+      - name: Verify delivered release tag, commit, per-platform child digests, per-platform Trivy/SBOM, and saved candidate index/chart digests
         run: |
           ./scripts/verify-release-artifacts.sh \
             --require-clean-git-commit \
             --require-candidate-digests \
+            --verify-delivered-tag \
             --manifest-uri "${MANIFEST_URI}" \
             --expected-version "${EXPECTED_VERSION}" \
             --expected-index-digest "${EXPECTED_INDEX_DIGEST}" \
             --chart-oci-uri "${CHART_OCI_URI}" \
             --expected-chart-sha256 "${EXPECTED_CHART_SHA256}" \
             --out-dir /tmp/pushed-release-gates
+          jq -e '.verificationMode == "delivered_tag" and .deliveredTagVerified == true and .candidateIndexDigestVerified == true and .candidateChartDigestVerified == true and .ociChartLayerByteIdentical == true' \
+            /tmp/pushed-release-gates/release-gate-report.json >/dev/null
           {
             echo "## Pushed Multi-Arch & Helm OCI Release Verification"
             echo ""

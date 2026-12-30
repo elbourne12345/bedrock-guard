@@ -27,6 +27,11 @@ ARM64_IMAGE=""
 CHECK_TAG_UNUSED=""
 EXPECTED_VERSION=""
 EXPECTED_INDEX_DIGEST=""
+EXPECTED_CHILD_DIGESTS_JSON=""
+CANDIDATE_SOURCE_URI=""
+SAVE_CANDIDATE_FILE=""
+FROM_CANDIDATE_FILE=""
+VERIFY_DELIVERED_TAG="false"
 CHART_TGZ_INPUT=""
 CHART_OCI_URI=""
 EXPECTED_CHART_SHA256=""
@@ -40,15 +45,18 @@ SKIP_TRIVY="false"
 usage() {
   cat >&2 <<EOF
 Usage: $0 [options]
-  --manifest-uri <uri>            Remote multi-arch manifest list URI to pull and verify every platform
+  --manifest-uri <uri>            Remote multi-arch manifest list URI ('<repo>:<ver>' for tag verification or '<repo>@sha256:<hex>' for digest-only candidate checks)
   --amd64-image <ref>             Local or remote linux/amd64 image reference
   --arm64-image <ref>             Local or remote linux/arm64 image reference
   --expected-version <ver>        Expected SemVer tag across binary, manifests, and Helm chart (defaults to ./VERSION)
-  --expected-index-digest <dig>   Expected sha256:<hex> digest of the pushed multi-arch manifest index
+  --expected-index-digest <dig>   Expected sha256:<hex> digest of the multi-arch manifest index (from pre-promotion candidate build)
+  --save-candidate-file <path>    Save verified pre-promotion candidate attestation JSON (index digest, child digests, chart .tgz & SHA-256)
+  --from-candidate-file <path>    Load expected version, index digest, child digests, and chart SHA-256 from a saved candidate attestation JSON (implies --verify-delivered-tag)
+  --verify-delivered-tag          Require --manifest-uri to carry the explicit ':<expected-version>' tag (rejects digest-only '@sha256:...' references)
   --chart-tgz <path>              Existing saved candidate bedrock-guard-<ver>.tgz archive to verify (skips repackaging)
   --chart-oci-uri <oci://...>     Remote OCI Helm chart URI (e.g. oci://.../charts/bedrock-guard) to pull & byte-compare
   --expected-chart-sha256 <dig>   Expected sha256:<hex> digest of the candidate/pulled Helm chart .tgz archive
-  --require-candidate-digests     Require --manifest-uri, --expected-index-digest, --chart-oci-uri, and --expected-chart-sha256 (or --chart-tgz)
+  --require-candidate-digests     Require delivered ':<expected-version>' tag, --expected-index-digest, --chart-oci-uri, and --expected-chart-sha256 (or --chart-tgz)
   --require-clean-git-commit      Require a clean git working tree at HEAD matching --expected-version
   --helm-plain-http               Pass --plain-http to helm pull (for local loopback OCI registry testing)
   --check-tag-unused <uri>        Fail unless <uri> is confirmed absent by the registry (fails on auth/network/ambiguous errors)
@@ -70,6 +78,12 @@ while [[ $# -gt 0 ]]; do
       EXPECTED_VERSION="$2"; shift 2 ;;
     --expected-index-digest)
       EXPECTED_INDEX_DIGEST="$2"; shift 2 ;;
+    --save-candidate-file)
+      SAVE_CANDIDATE_FILE="$2"; shift 2 ;;
+    --from-candidate-file)
+      FROM_CANDIDATE_FILE="$2"; shift 2 ;;
+    --verify-delivered-tag)
+      VERIFY_DELIVERED_TAG="true"; shift ;;
     --chart-tgz)
       CHART_TGZ_INPUT="$2"; shift 2 ;;
     --chart-oci-uri)
@@ -98,6 +112,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "$SAVE_CANDIDATE_FILE" && -n "$FROM_CANDIDATE_FILE" ]]; then
+  echo "FATAL: --save-candidate-file and --from-candidate-file are mutually exclusive; qualify the pre-promotion candidate first, promote by digest, then verify the delivered tag against the saved candidate file" >&2
+  exit 1
+fi
+
 normalize_sha256() {
   local raw="$1"
   local label="$2"
@@ -118,6 +137,79 @@ PY
 EXPECTED_INDEX_DIGEST="$(normalize_sha256 "$EXPECTED_INDEX_DIGEST" "--expected-index-digest")"
 EXPECTED_CHART_SHA256="$(normalize_sha256 "$EXPECTED_CHART_SHA256" "--expected-chart-sha256")"
 
+if [[ -n "$FROM_CANDIDATE_FILE" ]]; then
+  if [[ ! -f "$FROM_CANDIDATE_FILE" ]]; then
+    echo "FATAL: --from-candidate-file '${FROM_CANDIDATE_FILE}' does not exist" >&2
+    exit 1
+  fi
+  VERIFY_DELIVERED_TAG="true"
+  CANDIDATE_PARSED="$(python3 - "$FROM_CANDIDATE_FILE" <<'PY'
+import json, re, sys
+
+path = sys.argv[1]
+doc = json.load(open(path, "r", encoding="utf-8"))
+ver = str(doc.get("expectedVersion", "")).strip()
+idx = str(doc.get("candidateManifestIndexDigest", "")).strip()
+chart_sha = str(doc.get("candidateChartSha256", "")).strip()
+chart_tgz = str(doc.get("candidateChartTgz", "")).strip()
+cand_uri = str(doc.get("candidateManifestUri", "")).strip()
+children = doc.get("candidateChildPlatformDigests")
+
+if not ver:
+    raise SystemExit(f"FATAL: candidate file '{path}' missing expectedVersion")
+if not re.match(r"^sha256:[0-9a-f]{64}$", idx):
+    raise SystemExit(f"FATAL: candidate file '{path}' has invalid candidateManifestIndexDigest '{idx}'")
+if not re.match(r"^sha256:[0-9a-f]{64}$", chart_sha):
+    raise SystemExit(f"FATAL: candidate file '{path}' has invalid candidateChartSha256 '{chart_sha}'")
+if not isinstance(children, dict):
+    raise SystemExit(f"FATAL: candidate file '{path}' missing candidateChildPlatformDigests object")
+for req_plat in ("linux/amd64", "linux/arm64"):
+    dig = str(children.get(req_plat, "")).strip()
+    if not re.match(r"^sha256:[0-9a-f]{64}$", dig):
+        raise SystemExit(f"FATAL: candidate file '{path}' missing valid {req_plat} digest in candidateChildPlatformDigests")
+
+print(ver)
+print(idx)
+print(chart_sha)
+print(chart_tgz)
+print(cand_uri)
+print(json.dumps(children, sort_keys=True))
+PY
+)"
+  {
+    IFS= read -r CAND_FILE_VER
+    IFS= read -r CAND_FILE_IDX
+    IFS= read -r CAND_FILE_CHART_SHA
+    IFS= read -r CAND_FILE_CHART_TGZ
+    IFS= read -r CAND_FILE_URI
+    IFS= read -r CAND_FILE_CHILDREN_JSON
+  } <<< "$CANDIDATE_PARSED"
+
+  if [[ -n "$EXPECTED_VERSION" && "$EXPECTED_VERSION" != "$CAND_FILE_VER" ]]; then
+    echo "FATAL: --expected-version '${EXPECTED_VERSION}' disagrees with --from-candidate-file expectedVersion '${CAND_FILE_VER}'" >&2
+    exit 1
+  fi
+  EXPECTED_VERSION="$CAND_FILE_VER"
+
+  if [[ -n "$EXPECTED_INDEX_DIGEST" && "$EXPECTED_INDEX_DIGEST" != "$CAND_FILE_IDX" ]]; then
+    echo "FATAL: --expected-index-digest '${EXPECTED_INDEX_DIGEST}' disagrees with --from-candidate-file candidateManifestIndexDigest '${CAND_FILE_IDX}'" >&2
+    exit 1
+  fi
+  EXPECTED_INDEX_DIGEST="$CAND_FILE_IDX"
+
+  if [[ -n "$EXPECTED_CHART_SHA256" && "$EXPECTED_CHART_SHA256" != "$CAND_FILE_CHART_SHA" ]]; then
+    echo "FATAL: --expected-chart-sha256 '${EXPECTED_CHART_SHA256}' disagrees with --from-candidate-file candidateChartSha256 '${CAND_FILE_CHART_SHA}'" >&2
+    exit 1
+  fi
+  EXPECTED_CHART_SHA256="$CAND_FILE_CHART_SHA"
+
+  if [[ -z "$CHART_TGZ_INPUT" && -n "$CAND_FILE_CHART_TGZ" && -f "$CAND_FILE_CHART_TGZ" ]]; then
+    CHART_TGZ_INPUT="$CAND_FILE_CHART_TGZ"
+  fi
+  CANDIDATE_SOURCE_URI="$CAND_FILE_URI"
+  EXPECTED_CHILD_DIGESTS_JSON="$CAND_FILE_CHILDREN_JSON"
+fi
+
 if [[ -z "$EXPECTED_VERSION" ]]; then
   if [[ ! -f "${REPO_ROOT}/VERSION" ]]; then
     echo "FATAL: ${REPO_ROOT}/VERSION missing and --expected-version not supplied" >&2
@@ -137,8 +229,9 @@ if [[ ! "$EXPECTED_VERSION" =~ $SEMVER_RE ]]; then
 fi
 
 if [[ "$REQUIRE_CANDIDATE_DIGESTS" == "true" ]]; then
+  VERIFY_DELIVERED_TAG="true"
   if [[ -z "$MANIFEST_URI" || -z "$EXPECTED_INDEX_DIGEST" ]]; then
-    echo "FATAL: --require-candidate-digests requires both --manifest-uri and --expected-index-digest" >&2
+    echo "FATAL: --require-candidate-digests requires both --manifest-uri and --expected-index-digest (or --from-candidate-file)" >&2
     exit 1
   fi
   if [[ -z "$CHART_OCI_URI" ]]; then
@@ -146,9 +239,19 @@ if [[ "$REQUIRE_CANDIDATE_DIGESTS" == "true" ]]; then
     exit 1
   fi
   if [[ -z "$EXPECTED_CHART_SHA256" && -z "$CHART_TGZ_INPUT" ]]; then
-    echo "FATAL: --require-candidate-digests requires --expected-chart-sha256 and/or --chart-tgz" >&2
+    echo "FATAL: --require-candidate-digests requires --expected-chart-sha256 and/or --chart-tgz (or --from-candidate-file)" >&2
     exit 1
   fi
+fi
+
+if [[ "$VERIFY_DELIVERED_TAG" == "true" && -z "$MANIFEST_URI" ]]; then
+  echo "FATAL: delivered-tag verification (--verify-delivered-tag / --require-candidate-digests / --from-candidate-file) requires --manifest-uri '<repo>:${EXPECTED_VERSION}'" >&2
+  exit 1
+fi
+
+if [[ -n "$SAVE_CANDIDATE_FILE" && -z "$MANIFEST_URI" ]]; then
+  echo "FATAL: --save-candidate-file requires --manifest-uri pointing to the pre-promotion multi-arch candidate index" >&2
+  exit 1
 fi
 
 if [[ -n "$EXPECTED_INDEX_DIGEST" && -z "$MANIFEST_URI" ]]; then
@@ -156,16 +259,79 @@ if [[ -n "$EXPECTED_INDEX_DIGEST" && -z "$MANIFEST_URI" ]]; then
   exit 1
 fi
 
-# When --manifest-uri carries an explicit tag (e.g. repo:1.0.1), verify it agrees with EXPECTED_VERSION.
-if [[ -n "$MANIFEST_URI" && "$MANIFEST_URI" != *"@"* ]]; then
-  URI_LAST_SEG="${MANIFEST_URI##*/}"
-  if [[ "$URI_LAST_SEG" == *":"* ]]; then
-    URI_TAG="${URI_LAST_SEG##*:}"
-    if [[ "$URI_TAG" != "$EXPECTED_VERSION" ]]; then
-      echo "FATAL: manifest URI tag '${URI_TAG}' disagrees with expected release version '${EXPECTED_VERSION}'" >&2
-      exit 1
-    fi
-  fi
+if [[ -n "$CANDIDATE_SOURCE_URI" && -n "$MANIFEST_URI" && "$MANIFEST_URI" == "$CANDIDATE_SOURCE_URI" ]]; then
+  echo "FATAL: --manifest-uri '${MANIFEST_URI}' is identical to candidateManifestUri in '${FROM_CANDIDATE_FILE}'; qualify the pre-promotion staging candidate first instead of comparing a destination tag against itself" >&2
+  exit 1
+fi
+
+VERIFICATION_MODE="local_or_precheck"
+DELIVERED_TAG_VERIFIED="false"
+MANIFEST_REPO_BASE=""
+PINNED_URI_DIGEST=""
+
+if [[ -n "$MANIFEST_URI" ]]; then
+  PARSED_MANIFEST_REF="$(python3 - "$MANIFEST_URI" "$EXPECTED_VERSION" "$VERIFY_DELIVERED_TAG" "$EXPECTED_INDEX_DIGEST" <<'PY'
+import re, sys
+
+uri, want_ver, verify_tag_s, expected_idx = sys.argv[1:5]
+verify_tag = verify_tag_s == "true"
+
+if not uri or any(ch.isspace() for ch in uri) or "://" in uri:
+    raise SystemExit(
+        f"FATAL: invalid --manifest-uri '{uri}' (must be an OCI image reference without scheme or whitespace)"
+    )
+
+if uri.count("@") > 1:
+    raise SystemExit(f"FATAL: invalid --manifest-uri '{uri}' (multiple '@' separators)")
+
+if "@" in uri:
+    repo_part, digest_part = uri.split("@", 1)
+    if not repo_part or repo_part.endswith("/"):
+        raise SystemExit(f"FATAL: invalid --manifest-uri '{uri}' (empty repository before '@')")
+    last_seg = repo_part.rsplit("/", 1)[-1]
+    if ":" in last_seg:
+        raise SystemExit(
+            f"FATAL: --manifest-uri '{uri}' combines ':tag' and '@digest'; OCI resolvers ignore ':tag' when '@digest' is present. "
+            f"Pass '<repo>:{want_ver}' for tag verification or '<repo>@sha256:<hex>' for digest-only candidate verification."
+        )
+    if "/" not in repo_part:
+        raise SystemExit(f"FATAL: --manifest-uri '{uri}' must include '<registry-or-namespace>/<repo>@sha256:<hex>'")
+    if not re.match(r"^sha256:[0-9a-f]{64}$", digest_part):
+        raise SystemExit(f"FATAL: --manifest-uri digest '{digest_part}' must be sha256:<64-lowercase-hex>")
+    if verify_tag:
+        raise SystemExit(
+            f"FATAL: delivered-tag verification requires an explicit version tag '<repo>:{want_ver}', got digest-only reference '{uri}'"
+        )
+    if expected_idx and digest_part != expected_idx:
+        raise SystemExit(
+            f"FATAL: --manifest-uri digest '{digest_part}' disagrees with --expected-index-digest '{expected_idx}'"
+        )
+    print(f"digest_only_candidate|{repo_part}|{digest_part}")
+else:
+    if uri.endswith("/"):
+        raise SystemExit(f"FATAL: invalid --manifest-uri '{uri}'")
+    last_seg = uri.rsplit("/", 1)[-1]
+    if ":" not in last_seg:
+        raise SystemExit(
+            f"FATAL: --manifest-uri '{uri}' omits an explicit ':{want_ver}' tag (implicit ':latest' is forbidden); "
+            f"pass '<repo>:{want_ver}' for tag verification or '<repo>@sha256:<hex>' for digest-only candidate checks"
+        )
+    if "/" not in uri:
+        raise SystemExit(
+            f"FATAL: --manifest-uri '{uri}' must include '<registry-or-namespace>/<repo>:{want_ver}'"
+        )
+    img_name, tag = last_seg.rsplit(":", 1)
+    if not img_name:
+        raise SystemExit(f"FATAL: invalid --manifest-uri '{uri}' (empty repository name before ':{tag}')")
+    if tag != want_ver:
+        raise SystemExit(
+            f"FATAL: manifest URI tag '{tag}' disagrees with expected release version '{want_ver}'"
+        )
+    repo_base = uri[: -(len(tag) + 1)]
+    print(f"delivered_tag|{repo_base}|")
+PY
+)"
+  IFS='|' read -r VERIFICATION_MODE MANIFEST_REPO_BASE PINNED_URI_DIGEST <<< "$PARSED_MANIFEST_REF"
 fi
 
 GIT_HEAD_SHA=""
@@ -492,10 +658,15 @@ INDEX_DIGEST_VERIFIED="false"
 declare -a RESOLVED_SCAN_SPECS=()
 
 if [[ -n "$MANIFEST_URI" ]]; then
-  echo "==> Inspecting every platform in remote manifest list ${MANIFEST_URI} (expected version ${EXPECTED_VERSION})..."
+  echo "==> Inspecting every platform in remote manifest list ${MANIFEST_URI} (mode=${VERIFICATION_MODE}, expected version ${EXPECTED_VERSION})..."
   RAW_MANIFEST="$(docker buildx imagetools inspect --raw "$MANIFEST_URI")"
   MANIFEST_DIGEST="sha256:$(printf '%s' "$RAW_MANIFEST" | sha256sum | awk '{print $1}')"
   echo "    Manifest index digest: ${MANIFEST_DIGEST}"
+
+  if [[ -n "$PINNED_URI_DIGEST" && "$MANIFEST_DIGEST" != "$PINNED_URI_DIGEST" ]]; then
+    echo "FATAL: remote manifest index digest '${MANIFEST_DIGEST}' does not match digest-pinned --manifest-uri '${PINNED_URI_DIGEST}'" >&2
+    exit 1
+  fi
 
   if [[ -n "$EXPECTED_INDEX_DIGEST" ]]; then
     if [[ "$MANIFEST_DIGEST" != "$EXPECTED_INDEX_DIGEST" ]]; then
@@ -506,13 +677,17 @@ if [[ -n "$MANIFEST_URI" ]]; then
     echo "    OK: remote manifest index digest matches candidate digest (${EXPECTED_INDEX_DIGEST})."
   fi
 
-  PLATFORMS="$(python3 - "$RAW_MANIFEST" <<'PY'
+  PLATFORMS="$(python3 - "$RAW_MANIFEST" "$EXPECTED_CHILD_DIGESTS_JSON" <<'PY'
 import json, sys
 doc = json.loads(sys.argv[1])
+expected_children_raw = sys.argv[2].strip()
+expected_children = json.loads(expected_children_raw) if expected_children_raw else {}
+
 manifests = doc.get("manifests")
 if not manifests:
     raise SystemExit("FATAL: target URI is a single-arch manifest, not a multi-arch manifest list")
 seen = []
+resolved_by_plat = {}
 for m in manifests:
     p = m.get("platform", {})
     os_name = p.get("os", "")
@@ -520,18 +695,23 @@ for m in manifests:
     if os_name == "unknown" or arch == "unknown":
         continue
     digest = m.get("digest", "")
-    seen.append(f"{os_name}/{arch}@{digest}")
+    plat_key = f"{os_name}/{arch}"
+    resolved_by_plat[plat_key] = digest
+    seen.append(f"{plat_key}@{digest}")
 for req in ("linux/amd64@", "linux/arm64@"):
     if not any(s.startswith(req) for s in seen):
         raise SystemExit(f"FATAL: manifest list missing required platform {req[:-1]} (found: {seen})")
+for plat_key, want_dig in expected_children.items():
+    got_dig = resolved_by_plat.get(plat_key, "")
+    if got_dig != want_dig:
+        raise SystemExit(
+            f"FATAL: remote child platform digest for {plat_key} ('{got_dig}') does not match candidate attestation digest ('{want_dig}')"
+        )
 for s in seen:
     print(s)
 PY
 )"
-  REPO_BASE="${MANIFEST_URI%@*}"
-  if [[ "${REPO_BASE##*/}" == *":"* ]]; then
-    REPO_BASE="${REPO_BASE%:*}"
-  fi
+  REPO_BASE="$MANIFEST_REPO_BASE"
   while IFS= read -r entry; do
     [[ -z "$entry" ]] && continue
     plat="${entry%@*}"
@@ -547,6 +727,10 @@ PY
     check_platform_elf "${REPO_BASE}@${dig}" "$plat" "$want_em" "$dig"
     RESOLVED_SCAN_SPECS+=("${plat}|${REPO_BASE}@${dig}|${dig}")
   done <<< "$PLATFORMS"
+
+  if [[ "$VERIFICATION_MODE" == "delivered_tag" ]]; then
+    DELIVERED_TAG_VERIFIED="true"
+  fi
 fi
 
 if [[ -n "$AMD64_IMAGE" ]]; then
@@ -734,6 +918,8 @@ python3 - \
   "$OUT_DIR/release-gate-report.json" \
   "$EXPECTED_VERSION" \
   "$GIT_HEAD_SHA" \
+  "$VERIFICATION_MODE" \
+  "$DELIVERED_TAG_VERIFIED" \
   "$MANIFEST_URI" \
   "$MANIFEST_DIGEST" \
   "$EXPECTED_INDEX_DIGEST" \
@@ -746,13 +932,17 @@ python3 - \
   "$CHART_DIGEST_VERIFIED" \
   "$OCI_CHART_LAYER_VERIFIED" \
   "$PLATFORMS_NDJSON" \
-  "$SCANS_NDJSON" <<'PY'
-import datetime, json, sys
+  "$SCANS_NDJSON" \
+  "$SAVE_CANDIDATE_FILE" \
+  "$FROM_CANDIDATE_FILE" <<'PY'
+import datetime, json, os, sys
 
 (
     out_path,
     expected_ver,
     git_head_sha,
+    verification_mode,
+    delivered_tag_verified_s,
     manifest_uri,
     manifest_digest,
     expected_index_digest,
@@ -766,7 +956,9 @@ import datetime, json, sys
     oci_chart_verified_s,
     platforms_ndjson,
     scans_ndjson,
-) = sys.argv[1:17]
+    save_candidate_file,
+    from_candidate_file,
+) = sys.argv[1:22]
 
 platforms = []
 with open(platforms_ndjson, "r", encoding="utf-8") as fh:
@@ -782,11 +974,16 @@ with open(scans_ndjson, "r", encoding="utf-8") as fh:
 
 child_digests = {p["platform"]: p["childDigest"] for p in platforms if p.get("childDigest")}
 sbom_by_platform = {s["platform"]: s["sbomSha256"] for s in scans}
+now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+abs_chart_tgz = os.path.abspath(chart_tgz) if chart_tgz else ""
 
 report = {
-    "timestampUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "timestampUtc": now_utc,
     "expectedVersion": expected_ver,
     "gitHeadSha": git_head_sha,
+    "verificationMode": verification_mode,
+    "deliveredTagVerified": delivered_tag_verified_s == "true",
+    "candidateAttestationSource": from_candidate_file,
     "manifestUri": manifest_uri,
     "manifestDigest": manifest_digest,
     "manifestIndexDigest": manifest_digest,
@@ -796,7 +993,7 @@ report = {
     "verifiedPlatforms": platforms,
     "perPlatformSecurityScans": scans,
     "sbomSha256ByPlatform": sbom_by_platform,
-    "chartPackage": chart_tgz,
+    "chartPackage": abs_chart_tgz,
     "chartSha256": chart_sha,
     "chartOciUri": chart_oci_uri,
     "pulledChartSha256": pulled_chart_sha,
@@ -808,4 +1005,28 @@ report = {
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(report, fh, indent=2)
 print(f"==> Release gate summary written to {out_path}")
+
+if save_candidate_file:
+    for req_plat in ("linux/amd64", "linux/arm64"):
+        if not child_digests.get(req_plat):
+            raise SystemExit(
+                f"FATAL: --save-candidate-file requires verified child digest for {req_plat}, found {child_digests}"
+            )
+    cand_dir = os.path.dirname(os.path.abspath(save_candidate_file))
+    if cand_dir:
+        os.makedirs(cand_dir, exist_ok=True)
+    attestation = {
+        "timestampUtc": now_utc,
+        "expectedVersion": expected_ver,
+        "gitHeadSha": git_head_sha,
+        "verificationMode": verification_mode,
+        "candidateManifestUri": manifest_uri,
+        "candidateManifestIndexDigest": manifest_digest,
+        "candidateChildPlatformDigests": child_digests,
+        "candidateChartTgz": abs_chart_tgz,
+        "candidateChartSha256": chart_sha,
+    }
+    with open(save_candidate_file, "w", encoding="utf-8") as fh:
+        json.dump(attestation, fh, indent=2)
+    print(f"==> Saved pre-promotion candidate attestation to {save_candidate_file}")
 PY

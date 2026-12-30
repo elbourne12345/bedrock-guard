@@ -76,51 +76,67 @@ jobs:
           )
           rm -rf "$TMP_REL"
 
-      - name: Push multi-arch image index + saved Helm chart to OCI registry & verify per-platform child digests, Trivy, SBOMs, and candidate digests
+      - name: Stage candidate index via --metadata-file, qualify by digest, promote exact index + saved chart across registries, and verify delivered tag
         run: |
           curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
           REL_VER="$(tr -d ' \t\r\n' < VERSION)"
-          docker run -d --name bg-oci-reg -p 127.0.0.1:5000:5000 registry:2
+          docker run -d --name bg-stage-reg -p 127.0.0.1:5001:5000 registry:2
+          docker run -d --name bg-dest-reg -p 127.0.0.1:5000:5000 registry:2
           docker buildx create --name bg-multi --driver docker-container --driver-opt network=host --use
 
-          # 1. Confirm unused tag check passes on an absent tag before pushing
-          ./scripts/verify-release-artifacts.sh \
-            --check-tag-unused "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
-            --expected-version "${REL_VER}" \
-            --skip-govulncheck \
-            --skip-trivy \
-            --out-dir /tmp/bg-candidate-stage
-
-          # 2. Save exact candidate chart archive & SHA-256 from Stage 1 and promote it without repackaging
-          CANDIDATE_CHART="/tmp/bg-candidate-stage/bedrock-guard-${REL_VER}.tgz"
-          CANDIDATE_CHART_SHA="sha256:$(sha256sum "$CANDIDATE_CHART" | awk '{print $1}')"
-          helm push --plain-http "$CANDIDATE_CHART" oci://127.0.0.1:5000/beaconmind/charts
-
-          # 3. Build & push multi-arch manifest index and record candidate index digest
+          # 1. Build multi-arch candidate into staging (:5001), capture BuildKit --metadata-file digest directly (never reading destination tag),
+          #    independently test both child platform digests + Trivy/SBOMs, package Helm chart once, and save candidate-attestation.json.
+          mkdir -p /tmp/bg-candidate-stage
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
             --build-arg RELEASE_VERSION="${REL_VER}" \
-            -t "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
+            --metadata-file /tmp/bg-candidate-stage/build-metadata.json \
+            -t "127.0.0.1:5001/staging/bedrock-guard:${REL_VER}-candidate" \
             --push .
-          CANDIDATE_INDEX_DIGEST="sha256:$(docker buildx imagetools inspect --raw "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" | sha256sum | awk '{print $1}')"
+          CANDIDATE_BUILD_DIGEST="$(jq -r '.["containerimage.digest"]' /tmp/bg-candidate-stage/build-metadata.json)"
+          test -n "${CANDIDATE_BUILD_DIGEST}" && test "${CANDIDATE_BUILD_DIGEST}" != "null"
 
-          # 4. Run full release gate (clean git commit, child-digest ELF + version, per-platform Trivy + SBOMs, index & OCI chart digest equality)
+          ./scripts/verify-release-artifacts.sh \
+            --manifest-uri "127.0.0.1:5001/staging/bedrock-guard@${CANDIDATE_BUILD_DIGEST}" \
+            --expected-version "${REL_VER}" \
+            --expected-index-digest "${CANDIDATE_BUILD_DIGEST}" \
+            --save-candidate-file /tmp/bg-candidate-stage/candidate-attestation.json \
+            --skip-govulncheck \
+            --out-dir /tmp/bg-candidate-stage
+          jq -e '.verificationMode == "digest_only_candidate" and .deliveredTagVerified == false and .candidateIndexDigestVerified == true' \
+            /tmp/bg-candidate-stage/release-gate-report.json >/dev/null
+
+          # 2. Confirm destination tag is unused on :5000, promote the exact tested index by digest + saved chart .tgz without rebuilding/repackaging.
+          ./scripts/verify-release-artifacts.sh \
+            --check-tag-unused "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
+            --expected-version "${REL_VER}" \
+            --chart-tgz "/tmp/bg-candidate-stage/bedrock-guard-${REL_VER}.tgz" \
+            --skip-govulncheck \
+            --skip-trivy \
+            --out-dir /tmp/bg-prepush-check
+          docker buildx imagetools create \
+            -t "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
+            "127.0.0.1:5001/staging/bedrock-guard@${CANDIDATE_BUILD_DIGEST}"
+          helm push --plain-http "/tmp/bg-candidate-stage/bedrock-guard-${REL_VER}.tgz" oci://127.0.0.1:5000/beaconmind/charts
+
+          # 3. Verify the delivered destination tag (:5000) against the saved pre-promotion candidate attestation from :5001.
           ./scripts/verify-release-artifacts.sh \
             --require-clean-git-commit \
             --require-candidate-digests \
+            --verify-delivered-tag \
             --helm-plain-http \
+            --from-candidate-file /tmp/bg-candidate-stage/candidate-attestation.json \
             --manifest-uri "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
-            --expected-version "${REL_VER}" \
-            --expected-index-digest "${CANDIDATE_INDEX_DIGEST}" \
-            --chart-tgz "${CANDIDATE_CHART}" \
             --chart-oci-uri "oci://127.0.0.1:5000/beaconmind/charts/bedrock-guard" \
-            --expected-chart-sha256 "${CANDIDATE_CHART_SHA}" \
             --skip-govulncheck \
             --out-dir /tmp/bg-release-gates
           test -s /tmp/bg-release-gates/sbom-linux-amd64.spdx.json
           test -s /tmp/bg-release-gates/sbom-linux-arm64.spdx.json
+          jq -e --arg want "${CANDIDATE_BUILD_DIGEST}" \
+            '.verificationMode == "delivered_tag" and .deliveredTagVerified == true and .candidateIndexDigestVerified == true and .manifestIndexDigest == $want and .candidateChartDigestVerified == true and .ociChartLayerByteIdentical == true' \
+            /tmp/bg-release-gates/release-gate-report.json >/dev/null
           cat /tmp/bg-release-gates/release-gate-report.json
 
           docker buildx use default
           docker buildx rm bg-multi
-          docker rm -f bg-oci-reg
+          docker rm -f bg-stage-reg bg-dest-reg

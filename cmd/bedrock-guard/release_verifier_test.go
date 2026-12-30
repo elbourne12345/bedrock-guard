@@ -104,6 +104,18 @@ if [[ "${1:-}" == "buildx" && "${2:-}" == "imagetools" && "${3:-}" == "inspect" 
   MODE="${MOCK_INSPECT_MODE:-manifest}"
   case "$MODE" in
     manifest)
+      TARGET="${@: -1}"
+      if [[ -n "${MOCK_REGISTRY_MAP_FILE:-}" && -f "${MOCK_REGISTRY_MAP_FILE}" ]]; then
+        python3 - "${MOCK_REGISTRY_MAP_FILE}" "$TARGET" <<'PY'
+import json, sys
+mapping = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+target = sys.argv[2]
+if target not in mapping:
+    raise SystemExit(f"ERROR: {target}: not found")
+sys.stdout.write(mapping[target])
+PY
+        exit 0
+      fi
       cat "${SHIM_DIR}/manifest.json"
       exit 0
       ;;
@@ -681,6 +693,8 @@ func TestVerifyReleaseArtifactsScriptFalsePositiveAndNegativeGuards(t *testing.T
 
 		var report struct {
 			ExpectedVersion              string            `json:"expectedVersion"`
+			VerificationMode             string            `json:"verificationMode"`
+			DeliveredTagVerified         bool              `json:"deliveredTagVerified"`
 			ManifestIndexDigest          string            `json:"manifestIndexDigest"`
 			ExpectedIndexDigest          string            `json:"expectedIndexDigest"`
 			CandidateIndexDigestVerified bool              `json:"candidateIndexDigestVerified"`
@@ -701,6 +715,8 @@ func TestVerifyReleaseArtifactsScriptFalsePositiveAndNegativeGuards(t *testing.T
 			t.Fatalf("unmarshal release-gate-report.json: %v", err)
 		}
 		if report.ExpectedVersion != "1.0.1" ||
+			report.VerificationMode != "delivered_tag" ||
+			!report.DeliveredTagVerified ||
 			report.ManifestIndexDigest != wantIndexDigest ||
 			!report.CandidateIndexDigestVerified ||
 			report.ChildPlatformDigests["linux/amd64"] != amd64ChildDig ||
@@ -713,6 +729,339 @@ func TestVerifyReleaseArtifactsScriptFalsePositiveAndNegativeGuards(t *testing.T
 			!report.OciChartLayerByteIdentical ||
 			report.Status != "PASS" {
 			t.Fatalf("unexpected release-gate-report.json:\n%s", string(repBytes))
+		}
+	})
+
+	// 5. Missing-tag bypass reproduction & digest-only vs delivered-tag mode separation.
+	t.Run("missing_tag_and_digest_only_vs_delivered_tag_verification", func(t *testing.T) {
+		chartDir101 := filepath.Join(prepared101, "deploy", "helm", "bedrock-guard")
+		candTgz := filepath.Join(t.TempDir(), "bedrock-guard-1.0.1.tgz")
+		candChartSha := makeDeterministicChartTgz(t, chartDir101, candTgz, time.Unix(1700000000, 0))
+
+		// 5a. Exact peer-review reproduction: --manifest-uri mock/image (missing :1.0.1 tag) MUST FAIL even when digest & chart match!
+		untaggedCases := []struct {
+			name string
+			uri  string
+			want string
+		}{
+			{
+				name: "bare_repo_without_tag",
+				uri:  "mock/image",
+				want: "omits an explicit ':1.0.1' tag",
+			},
+			{
+				name: "host_port_repo_without_tag",
+				uri:  "127.0.0.1:5000/beaconmind/bedrock-guard",
+				want: "omits an explicit ':1.0.1' tag",
+			},
+			{
+				name: "marketplace_repo_without_tag",
+				uri:  mockRepo,
+				want: "omits an explicit ':1.0.1' tag",
+			},
+			{
+				name: "wrong_semver_tag",
+				uri:  "mock/image:1.0.0",
+				want: "manifest URI tag '1.0.0' disagrees with expected release version '1.0.1'",
+			},
+			{
+				name: "implicit_latest_tag",
+				uri:  "mock/image:latest",
+				want: "manifest URI tag 'latest' disagrees with expected release version '1.0.1'",
+			},
+			{
+				name: "mixed_tag_and_digest_ignored_by_oci_resolvers",
+				uri:  "mock/image:1.0.1@" + wantIndexDigest,
+				want: "combines ':tag' and '@digest'",
+			},
+		}
+		for _, tc := range untaggedCases {
+			out, err := runVerifyReleaseScript(
+				t, prepared101, shimDir, nil,
+				"--manifest-uri", tc.uri,
+				"--expected-version", "1.0.1",
+				"--expected-index-digest", wantIndexDigest,
+				"--chart-tgz", candTgz,
+				"--skip-trivy",
+				"--skip-govulncheck",
+				"--out-dir", t.TempDir(),
+			)
+			if err == nil || !strings.Contains(out, tc.want) {
+				t.Fatalf("case %s (%s): expected failure containing %q, got err=%v:\n%s", tc.name, tc.uri, tc.want, err, out)
+			}
+		}
+
+		// 5b. Digest-only URI (<repo>@sha256:...) MUST FAIL delivered-tag / Marketplace verification modes!
+		digestOnlyURI := "mock/image@" + wantIndexDigest
+		for _, modeFlags := range [][]string{
+			{"--verify-delivered-tag"},
+			{"--require-candidate-digests", "--chart-oci-uri", mockChartOCI, "--expected-chart-sha256", candChartSha},
+		} {
+			base := []string{
+				"--manifest-uri", digestOnlyURI,
+				"--expected-version", "1.0.1",
+				"--expected-index-digest", wantIndexDigest,
+				"--chart-tgz", candTgz,
+				"--skip-trivy",
+				"--skip-govulncheck",
+				"--out-dir", t.TempDir(),
+			}
+			out, err := runVerifyReleaseScript(
+				t, prepared101, shimDir,
+				map[string]string{"MOCK_PULLED_CHART_TGZ": candTgz},
+				append(base, modeFlags...)...,
+			)
+			if err == nil || !strings.Contains(out, "delivered-tag verification requires an explicit version tag") {
+				t.Fatalf("expected digest-only URI with %v to fail delivered-tag check, got err=%v:\n%s", modeFlags, err, out)
+			}
+		}
+
+		// 5c. Digest-only URI without --verify-delivered-tag / --require-candidate-digests succeeds ONLY as
+		//     verificationMode="digest_only_candidate" with deliveredTagVerified=false.
+		candOutDir := t.TempDir()
+		candOut, candErr := runVerifyReleaseScript(
+			t, prepared101, shimDir, nil,
+			"--manifest-uri", digestOnlyURI,
+			"--expected-version", "1.0.1",
+			"--expected-index-digest", wantIndexDigest,
+			"--chart-tgz", candTgz,
+			"--skip-trivy",
+			"--skip-govulncheck",
+			"--out-dir", candOutDir,
+		)
+		if candErr != nil {
+			t.Fatalf("digest-only candidate check unexpectedly failed: %v\n%s", candErr, candOut)
+		}
+		var candReport struct {
+			VerificationMode             string `json:"verificationMode"`
+			DeliveredTagVerified         bool   `json:"deliveredTagVerified"`
+			CandidateIndexDigestVerified bool   `json:"candidateIndexDigestVerified"`
+		}
+		repBytes, err := os.ReadFile(filepath.Join(candOutDir, "release-gate-report.json"))
+		if err != nil {
+			t.Fatalf("read digest-only report: %v", err)
+		}
+		if err := json.Unmarshal(repBytes, &candReport); err != nil {
+			t.Fatalf("unmarshal digest-only report: %v", err)
+		}
+		if candReport.VerificationMode != "digest_only_candidate" || candReport.DeliveredTagVerified || !candReport.CandidateIndexDigestVerified {
+			t.Fatalf("expected digest_only_candidate with deliveredTagVerified=false, got:\n%s", string(repBytes))
+		}
+	})
+
+	// 6. Candidate A vs Destination B regression test:
+	//    Tested candidate is A (in staging), while BOTH reads of destination tag return valid 1.0.1 image B (B != A).
+	//    Delivered-tag verification against saved Candidate A MUST FAIL CLOSED, and pass once destination serves A.
+	t.Run("candidate_A_vs_destination_B_when_both_destination_reads_return_B", func(t *testing.T) {
+		const (
+			amd64ChildB = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+			arm64ChildB = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+		)
+		manifestA := manifestJSON
+		digestA := wantIndexDigest
+
+		manifestB := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"architecture":"amd64","os":"linux"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"architecture":"arm64","os":"linux"}}]}`, amd64ChildB, arm64ChildB)
+		sumB := sha256.Sum256([]byte(manifestB))
+		digestB := "sha256:" + hex.EncodeToString(sumB[:])
+		if digestA == digestB {
+			t.Fatalf("expected distinct digests for Candidate A and Destination B")
+		}
+
+		stagingCandidateURI := "127.0.0.1:5001/staging/bedrock-guard@" + digestA
+		regMapPath := filepath.Join(t.TempDir(), "registry-map.json")
+		writeRegMap := func(m map[string]string) {
+			b, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("marshal registry map: %v", err)
+			}
+			if err := os.WriteFile(regMapPath, b, 0o644); err != nil {
+				t.Fatalf("write registry map: %v", err)
+			}
+		}
+
+		// Configure mock registry so staging serves Candidate A while destination tag ALREADY serves wrong 1.0.1 image B on every read.
+		writeRegMap(map[string]string{
+			stagingCandidateURI: manifestA,
+			mockImage101:        manifestB,
+		})
+
+		// Confirm BOTH consecutive reads of the destination tag return B (the exact condition that defeated self-referential reads).
+		for readNum := 1; readNum <= 2; readNum++ {
+			c := exec.Command(filepath.Join(shimDir, "docker"), "buildx", "imagetools", "inspect", "--raw", mockImage101)
+			c.Env = append(os.Environ(), "MOCK_REGISTRY_MAP_FILE="+regMapPath)
+			rawB, err := c.Output()
+			if err != nil {
+				t.Fatalf("destination read #%d failed: %v", readNum, err)
+			}
+			gotSum := sha256.Sum256(rawB)
+			gotDig := "sha256:" + hex.EncodeToString(gotSum[:])
+			if gotDig != digestB {
+				t.Fatalf("destination read #%d returned %s, want %s (B)", readNum, gotDig, digestB)
+			}
+		}
+
+		chartDir101 := filepath.Join(prepared101, "deploy", "helm", "bedrock-guard")
+		candStageDir := t.TempDir()
+		candTgz := filepath.Join(candStageDir, "bedrock-guard-1.0.1.tgz")
+		candChartSha := makeDeterministicChartTgz(t, chartDir101, candTgz, time.Unix(1700000000, 0))
+		candAttestationPath := filepath.Join(candStageDir, "candidate-attestation.json")
+
+		// Step 1: Qualify Candidate A in staging and save candidate-attestation.json.
+		stageOut, stageErr := runVerifyReleaseScript(
+			t, prepared101, shimDir,
+			map[string]string{"MOCK_REGISTRY_MAP_FILE": regMapPath},
+			"--manifest-uri", stagingCandidateURI,
+			"--expected-version", "1.0.1",
+			"--expected-index-digest", digestA,
+			"--chart-tgz", candTgz,
+			"--save-candidate-file", candAttestationPath,
+			"--skip-govulncheck",
+			"--skip-trivy",
+			"--out-dir", candStageDir,
+		)
+		if stageErr != nil {
+			t.Fatalf("qualifying Candidate A in staging failed: %v\n%s", stageErr, stageOut)
+		}
+
+		// Step 2: Destination tag still serves B on every read — verification against saved Candidate A MUST FAIL CLOSED!
+		mismatchOut, mismatchErr := runVerifyReleaseScript(
+			t, prepared101, shimDir,
+			map[string]string{
+				"MOCK_REGISTRY_MAP_FILE": regMapPath,
+				"MOCK_PULLED_CHART_TGZ":  candTgz,
+			},
+			"--require-candidate-digests",
+			"--verify-delivered-tag",
+			"--from-candidate-file", candAttestationPath,
+			"--manifest-uri", mockImage101,
+			"--chart-oci-uri", mockChartOCI,
+			"--skip-govulncheck",
+			"--skip-trivy",
+			"--out-dir", t.TempDir(),
+		)
+		if mismatchErr == nil {
+			t.Fatalf("expected destination serving B to fail against saved Candidate A (%s vs %s), but exited 0:\n%s", digestB, digestA, mismatchOut)
+		}
+		wantMismatchMsg := fmt.Sprintf("remote manifest index digest '%s' does not match expected candidate digest '%s'", digestB, digestA)
+		if !strings.Contains(mismatchOut, wantMismatchMsg) {
+			t.Fatalf("expected mismatch message %q, got:\n%s", wantMismatchMsg, mismatchOut)
+		}
+
+		// Step 3: Self-referential candidate attestation (qualifying destination tag against itself) MUST ALSO FAIL CLOSED!
+		selfRefAttestation := filepath.Join(t.TempDir(), "self-ref-candidate.json")
+		_, selfStageErr := runVerifyReleaseScript(
+			t, prepared101, shimDir,
+			map[string]string{"MOCK_REGISTRY_MAP_FILE": regMapPath},
+			"--manifest-uri", mockImage101,
+			"--expected-version", "1.0.1",
+			"--chart-tgz", candTgz,
+			"--save-candidate-file", selfRefAttestation,
+			"--skip-govulncheck",
+			"--skip-trivy",
+			"--out-dir", t.TempDir(),
+		)
+		if selfStageErr != nil {
+			t.Fatalf("setup self-ref attestation: %v", selfStageErr)
+		}
+		selfVerifyOut, selfVerifyErr := runVerifyReleaseScript(
+			t, prepared101, shimDir,
+			map[string]string{
+				"MOCK_REGISTRY_MAP_FILE": regMapPath,
+				"MOCK_PULLED_CHART_TGZ":  candTgz,
+			},
+			"--require-candidate-digests",
+			"--verify-delivered-tag",
+			"--from-candidate-file", selfRefAttestation,
+			"--manifest-uri", mockImage101,
+			"--chart-oci-uri", mockChartOCI,
+			"--skip-govulncheck",
+			"--skip-trivy",
+			"--out-dir", t.TempDir(),
+		)
+		if selfVerifyErr == nil || !strings.Contains(selfVerifyOut, "is identical to candidateManifestUri") {
+			t.Fatalf("expected self-referential destination attestation to fail closed, got err=%v:\n%s", selfVerifyErr, selfVerifyOut)
+		}
+
+		// Step 4: Promote exact Candidate A index to destination tag, then verify delivered tag passes against Candidate A attestation!
+		writeRegMap(map[string]string{
+			stagingCandidateURI: manifestA,
+			mockImage101:        manifestA,
+		})
+		deliveredOutDir := t.TempDir()
+		deliveredOut, deliveredErr := runVerifyReleaseScript(
+			t, prepared101, shimDir,
+			map[string]string{
+				"MOCK_REGISTRY_MAP_FILE": regMapPath,
+				"MOCK_PULLED_CHART_TGZ":  candTgz,
+			},
+			"--require-candidate-digests",
+			"--verify-delivered-tag",
+			"--from-candidate-file", candAttestationPath,
+			"--manifest-uri", mockImage101,
+			"--chart-oci-uri", mockChartOCI,
+			"--skip-govulncheck",
+			"--skip-trivy",
+			"--out-dir", deliveredOutDir,
+		)
+		if deliveredErr != nil {
+			t.Fatalf("delivered tag verification after promoting Candidate A failed: %v\n%s", deliveredErr, deliveredOut)
+		}
+		var deliveredReport struct {
+			VerificationMode             string `json:"verificationMode"`
+			DeliveredTagVerified         bool   `json:"deliveredTagVerified"`
+			ManifestIndexDigest          string `json:"manifestIndexDigest"`
+			ExpectedIndexDigest          string `json:"expectedIndexDigest"`
+			CandidateIndexDigestVerified bool   `json:"candidateIndexDigestVerified"`
+			PulledChartSha256            string `json:"pulledChartSha256"`
+			CandidateChartDigestVerified bool   `json:"candidateChartDigestVerified"`
+			OciChartLayerByteIdentical   bool   `json:"ociChartLayerByteIdentical"`
+		}
+		delivBytes, err := os.ReadFile(filepath.Join(deliveredOutDir, "release-gate-report.json"))
+		if err != nil {
+			t.Fatalf("read delivered report: %v", err)
+		}
+		if err := json.Unmarshal(delivBytes, &deliveredReport); err != nil {
+			t.Fatalf("unmarshal delivered report: %v", err)
+		}
+		if deliveredReport.VerificationMode != "delivered_tag" ||
+			!deliveredReport.DeliveredTagVerified ||
+			deliveredReport.ManifestIndexDigest != digestA ||
+			deliveredReport.ExpectedIndexDigest != digestA ||
+			!deliveredReport.CandidateIndexDigestVerified ||
+			deliveredReport.PulledChartSha256 != candChartSha ||
+			!deliveredReport.CandidateChartDigestVerified ||
+			!deliveredReport.OciChartLayerByteIdentical {
+			t.Fatalf("unexpected delivered report after promoting Candidate A:\n%s", string(delivBytes))
+		}
+	})
+
+	// 7. Static guard on generated instructions, deployment runbook, and CI workflow:
+	//    None may compute expected index digests by reading the destination tag after push.
+	t.Run("promotion_pipelines_never_derive_expected_digest_by_reading_destination_tag", func(t *testing.T) {
+		for _, rel := range []string{
+			"scripts/prepare-marketplace-release.sh",
+			"AWS_MARKETPLACE_DEPLOYMENT.md",
+			".github/workflows/ci.yml",
+		} {
+			raw, err := os.ReadFile(filepath.Join(srcRoot, rel))
+			if err != nil {
+				t.Fatalf("read %s: %v", rel, err)
+			}
+			txt := string(raw)
+			if strings.Contains(txt, "imagetools inspect --raw") {
+				t.Fatalf("%s must not derive expected candidate digest via 'imagetools inspect --raw' on a pushed tag", rel)
+			}
+			for _, requiredToken := range []string{
+				"--metadata-file",
+				"--save-candidate-file",
+				"docker buildx imagetools create",
+				"--verify-delivered-tag",
+				"--from-candidate-file",
+			} {
+				if !strings.Contains(txt, requiredToken) {
+					t.Fatalf("%s missing required two-stage digest promotion token %q", rel, requiredToken)
+				}
+			}
 		}
 	})
 }
