@@ -1062,13 +1062,16 @@ func TestVerifyReleaseArtifactsScriptFalsePositiveAndNegativeGuards(t *testing.T
 				t.Fatalf("read %s: %v", rel, err)
 			}
 			txt := string(raw)
+			if strings.Contains(txt, "docker buildx imagetools create") {
+				t.Fatalf("%s must use 'crane copy' instead of 'docker buildx imagetools create' (which corrupts immutable ECR tags)", rel)
+			}
 			if strings.Contains(txt, "imagetools inspect --raw") {
 				t.Fatalf("%s must not derive expected candidate digest via 'imagetools inspect --raw' on a pushed tag", rel)
 			}
 			for _, requiredToken := range []string{
 				"--metadata-file",
 				"--save-candidate-file",
-				"docker buildx imagetools create",
+				"crane copy",
 				"--verify-delivered-tag",
 				"--from-candidate-file",
 			} {
@@ -1207,7 +1210,7 @@ if [[ "${1:-}" == "buildx" && "${2:-}" == "build" ]]; then
 fi
 
 if [[ "${1:-}" == "buildx" && "${2:-}" == "imagetools" && "${3:-}" == "create" ]]; then
-  echo "ACTION:promote_imagetools_create" >> "${MOCK_ACTION_LOG}"
+  echo "ACTION:promote_crane_copy" >> "${MOCK_ACTION_LOG}"
   touch "${MOCK_STATE_DIR}/promoted-image"
   exit 0
 fi
@@ -1283,6 +1286,19 @@ exit 2
 `, shimDir, amd64Bin, arm64Bin, digestA, realGit)
 	if err := os.WriteFile(filepath.Join(shimDir, "docker"), []byte(dockerShim), 0o755); err != nil {
 		t.Fatalf("write docker shim: %v", err)
+	}
+	craneShim := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "copy" ]]; then
+  echo "ACTION:promote_crane_copy" >> "${MOCK_ACTION_LOG}"
+  touch "${MOCK_STATE_DIR}/promoted-image"
+  exit 0
+fi
+echo "unexpected crane args: $*" >&2
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(shimDir, "crane"), []byte(craneShim), 0o755); err != nil {
+		t.Fatalf("write crane shim: %v", err)
 	}
 
 	trivyShim := `#!/usr/bin/env bash
@@ -1842,7 +1858,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				t.Fatalf("[%s] expected failed qualification containing 'CRITICAL CVE in staging candidate', got err=%v:\n%s", ep, qualRes.runErr, qualRes.out)
 			}
 			for _, forbidden := range []string{
-				"ACTION:promote_imagetools_create",
+				"ACTION:promote_crane_copy",
 				"ACTION:promote_helm_push",
 				"ACTION:git_add",
 				"ACTION:git_commit",
@@ -1873,7 +1889,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 					t.Fatalf("[%s/%s] expected precheck failure containing %q, got err=%v:\n%s", ep, preMode.mode, preMode.want, preRes.runErr, preRes.out)
 				}
 				for _, forbidden := range []string{
-					"ACTION:promote_imagetools_create",
+					"ACTION:promote_crane_copy",
 					"ACTION:promote_helm_push",
 					"ACTION:git_add",
 					"ACTION:git_commit",
@@ -1942,7 +1958,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				t.Fatalf("[%s] expected pre-promotion file drift to abort, got err=%v:\n%s", ep, prePromDriftRes.runErr, prePromDriftRes.out)
 			}
 			for _, forbidden := range []string{
-				"ACTION:promote_imagetools_create",
+				"ACTION:promote_crane_copy",
 				"ACTION:promote_helm_push",
 				"ACTION:git_add",
 				"ACTION:git_commit",
@@ -2120,7 +2136,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				t.Fatalf("[%s] expected verify-pre-promote to reject pending merge, got err=%v:\n%s", ep, prePromMergeRes.runErr, prePromMergeRes.out)
 			}
 			for _, forbidden := range []string{
-				"ACTION:promote_imagetools_create",
+				"ACTION:promote_crane_copy",
 				"ACTION:promote_helm_push",
 				"ACTION:git_add",
 				"ACTION:git_commit",
@@ -2174,7 +2190,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				"ACTION:go_test",
 				"ACTION:docker_buildx_build_staging",
 				"ACTION:govulncheck",
-				"ACTION:promote_imagetools_create",
+				"ACTION:promote_crane_copy",
 				"ACTION:promote_helm_push",
 				"ACTION:govulncheck",
 				"ACTION:git_add",
@@ -2295,7 +2311,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			"ACTION:go_test",
 			"ACTION:docker_buildx_build_staging",
 			"ACTION:govulncheck",
-			"ACTION:promote_imagetools_create",
+			"ACTION:promote_crane_copy",
 			"ACTION:promote_helm_push",
 			"ACTION:govulncheck",
 		}

@@ -145,9 +145,9 @@ Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` 
   python3 ./scripts/release-state-guard.py verify-pre-promote \
     --snapshot-file "${RELEASE_SNAPSHOT_FILE}"
 
-  docker buildx imagetools create \
-    -t "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
-    "${STAGING_IMAGE_REPO}@${CANDIDATE_BUILD_DIGEST}"
+  crane copy \
+    "${STAGING_IMAGE_REPO}@${CANDIDATE_BUILD_DIGEST}" \
+    "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>"
   helm push "${CANDIDATE_DIR}/bedrock-guard-<VERSION>.tgz" \
     "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts"
 
@@ -259,16 +259,16 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 
 ---
 
-### 3.2 Version Information (`v1.0.2`)
+### 3.2 Version Information (`v1.0.3`)
 
 - **Version title** *(5 / 64 chars max)*:
   ```text
-  1.0.2
+  1.0.3
   ```
 - **Release notes**:
   ```text
-  v1.0.2 AWS Marketplace release of Bedrock Guard:
-  - True Multi-Arch Container (linux/amd64 & linux/arm64): Native EM_X86_64 and EM_AARCH64 distroless binaries verified on x86_64 and AWS Graviton (ECS Fargate, Amazon EKS, and EC2 Docker). Replaces v1.0.0 (whose arm64 layer shipped an x86-64 binary) and supersedes tag 1.0.1 (which was unusable due to an OCI attestation manifest push error).
+  v1.0.3 AWS Marketplace release of Bedrock Guard:
+  - True Multi-Arch Container (linux/amd64 & linux/arm64): Native EM_X86_64 and EM_AARCH64 distroless binaries verified on x86_64 and AWS Graviton (ECS Fargate, Amazon EKS, and EC2 Docker). First true multi-arch release; replaces v1.0.0 (whose arm64 layer shipped an x86-64 binary) and supersedes unusable ECR tags 1.0.1 and 1.0.2 (which were corrupted by BuildKit provenance attestations and cross-registry imagetools create on immutable ECR).
   - Long-Stream & Rolling-Upgrade Resilience: CloudFormation InternalALB configures AlbIdleTimeoutSeconds (default 300s) to prevent silent 60s stream cut-offs, paired with 60s target deregistration, BG_DRAIN_DELAY readiness draining, and BG_SHUTDOWN_TIMEOUT=55s graceful SIGTERM stream completion.
   - Clean-Buyer Docs & Defaults: Fixes Helm Service DNS (bedrock-guard-bedrock-guard.bedrock-guard.svc.cluster.local:8080), defaults Helm replicaCount to 1 with in-memory ledger (DynamoDB for >1), documents EC2 IMDSv2 hop-limit / credential passing, CloudFormation private subnets with NAT egress, node ECR pull auth, and direct vs inference-profile model IDs.
   - Multimodal, Claude Code & Dec 2026 Model Catalog: Base64 image/PDF translation across Anthropic (/v1/messages) and OpenAI (/v1/chat/completions), /v1/messages/count_tokens support, X-Bedrock-Guard-Pricing transparency header, and embedded pricing for Claude, Nova, Llama, and Embeddings models.
@@ -280,7 +280,7 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 
 - **Delivery method:** `Container image`
 - **Supported services:** `Amazon ECS`, `Amazon EKS`, `Amazon ECS Anywhere`, `Amazon EKS Anywhere / Self-managed Kubernetes`
-- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2`
+- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.3`
 - **Delivery option title** *(56 / 72 chars max)*:
   ```text
   Bedrock Guard Container Image (ECS Fargate, EKS, Docker)
@@ -296,7 +296,7 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
   ```text
   1. Authenticate and pull the subscribed multi-arch image (linux/amd64 & linux/arm64) from AWS Marketplace ECR:
      aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
-     docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2
+     docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.3
 
   2A. Path A - Standalone Docker (requires IAM credentials with bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream):
      - On EC2 with an instance role on default bridge networking, raise IMDSv2 hop limit to 2 so the container can reach IMDS:
@@ -309,14 +309,14 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
        -e BG_FAILOVER_TARGETS="eu-west-2,eu:eu-central-1,eu:eu-west-1" \
        -e BG_BUDGET_HOURLY_USD=25.00 \
        -e BG_BUDGET_DAILY_USD=200.00 \
-       709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2
+       709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.3
 
   2B. Path B - 2-Replica ECS Fargate + Internal ALB + DynamoDB via CloudFormation (requires VpcId and two PRIVATE subnets with NAT Gateway egress; AssignPublicIp is DISABLED):
      curl -fsSLO https://raw.githubusercontent.com/elbourne12345/bedrock-guard/main/deploy/cloudformation/fargate.yaml
      aws cloudformation deploy --stack-name bedrock-guard --template-file fargate.yaml \
        --capabilities CAPABILITY_IAM \
        --parameter-overrides VpcId=<VPC_ID> PrivateSubnets=<PRIVATE_SUBNET_1>,<PRIVATE_SUBNET_2> \
-         ContainerImageUri=709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2
+         ContainerImageUri=709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.3
      ENDPOINT=$(aws cloudformation describe-stacks --stack-name bedrock-guard \
        --query "Stacks[0].Outputs[?OutputKey=='BedrockRuntimeEndpointUrl'].OutputValue" --output text)
 
@@ -336,8 +336,8 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 
 - **Delivery method:** `Helm chart`
 - **Supported services:** `Amazon EKS`, `Amazon EKS Anywhere / Self-managed Kubernetes`
-- **Helm chart URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard:1.0.2`
-- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.2`
+- **Helm chart URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard:1.0.3`
+- **Container image URI:** `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.3`
 - **Delivery option title** *(40 / 72 chars max)*:
   ```text
   Bedrock Guard Helm Chart for Amazon EKS
@@ -361,7 +361,7 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
   3. Install the chart (default replicaCount=1 uses the in-memory budget ledger; for replicaCount > 1 add --set env.BG_STATE_BACKEND=dynamodb --set env.BG_DYNAMODB_TABLE=<TABLE_NAME> and table-scoped DynamoDB permissions):
      helm install bedrock-guard \
        oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard \
-       --version 1.0.2 \
+       --version 1.0.3 \
        --namespace bedrock-guard --create-namespace \
        --set replicaCount=1 \
        --set env.BG_PRIMARY_REGION=eu-west-2 \

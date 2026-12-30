@@ -599,9 +599,9 @@ Next fail-fast release publication (run ./scripts/publish-marketplace-release.sh
   python3 ./scripts/release-state-guard.py verify-pre-promote \\
     --snapshot-file "\${RELEASE_SNAPSHOT_FILE}"
 
-  docker buildx imagetools create \\
-    -t "${IMAGE_URI}" \\
-    "\${STAGING_IMAGE_REPO}@\${CANDIDATE_BUILD_DIGEST}"
+  crane copy \\
+    "\${STAGING_IMAGE_REPO}@\${CANDIDATE_BUILD_DIGEST}" \\
+    "${IMAGE_URI}"
   helm push "\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \\
     "${CHART_OCI_PREFIX}"
 

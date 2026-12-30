@@ -89,6 +89,7 @@ jobs:
           mkdir -p /tmp/bg-candidate-stage
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
+            --provenance=false --sbom=false \
             --build-arg RELEASE_VERSION="${REL_VER}" \
             --metadata-file /tmp/bg-candidate-stage/build-metadata.json \
             -t "127.0.0.1:5001/staging/bedrock-guard:${REL_VER}-candidate" \
@@ -114,9 +115,10 @@ jobs:
             --skip-govulncheck \
             --skip-trivy \
             --out-dir /tmp/bg-prepush-check
-          docker buildx imagetools create \
-            -t "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
-            "127.0.0.1:5001/staging/bedrock-guard@${CANDIDATE_BUILD_DIGEST}"
+          command -v crane >/dev/null 2>&1 || go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+          crane copy --insecure \
+            "127.0.0.1:5001/staging/bedrock-guard@${CANDIDATE_BUILD_DIGEST}" \
+            "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}"
           helm push --plain-http "/tmp/bg-candidate-stage/bedrock-guard-${REL_VER}.tgz" oci://127.0.0.1:5000/beaconmind/charts
 
           # 3. Verify the delivered destination tag (:5000) against the saved pre-promotion candidate attestation from :5001.

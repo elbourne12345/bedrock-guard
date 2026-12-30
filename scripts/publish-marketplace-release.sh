@@ -13,7 +13,7 @@ set -euo pipefail
 #      both child platform digests + per-platform Trivy/SBOMs + single Helm .tgz (--save-candidate-file).
 #   3. Verifies Marketplace destination tag is confirmed unused (--check-tag-unused), rechecks
 #      prepared file hashes + base HEAD (verify-pre-promote), then promotes the exact tested OCI
-#      index by digest (imagetools create) and saved Helm .tgz (helm push).
+#      index by digest (crane copy) and saved Helm .tgz (helm push).
 #   4. Verifies delivered Marketplace tag & OCI chart layer against saved candidate-attestation.json.
 #   5. Verifies the exact staged Git index snapshot against the recorded pre-test SHA-256 hashes
 #      (preserving operator edits and stopping Git publication on drift), commits only the 6
@@ -184,9 +184,9 @@ test "${CANDIDATE_BUILD_DIGEST}" != "null"
 python3 ./scripts/release-state-guard.py verify-pre-promote \
   --snapshot-file "${RELEASE_SNAPSHOT_FILE}"
 
-docker buildx imagetools create \
-  -t "${IMAGE_URI}" \
-  "${STAGING_IMAGE_REPO}@${CANDIDATE_BUILD_DIGEST}"
+crane copy \
+  "${STAGING_IMAGE_REPO}@${CANDIDATE_BUILD_DIGEST}" \
+  "${IMAGE_URI}"
 helm push "${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \
   "${CHART_OCI_PREFIX}"
 

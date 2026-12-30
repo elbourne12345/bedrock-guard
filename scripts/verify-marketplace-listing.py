@@ -290,7 +290,7 @@ def main() -> int:
     parser.add_argument("--audit-live", action="store_true", help="Inspect live AWS Marketplace Catalog entity via boto3")
     parser.add_argument("--entity-id", default="prod-cf5t4jswonwty", help="AWS Marketplace ContainerProduct EntityId")
     parser.add_argument("--seller-alias", default="beaconmind", help="AWS Marketplace ECR seller alias")
-    parser.add_argument("--target-version", default="1.0.2", help="Target SemVer release for ChangeSet generation")
+    parser.add_argument("--target-version", default="1.0.3", help="Target SemVer release for ChangeSet generation")
     parser.add_argument("--emit-changeset-json", default="", help="Optional path to write generated ChangeSet JSON")
     parser.add_argument("--fail-on-live-findings", action="store_true", help="Exit non-zero if live entity still has findings")
     args = parser.parse_args()
