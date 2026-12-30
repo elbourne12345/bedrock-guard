@@ -41,6 +41,7 @@ type targetState struct {
 	cfg           config.TargetConfig
 	mu            sync.Mutex
 	openUntil     time.Time
+	cooldownGen   uint64
 	consecErrors  int
 	totalReqs     atomic.Int64
 	total429      atomic.Int64
@@ -53,11 +54,20 @@ func (ts *targetState) isAvailable(now time.Time) bool {
 	return !now.Before(ts.openUntil)
 }
 
-func (ts *targetState) recordSuccess() {
+func (ts *targetState) currentCooldownGen() uint64 {
 	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.cooldownGen
+}
+
+func (ts *targetState) recordSuccess(dispatchGen uint64) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if dispatchGen != ts.cooldownGen {
+		return
+	}
 	ts.consecErrors = 0
 	ts.openUntil = time.Time{}
-	ts.mu.Unlock()
 }
 
 func (ts *targetState) recordRetryableFailure(status int, cooldown time.Duration, now time.Time) {
@@ -69,8 +79,12 @@ func (ts *targetState) recordRetryableFailure(status int, cooldown time.Duration
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.consecErrors++
+	ts.cooldownGen++
 	if status == http.StatusTooManyRequests || status == 529 || ts.consecErrors >= 2 {
-		ts.openUntil = now.Add(cooldown)
+		until := now.Add(cooldown)
+		if until.After(ts.openUntil) {
+			ts.openUntil = until
+		}
 	}
 }
 
@@ -259,6 +273,7 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			}
 		}
 
+		dispatchGen := ts.currentCooldownGen()
 		ts.totalReqs.Add(1)
 		resp, doErr := r.httpClient.Do(req)
 		close(stopWatch)
@@ -298,7 +313,7 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 		if isRetryableStatus(resp.StatusCode) {
 			ts.recordRetryableFailure(resp.StatusCode, rs.cooldownOn429, r.nowFn())
 		} else if resp.StatusCode < 500 {
-			ts.recordSuccess()
+			ts.recordSuccess(dispatchGen)
 		}
 
 		resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancelAttempt}
