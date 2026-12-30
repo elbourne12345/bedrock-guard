@@ -3,12 +3,28 @@ name: Release Artifact Digest Verification
 on:
   workflow_dispatch:
     inputs:
+      release_ref:
+        description: "Prepared release commit SHA or git tag whose VERSION and Chart.yaml match expected_version"
+        required: true
+        type: string
       manifest_uri:
         description: "Pushed multi-arch manifest URI (e.g. 709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.1)"
         required: true
         type: string
       expected_version:
-        description: "Expected SemVer release version embedded in /bedrock-guard (e.g. 1.0.1)"
+        description: "Expected SemVer release version across binary, manifests, and Helm chart (e.g. 1.0.1)"
+        required: true
+        type: string
+      expected_index_digest:
+        description: "Independently recorded candidate multi-arch manifest index digest (sha256:...)"
+        required: true
+        type: string
+      chart_oci_uri:
+        description: "Pushed OCI Helm chart URI (e.g. oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/charts/bedrock-guard)"
+        required: true
+        type: string
+      expected_chart_sha256:
+        description: "Independently recorded SHA-256 of the saved & promoted candidate bedrock-guard-<version>.tgz archive (sha256:...)"
         required: true
         type: string
       aws_role_arn:
@@ -31,6 +47,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref }}
+
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.x"
@@ -42,11 +61,12 @@ jobs:
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
 
-      - name: Docker login to target ECR registry (when aws_role_arn is provided)
+      - name: Docker and Helm OCI login to target ECR registry (when aws_role_arn is provided)
         if: ${{ inputs.aws_role_arn != '' }}
         run: |
           REG_HOST="${MANIFEST_URI%%/*}"
           aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${REG_HOST}"
+          aws ecr get-login-password --region "${AWS_REGION}" | helm registry login --username AWS --password-stdin "${REG_HOST}"
         env:
           MANIFEST_URI: ${{ inputs.manifest_uri }}
           AWS_REGION: ${{ inputs.aws_region }}
@@ -57,14 +77,19 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
 
-      - name: Extract binary from every pushed child platform digest, verify ELF + version + Trivy + SBOM, and record digests
+      - name: Verify release commit, per-platform child digests, per-platform Trivy/SBOM, and candidate index/chart digests
         run: |
           ./scripts/verify-release-artifacts.sh \
+            --require-clean-git-commit \
+            --require-candidate-digests \
             --manifest-uri "${MANIFEST_URI}" \
             --expected-version "${EXPECTED_VERSION}" \
+            --expected-index-digest "${EXPECTED_INDEX_DIGEST}" \
+            --chart-oci-uri "${CHART_OCI_URI}" \
+            --expected-chart-sha256 "${EXPECTED_CHART_SHA256}" \
             --out-dir /tmp/pushed-release-gates
           {
-            echo "## Pushed Multi-Arch Release Verification"
+            echo "## Pushed Multi-Arch & Helm OCI Release Verification"
             echo ""
             echo '```json'
             cat /tmp/pushed-release-gates/release-gate-report.json
@@ -73,13 +98,17 @@ jobs:
         env:
           MANIFEST_URI: ${{ inputs.manifest_uri }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_INDEX_DIGEST: ${{ inputs.expected_index_digest }}
+          CHART_OCI_URI: ${{ inputs.chart_oci_uri }}
+          EXPECTED_CHART_SHA256: ${{ inputs.expected_chart_sha256 }}
 
-      - name: Upload digest attestation & SPDX SBOM artifacts
+      - name: Upload digest attestation, per-platform SPDX SBOMs, and verified Helm chart archive
         uses: actions/upload-artifact@v4
         with:
           name: release-gate-attestation-${{ inputs.expected_version }}
           path: |
             /tmp/pushed-release-gates/release-gate-report.json
-            /tmp/pushed-release-gates/sbom.spdx.json
-            /tmp/pushed-release-gates/bedrock-guard-*.tgz
+            /tmp/pushed-release-gates/sbom-linux-amd64.spdx.json
+            /tmp/pushed-release-gates/sbom-linux-arm64.spdx.json
+            /tmp/pushed-release-gates/bedrock-guard-${{ inputs.expected_version }}.tgz
           if-no-files-found: error

@@ -84,26 +84,35 @@ aws ecr get-login-password --region us-east-1 | \
 aws ecr get-login-password --region us-east-1 | \
   helm registry login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
 
-# Confirm target tag is unused (never overwrite a published tag), then build & push multi-arch image
+# Confirm target tag is confirmed absent, package candidate Helm chart once, and push that exact saved .tgz archive
+CANDIDATE_DIR="/tmp/bedrock-guard-candidate-<VERSION>"
 ./scripts/verify-release-artifacts.sh \
   --check-tag-unused "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
+  --expected-version "<VERSION>" \
+  --out-dir "${CANDIDATE_DIR}" \
   --skip-govulncheck --skip-trivy
+CANDIDATE_CHART="${CANDIDATE_DIR}/bedrock-guard-<VERSION>.tgz"
+CANDIDATE_CHART_SHA="sha256:$(sha256sum "${CANDIDATE_CHART}" | awk '{print $1}')"
+helm push "${CANDIDATE_CHART}" \
+  "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts"
 
 docker buildx create --use --name bg-mp-builder 2>/dev/null || true
 docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg RELEASE_VERSION="<VERSION>" \
   -t "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
   --push .
+CANDIDATE_INDEX_DIGEST="sha256:$(docker buildx imagetools inspect --raw "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" | sha256sum | awk '{print $1}')"
 
-# Extract /bedrock-guard from every pushed child digest and verify ELF machine + embedded version + Trivy + SBOM
+# Extract /bedrock-guard from every pushed child digest, run per-platform Trivy/SBOM, and verify index + pulled OCI chart digests
 ./scripts/verify-release-artifacts.sh \
+  --require-candidate-digests \
   --manifest-uri "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
-  --expected-version "<VERSION>"
-
-# Package & push Helm chart
-helm package ./deploy/helm/bedrock-guard -d /tmp
-helm push "/tmp/bedrock-guard-<VERSION>.tgz" \
-  "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts"
+  --expected-version "<VERSION>" \
+  --expected-index-digest "${CANDIDATE_INDEX_DIGEST}" \
+  --chart-tgz "${CANDIDATE_CHART}" \
+  --chart-oci-uri "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard" \
+  --expected-chart-sha256 "${CANDIDATE_CHART_SHA}" \
+  --out-dir "${CANDIDATE_DIR}/verified"
 
 # Commit and push synchronized release pin once artifacts are live in Marketplace ECR
 git add VERSION cmd/bedrock-guard/main.go deploy/cloudformation/fargate.yaml deploy/helm/bedrock-guard/Chart.yaml deploy/helm/bedrock-guard/values.yaml deploy/terraform/main.tf

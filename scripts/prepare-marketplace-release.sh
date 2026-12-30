@@ -536,17 +536,31 @@ go test -race -count=1 "${REPO_ROOT}/..."
 aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin ${REGISTRY_HOST}
 aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin ${REGISTRY_HOST}
 
-# 2. Verify target tag does not already exist, then build and push multi-arch (linux/amd64 + linux/arm64) distroless image
-"${REPO_ROOT}/scripts/verify-release-artifacts.sh" --check-tag-unused ${IMAGE_URI} --skip-govulncheck --skip-trivy
+# 2. Confirm target tag is confirmed absent, package & save candidate Helm chart once, and push both artifacts
+CANDIDATE_DIR="/tmp/bedrock-guard-candidate-${VERSION}"
+"${REPO_ROOT}/scripts/verify-release-artifacts.sh" \\
+  --check-tag-unused ${IMAGE_URI} \\
+  --expected-version ${VERSION} \\
+  --out-dir "\${CANDIDATE_DIR}" \\
+  --skip-govulncheck --skip-trivy
+CANDIDATE_CHART="\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz"
+CANDIDATE_CHART_SHA="sha256:\$(sha256sum "\${CANDIDATE_CHART}" | awk '{print \$1}')"
+helm push "\${CANDIDATE_CHART}" ${CHART_OCI_PREFIX}
+
 docker buildx build --platform linux/amd64,linux/arm64 \\
   --build-arg RELEASE_VERSION=${VERSION} \\
   -t ${IMAGE_URI} \\
   --push "${REPO_ROOT}"
+CANDIDATE_INDEX_DIGEST="sha256:\$(docker buildx imagetools inspect --raw ${IMAGE_URI} | sha256sum | awk '{print \$1}')"
 
-# 3. Extract and verify ELF architecture + packaged executable version from every pushed child digest
-"${REPO_ROOT}/scripts/verify-release-artifacts.sh" --manifest-uri ${IMAGE_URI} --expected-version ${VERSION}
-
-# 4. (Optional, if publishing Helm / Amazon EKS Add-on delivery option) Package and push Helm chart
-helm package "${REPO_ROOT}/deploy/helm/bedrock-guard" -d /tmp
-helm push "/tmp/bedrock-guard-${VERSION}.tgz" ${CHART_OCI_PREFIX}
+# 3. Verify every pushed child platform digest (ELF + version + per-platform Trivy/SBOM) and compare index + pulled OCI chart digests
+"${REPO_ROOT}/scripts/verify-release-artifacts.sh" \\
+  --require-candidate-digests \\
+  --manifest-uri ${IMAGE_URI} \\
+  --expected-version ${VERSION} \\
+  --expected-index-digest "\${CANDIDATE_INDEX_DIGEST}" \\
+  --chart-tgz "\${CANDIDATE_CHART}" \\
+  --chart-oci-uri ${CHART_OCI_PREFIX}/bedrock-guard \\
+  --expected-chart-sha256 "\${CANDIDATE_CHART_SHA}" \\
+  --out-dir "\${CANDIDATE_DIR}/verified"
 EOF

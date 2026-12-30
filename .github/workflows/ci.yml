@@ -76,34 +76,51 @@ jobs:
           )
           rm -rf "$TMP_REL"
 
-      - name: Push multi-arch manifest index to local OCI registry & verify every pushed child platform digest + ELF + binary version
+      - name: Push multi-arch image index + saved Helm chart to OCI registry & verify per-platform child digests, Trivy, SBOMs, and candidate digests
         run: |
+          curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
           REL_VER="$(tr -d ' \t\r\n' < VERSION)"
           docker run -d --name bg-oci-reg -p 127.0.0.1:5000:5000 registry:2
           docker buildx create --name bg-multi --driver docker-container --driver-opt network=host --use
+
+          # 1. Confirm unused tag check passes on an absent tag before pushing
+          ./scripts/verify-release-artifacts.sh \
+            --check-tag-unused "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
+            --expected-version "${REL_VER}" \
+            --skip-govulncheck \
+            --skip-trivy \
+            --out-dir /tmp/bg-candidate-stage
+
+          # 2. Save exact candidate chart archive & SHA-256 from Stage 1 and promote it without repackaging
+          CANDIDATE_CHART="/tmp/bg-candidate-stage/bedrock-guard-${REL_VER}.tgz"
+          CANDIDATE_CHART_SHA="sha256:$(sha256sum "$CANDIDATE_CHART" | awk '{print $1}')"
+          helm push --plain-http "$CANDIDATE_CHART" oci://127.0.0.1:5000/beaconmind/charts
+
+          # 3. Build & push multi-arch manifest index and record candidate index digest
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
             --build-arg RELEASE_VERSION="${REL_VER}" \
             -t "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
             --push .
+          CANDIDATE_INDEX_DIGEST="sha256:$(docker buildx imagetools inspect --raw "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" | sha256sum | awk '{print $1}')"
+
+          # 4. Run full release gate (clean git commit, child-digest ELF + version, per-platform Trivy + SBOMs, index & OCI chart digest equality)
           ./scripts/verify-release-artifacts.sh \
+            --require-clean-git-commit \
+            --require-candidate-digests \
+            --helm-plain-http \
             --manifest-uri "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
             --expected-version "${REL_VER}" \
+            --expected-index-digest "${CANDIDATE_INDEX_DIGEST}" \
+            --chart-tgz "${CANDIDATE_CHART}" \
+            --chart-oci-uri "oci://127.0.0.1:5000/beaconmind/charts/bedrock-guard" \
+            --expected-chart-sha256 "${CANDIDATE_CHART_SHA}" \
             --skip-govulncheck \
-            --skip-trivy \
             --out-dir /tmp/bg-release-gates
+          test -s /tmp/bg-release-gates/sbom-linux-amd64.spdx.json
+          test -s /tmp/bg-release-gates/sbom-linux-arm64.spdx.json
           cat /tmp/bg-release-gates/release-gate-report.json
+
           docker buildx use default
           docker buildx rm bg-multi
           docker rm -f bg-oci-reg
-
-      - name: Trivy image vulnerability scan (0 High/Critical) & SPDX SBOM generation across both platforms
-        run: |
-          REL_VER="$(tr -d ' \t\r\n' < VERSION)"
-          docker buildx build --platform linux/amd64 --build-arg RELEASE_VERSION="${REL_VER}" --load -t bedrock-guard:ci-amd64 .
-          docker buildx build --platform linux/arm64 --build-arg RELEASE_VERSION="${REL_VER}" --load -t bedrock-guard:ci-arm64 .
-          curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
-          trivy image --severity HIGH,CRITICAL --exit-code 1 bedrock-guard:ci-amd64
-          trivy image --severity HIGH,CRITICAL --exit-code 1 bedrock-guard:ci-arm64
-          trivy image --format spdx-json --output /tmp/bg-release-gates/sbom-amd64.spdx.json bedrock-guard:ci-amd64
-          test -s /tmp/bg-release-gates/sbom-amd64.spdx.json
