@@ -142,10 +142,17 @@ type Sink struct {
 	path     string
 	scrubPII bool
 	redactor *Redactor
-	mu       sync.Mutex
+	writeMu  *sync.Mutex
 }
 
 func NewSink(path string, scrubPII bool) (*Sink, error) {
+	return ReconfigureSink(nil, path, scrubPII)
+}
+
+// ReconfigureSink validates and prepares a capture Sink for initial startup or SIGHUP reload.
+// When the target path is unchanged from prev, it shares the underlying file write mutex and
+// pseudonym Redactor map while applying the updated scrubPII setting race-freely.
+func ReconfigureSink(prev *Sink, path string, scrubPII bool) (*Sink, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, nil
@@ -158,11 +165,34 @@ func NewSink(path string, scrubPII bool) (*Sink, error) {
 		return nil, err
 	}
 	_ = f.Close()
+	if prev != nil && prev.path == path {
+		return &Sink{
+			path:     path,
+			scrubPII: scrubPII,
+			redactor: prev.redactor,
+			writeMu:  prev.writeMu,
+		}, nil
+	}
 	return &Sink{
 		path:     path,
 		scrubPII: scrubPII,
 		redactor: NewRedactor(),
+		writeMu:  &sync.Mutex{},
 	}, nil
+}
+
+func (s *Sink) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.path
+}
+
+func (s *Sink) ScrubPII() bool {
+	if s == nil {
+		return false
+	}
+	return s.scrubPII
 }
 
 func openSecureCaptureFile(path string) (*os.File, error) {
@@ -245,8 +275,8 @@ func (s *Sink) Record(operation, modelID string, rawReq []byte, turn map[string]
 	}
 	line = append(line, '\n')
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	f, err := openSecureCaptureFile(s.path)
 	if err != nil {
 		return err

@@ -581,3 +581,42 @@ func envOr(k, def string) string {
 	}
 	return def
 }
+
+func normalizeStateForComparison(sc StateConfig) StateConfig {
+	b := strings.ToLower(strings.TrimSpace(sc.Backend))
+	if b == "" {
+		b = "memory"
+	}
+	return StateConfig{
+		Backend:         b,
+		Table:           strings.TrimSpace(sc.Table),
+		Region:          strings.TrimSpace(sc.Region),
+		FlushIntervalMS: sc.FlushIntervalMS,
+		JournalPath:     strings.TrimSpace(sc.JournalPath),
+	}
+}
+
+// ValidateHotReload rejects SIGHUP changes to startup-bound settings (listen socket, primary_region
+// credential/SDK bootstrap, and state.* ledger backend/table/journal/flush wiring) that require a process restart.
+func ValidateHotReload(current, next Config) error {
+	if strings.TrimSpace(current.Listen) != strings.TrimSpace(next.Listen) {
+		return fmt.Errorf("listen address cannot be changed via SIGHUP (%q -> %q); process restart required", current.Listen, next.Listen)
+	}
+	if strings.TrimSpace(current.PrimaryRegion) != strings.TrimSpace(next.PrimaryRegion) {
+		return fmt.Errorf("primary_region cannot be changed via SIGHUP (%q -> %q); process restart required", current.PrimaryRegion, next.PrimaryRegion)
+	}
+	curState := normalizeStateForComparison(current.State)
+	nextState := normalizeStateForComparison(next.State)
+	if curState != nextState {
+		return fmt.Errorf(
+			"state ledger configuration cannot be changed via SIGHUP (backend %q->%q, table %q->%q, region %q->%q, flush_interval_ms %d->%d, journal_path %q->%q); process restart required",
+			curState.Backend, nextState.Backend,
+			curState.Table, nextState.Table,
+			curState.Region, nextState.Region,
+			curState.FlushIntervalMS, nextState.FlushIntervalMS,
+			curState.JournalPath, nextState.JournalPath,
+		)
+	}
+	return nil
+}
+

@@ -217,11 +217,10 @@ func runServe(args []string) {
 					logger.Error("SIGHUP config reload rejected (keeping active config)", "error", rErr)
 					continue
 				}
-				if pErr := cat.WithOverrides(nextCfg.PricingOverrides); pErr != nil {
-					logger.Error("SIGHUP pricing_overrides reload rejected (keeping active config)", "error", pErr)
+				if rErr := srvHandler.TryReloadConfig(nextCfg); rErr != nil {
+					logger.Error("SIGHUP config reload rejected (keeping active config)", "error", rErr)
 					continue
 				}
-				srvHandler.ReloadConfig(nextCfg)
 				logger.Info("SIGHUP configuration reloaded cleanly", "scopes", len(nextCfg.Scopes), "rings", len(nextCfg.ResidencyRings))
 			}
 		}

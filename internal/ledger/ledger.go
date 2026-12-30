@@ -40,6 +40,7 @@ type ReserveRequest struct {
 	SessionID      string
 	ReservedMicros int64
 	Limits         Limits
+	ConfigEpoch    uint64 // Monotonic config generation from Server; prevents pre-reload requests from restoring stale limits
 }
 
 type Rejection struct {
@@ -157,7 +158,9 @@ type MemoryLedger struct {
 	keyLocks               map[string]chan struct{} // Per-key mutexes coordinating strict admissions and in-flight settlement writes
 	closeOnce              sync.Once
 	nowFn                  func() time.Time
+	limitsEpoch            uint64
 	scopeLimits            map[string]Limits
+	knownScopes            map[string]Limits          // Append-only historical scope registry for structural WAL/quarantine key parsing
 	keyWindows             map[string]bucketKeyMeta   // Explicit per-key window classification so opaque session IDs with '|' are never misparsed
 	hourly                 map[string]int64           // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
 	daily                  map[string]int64           // Pure-memory or strict-mode mirror: key = scope + "|d|" + YYYY-MM-DD
@@ -185,7 +188,7 @@ type MemoryLedger struct {
 	seededKeys             map[string]bool            // Keys that have completed at least one confirmed remote balance read
 	mixedVersionConflicts  atomic.Int64               // Cumulative distinct same-(epoch,rev) balance changes observed from legacy unversioned writers
 
-	strictPending        map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
+	strictPending               map[string]*strictAdjustment // Active & failed strict adjustments/compensations keyed by durable ID
 	quarantined                 map[string]*strictAdjustment // Expired (>=24h) WAL entries preserved in .quarantine.json awaiting manual reconciliation
 	quarantinedByScope          map[string]int               // Per-scope unresolved quarantine entry counts
 	quarantinedUnscoped         int                          // Count of quarantined entries whose scope could not be classified
@@ -193,10 +196,10 @@ type MemoryLedger struct {
 	quarantineDirUnsynced       bool                         // True when quarantine persistence or parent-dir fsync failed; blocks trusting/cleaning until dir fsync succeeds
 	quarantineStorageErr        error                        // Unscoped storage failure reading or writing .quarantine.json
 	quarantineErr               error                        // Concise aggregate quarantine error surfaced via Err()
-	unpersistedKeys      map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
-	keySyncErrs          map[string]error             // Unresolved per-key DynamoDB/journal sync errors
-	lastSyncErr          error                        // Most recent unresolved sync error across any key
-	closeErr             error                        // Any error encountered while flushing during Close()
+	unpersistedKeys             map[string]bool              // Keys whose positive batch/surcharge failed local disk journal (fail-closed)
+	keySyncErrs                 map[string]error             // Unresolved per-key DynamoDB/journal sync errors
+	lastSyncErr                 error                        // Most recent unresolved sync error across any key
+	closeErr                    error                        // Any error encountered while flushing during Close()
 
 	ddbClient   DynamoAPI
 	ddbTable    string
@@ -210,17 +213,21 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	limits := make(map[string]Limits, len(cfg.Scopes))
+	known := make(map[string]Limits, len(cfg.Scopes))
 	for name, sc := range cfg.Scopes {
-		limits[name] = Limits{
+		lim := Limits{
 			HourlyMicros:  catalog.USDToMicros(sc.HourlyUSD),
 			DailyMicros:   catalog.USDToMicros(sc.DailyUSD),
 			SessionMicros: catalog.USDToMicros(sc.SessionUSD),
 		}
+		limits[name] = lim
+		known[name] = lim
 	}
 	return &MemoryLedger{
 		nowFn:                  nowFn,
 		keyLocks:               make(map[string]chan struct{}),
 		scopeLimits:            limits,
+		knownScopes:            known,
 		keyWindows:             make(map[string]bucketKeyMeta),
 		hourly:                 make(map[string]int64),
 		daily:                  make(map[string]int64),
@@ -252,6 +259,77 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		keySyncErrs:            make(map[string]error),
 		stopCh:                 make(chan struct{}),
 	}
+}
+
+// Backend returns the active state backend ("dynamodb" or "memory") wired into this ledger instance.
+func (m *MemoryLedger) Backend() string {
+	if m != nil && m.ddbClient != nil {
+		return "dynamodb"
+	}
+	return "memory"
+}
+
+// ReloadScopes publishes an updated scope budget table immediately (including added and removed scopes)
+// so /status, /metrics, and /mcp reflect SIGHUP reloads before any subsequent inference call.
+func (m *MemoryLedger) ReloadScopes(scopes map[string]config.ScopeConfig) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	nextEpoch := m.limitsEpoch + 1
+	m.mu.Unlock()
+	m.ReloadScopesWithEpoch(nextEpoch, scopes)
+}
+
+// ReloadScopesWithEpoch atomically applies scope limits at a monotonic config generation epoch.
+// Any already-running request that snapshotted an older ConfigEpoch (< epoch) cannot overwrite
+// the reloaded limits or resurrect removed scopes when its Reserve() executes.
+func (m *MemoryLedger) ReloadScopesWithEpoch(epoch uint64, scopes map[string]config.ScopeConfig) {
+	if m == nil {
+		return
+	}
+	now := m.nowFn().UTC()
+	hourBucket := now.Format("2006-01-02T15")
+	dayBucket := now.Format("2006-01-02")
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if epoch == 0 {
+		epoch = m.limitsEpoch + 1
+	}
+	if epoch < m.limitsEpoch {
+		return
+	}
+	m.limitsEpoch = epoch
+	next := make(map[string]Limits, len(scopes))
+	for name, sc := range scopes {
+		lim := Limits{
+			HourlyMicros:  catalog.USDToMicros(sc.HourlyUSD),
+			DailyMicros:   catalog.USDToMicros(sc.DailyUSD),
+			SessionMicros: catalog.USDToMicros(sc.SessionUSD),
+		}
+		next[name] = lim
+		m.knownScopes[name] = lim
+		hKey := name + "|h|" + hourBucket
+		dKey := name + "|d|" + dayBucket
+		m.recordTicketWindowsLocked(name, hKey, hourBucket, dKey, dayBucket, "", "")
+		if m.ddbClient != nil && !m.ddbStrict {
+			m.trackedKeys[hKey] = true
+			m.trackedKeys[dKey] = true
+		}
+	}
+	m.scopeLimits = next
+}
+
+func (m *MemoryLedger) syncReserveLimitsLocked(req ReserveRequest) {
+	m.knownScopes[req.Scope] = req.Limits
+	if m.limitsEpoch > 0 {
+		if req.ConfigEpoch > m.limitsEpoch {
+			m.scopeLimits[req.Scope] = req.Limits
+		}
+		return
+	}
+	m.scopeLimits[req.Scope] = req.Limits
 }
 
 // MixedVersionConflicts returns the cumulative number of distinct observed DynamoDB bucket spend changes
@@ -481,7 +559,7 @@ func (m *MemoryLedger) lookupKeyWindowLocked(pk string) (bucketKeyMeta, bool) {
 	if wm, ok := m.keyWindows[pk]; ok {
 		return wm, true
 	}
-	wm, ok := parseStructuralBucketKey(pk, m.scopeLimits)
+	wm, ok := parseStructuralBucketKey(pk, m.knownScopes)
 	if ok {
 		m.keyWindows[pk] = wm
 	}
@@ -860,7 +938,7 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	// 1. Strict DynamoDB mode: TransactWriteItems conditional operation records + per-key barriers are the sole gatekeeper.
 	if m.ddbClient != nil && m.ddbStrict {
 		m.mu.Lock()
-		m.scopeLimits[req.Scope] = req.Limits
+		m.syncReserveLimitsLocked(req)
 		m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 		hasPendingStrict := len(m.strictPending) > 0
 		m.mu.Unlock()
@@ -904,7 +982,7 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 
 	// 3. Pure In-Memory mode (checked against signed int64 overflow).
 	m.mu.Lock()
-	m.scopeLimits[req.Scope] = req.Limits
+	m.syncReserveLimitsLocked(req)
 	m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 
 	if req.Limits.HourlyMicros > 0 {
@@ -981,7 +1059,7 @@ func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveReques
 	var lastSeedErr error
 	for {
 		m.mu.Lock()
-		m.scopeLimits[req.Scope] = req.Limits
+		m.syncReserveLimitsLocked(req)
 		m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 		m.trackedKeys[hKey] = true
 		m.trackedKeys[dKey] = true

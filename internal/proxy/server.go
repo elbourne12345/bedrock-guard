@@ -38,8 +38,10 @@ const (
 )
 
 type Server struct {
+	reloadMu  sync.Mutex
 	cfgMu     sync.RWMutex
 	cfg       config.Config
+	cfgEpoch  uint64
 	cat       *catalog.Catalog
 	router    *router.Router
 	ledger    *ledger.MemoryLedger
@@ -63,8 +65,12 @@ func NewServer(
 	lg *loopguard.Guard,
 	capSink *capture.Sink,
 ) *Server {
+	if ldg != nil {
+		ldg.ReloadScopesWithEpoch(1, cfg.Scopes)
+	}
 	s := &Server{
 		cfg:        cfg,
+		cfgEpoch:   1,
 		cat:        cat,
 		router:     rtr,
 		ledger:     ldg,
@@ -76,18 +82,60 @@ func NewServer(
 	return s
 }
 
-// ReloadConfig atomically swaps runtime configuration (budgets, scopes, rings, cache settings) on SIGHUP.
-func (s *Server) ReloadConfig(next config.Config) {
+// TryReloadConfig validates and atomically swaps hot-reloadable configuration (budgets, scopes, rings,
+// pricing_overrides, cache thresholds, and PII capture settings) on SIGHUP. Changes to restart-only
+// settings (listen, primary_region, state.*) or invalid capture/pricing settings are rejected before
+// any pricing, ledger, router, or capture mutation occurs.
+func (s *Server) TryReloadConfig(next config.Config) error {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
+	curCfg, _, curCap := s.currentState()
+	if err := config.ValidateHotReload(curCfg, next); err != nil {
+		return err
+	}
+	nextCap, err := capture.ReconfigureSink(curCap, next.CaptureJSONLPath, next.CaptureScrubPII)
+	if err != nil {
+		return fmt.Errorf("reload capture sink: %w", err)
+	}
+	if s.cat != nil {
+		if err := s.cat.WithOverrides(next.PricingOverrides); err != nil {
+			return fmt.Errorf("reload pricing_overrides: %w", err)
+		}
+	}
+
 	s.cfgMu.Lock()
+	s.cfgEpoch++
+	epoch := s.cfgEpoch
 	s.cfg = next
+	s.capture = nextCap
+	if s.ledger != nil {
+		s.ledger.ReloadScopesWithEpoch(epoch, next.Scopes)
+	}
 	s.cfgMu.Unlock()
-	s.router.ReloadRings(next.ResidencyRings)
+
+	if s.router != nil {
+		s.router.ReloadRings(next.ResidencyRings)
+	}
+	return nil
+}
+
+// ReloadConfig atomically swaps hot-reloadable runtime configuration when next passes ValidateHotReload.
+func (s *Server) ReloadConfig(next config.Config) {
+	_ = s.TryReloadConfig(next)
+}
+
+func (s *Server) currentState() (config.Config, uint64, *capture.Sink) {
+	s.cfgMu.RLock()
+	cfg := s.cfg
+	epoch := s.cfgEpoch
+	capSink := s.capture
+	s.cfgMu.RUnlock()
+	return cfg, epoch, capSink
 }
 
 func (s *Server) currentConfig() config.Config {
-	s.cfgMu.RLock()
-	cfg := s.cfg
-	s.cfgMu.RUnlock()
+	cfg, _, _ := s.currentState()
 	return cfg
 }
 
@@ -108,10 +156,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	case rawPath == "/status":
-		cfg := s.currentConfig()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"stateBackend":                         cfg.State.Backend,
+			"stateBackend":                         s.ledger.Backend(),
 			"budgets":                              s.BudgetSnapshot(),
 			"regions":                              s.HealthSnapshot(),
 			"legacyModels":                         s.LegacyUsageSnapshot(),
@@ -173,7 +220,7 @@ func parseBedrockModelRoute(escapedPath string) (modelID string, op string, ok b
 func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, modelID, op string, outFmt streamFormat) {
 	s.totalRequests.Add(1)
 	start := time.Now()
-	cfg := s.currentConfig()
+	cfg, cfgEpoch, capSink := s.currentState()
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
@@ -247,6 +294,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 			DailyMicros:   catalog.USDToMicros(scopeCfg.DailyUSD),
 			SessionMicros: catalog.USDToMicros(scopeCfg.SessionUSD),
 		},
+		ConfigEpoch: cfgEpoch,
 	})
 	if rej != nil {
 		if rej.Uncertain {
@@ -339,7 +387,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	// 5A. Streaming response (Binary EventStream OR real-time translated Anthropic/OpenAI SSE)
 	if isStream {
 		flusher, _ := w.(http.Flusher)
-		wantCapture := s.capture != nil && op == "converse-stream"
+		wantCapture := capSink != nil && op == "converse-stream"
 		var sum eventstream.StreamSummary
 
 		switch outFmt {
@@ -399,7 +447,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 				"elapsedMs": sum.Elapsed.Milliseconds(),
 				"ttftMs":    sum.TTFT.Milliseconds(),
 			}
-			_ = s.capture.Record("ConverseStream", dispRes.UsedModelID, cleanBody, turn)
+			_ = capSink.Record("ConverseStream", dispRes.UsedModelID, cleanBody, turn)
 		}
 		return
 	}
@@ -423,7 +471,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	}
 	_ = ticket.Commit(actualMicros, savedMicros)
 
-	if s.capture != nil && op == "converse" {
+	if capSink != nil && op == "converse" {
 		var parsed map[string]any
 		if json.Unmarshal(respBytes, &parsed) == nil {
 			turn := make(map[string]any)
@@ -433,7 +481,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 				}
 			}
 			turn["elapsedMs"] = time.Since(start).Milliseconds()
-			_ = s.capture.Record("Converse", dispRes.UsedModelID, cleanBody, turn)
+			_ = capSink.Record("Converse", dispRes.UsedModelID, cleanBody, turn)
 		}
 	}
 
