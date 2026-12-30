@@ -1035,11 +1035,12 @@ func TestVerifyReleaseArtifactsScriptFalsePositiveAndNegativeGuards(t *testing.T
 		}
 	})
 
-	// 7. Static guard on generated instructions, deployment runbook, and CI workflow:
+	// 7. Static guard on generated instructions, publish script, deployment runbook, and CI workflow:
 	//    None may compute expected index digests by reading the destination tag after push.
 	t.Run("promotion_pipelines_never_derive_expected_digest_by_reading_destination_tag", func(t *testing.T) {
 		for _, rel := range []string{
 			"scripts/prepare-marketplace-release.sh",
+			"scripts/publish-marketplace-release.sh",
 			"AWS_MARKETPLACE_DEPLOYMENT.md",
 			".github/workflows/ci.yml",
 		} {
@@ -1064,4 +1065,616 @@ func TestVerifyReleaseArtifactsScriptFalsePositiveAndNegativeGuards(t *testing.T
 			}
 		}
 	})
+}
+
+func extractSubshellFromText(t *testing.T, label, text string) string {
+	t.Helper()
+	start := strings.Index(text, "(\n  set -euo pipefail\n")
+	if start < 0 {
+		t.Fatalf("%s missing fail-fast subshell header '(\\n  set -euo pipefail\\n':\n%s", label, text)
+	}
+	rest := text[start:]
+	endRel := strings.Index(rest, "\n)\n")
+	if endRel < 0 {
+		if strings.HasSuffix(strings.TrimRight(rest, "\r\n"), "\n)") {
+			return strings.TrimRight(rest, "\r\n")
+		}
+		t.Fatalf("%s fail-fast subshell missing closing '\\n)':\n%s", label, rest)
+	}
+	return rest[:endRel+2]
+}
+
+func writePublishPipelineToolShims(t *testing.T, shimDir, amd64Bin, arm64Bin, manifestA, digestA, manifestB string) {
+	t.Helper()
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("locate git: %v", err)
+	}
+	realHelm, _ := exec.LookPath("helm")
+
+	if err := os.WriteFile(filepath.Join(shimDir, "manifest-a.json"), []byte(manifestA), 0o644); err != nil {
+		t.Fatalf("write manifest-a.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(shimDir, "manifest-b.json"), []byte(manifestB), 0o644); err != nil {
+		t.Fatalf("write manifest-b.json: %v", err)
+	}
+
+	awsShim := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "sts" && "${2:-}" == "get-caller-identity" ]]; then
+  echo "111122223333"
+  exit 0
+fi
+if [[ "${1:-}" == "ecr" && "${2:-}" == "get-login-password" ]]; then
+  echo "mock-ecr-password"
+  exit 0
+fi
+if [[ "${1:-}" == "ecr" && ( "${2:-}" == "describe-repositories" || "${2:-}" == "create-repository" ) ]]; then
+  exit 0
+fi
+echo "unexpected aws args: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(filepath.Join(shimDir, "aws"), []byte(awsShim), 0o755); err != nil {
+		t.Fatalf("write aws shim: %v", err)
+	}
+
+	goShim := `#!/usr/bin/env bash
+set -euo pipefail
+echo "ACTION:go_$1" >> "${MOCK_ACTION_LOG}"
+if [[ "${1:-}" == "run" ]]; then
+  VER="$(tr -d ' \t\r\n' < VERSION)"
+  echo "bedrock-guard v${VER}"
+  exit 0
+fi
+if [[ "${1:-}" == "test" ]]; then
+  exit 0
+fi
+echo "unexpected go args: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(filepath.Join(shimDir, "go"), []byte(goShim), 0o755); err != nil {
+		t.Fatalf("write go shim: %v", err)
+	}
+
+	govulnShim := `#!/usr/bin/env bash
+set -euo pipefail
+echo "ACTION:govulncheck" >> "${MOCK_ACTION_LOG}"
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(shimDir, "govulncheck"), []byte(govulnShim), 0o755); err != nil {
+		t.Fatalf("write govulncheck shim: %v", err)
+	}
+
+	dockerShim := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+SHIM_DIR=%q
+AMD64_BIN=%q
+ARM64_BIN=%q
+DIGEST_A=%q
+
+if [[ "${1:-}" == "login" ]]; then
+  cat >/dev/null
+  exit 0
+fi
+
+if [[ "${1:-}" == "buildx" && ( "${2:-}" == "inspect" || "${2:-}" == "use" || "${2:-}" == "create" ) ]]; then
+  if [[ "${2:-}" == "imagetools" ]]; then
+    : # handled below
+  else
+    exit 0
+  fi
+fi
+
+if [[ "${1:-}" == "buildx" && "${2:-}" == "build" ]]; then
+  echo "ACTION:docker_buildx_build_staging" >> "${MOCK_ACTION_LOG}"
+  META_FILE=""
+  ARGS=("$@")
+  for ((i=0; i<${#ARGS[@]}; i++)); do
+    if [[ "${ARGS[$i]}" == "--metadata-file" ]]; then
+      META_FILE="${ARGS[$((i+1))]}"
+    fi
+  done
+  if [[ -z "$META_FILE" ]]; then
+    echo "missing --metadata-file" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$META_FILE")"
+  printf '{"containerimage.digest":"%%s"}\n' "$DIGEST_A" > "$META_FILE"
+  exit 0
+fi
+
+if [[ "${1:-}" == "buildx" && "${2:-}" == "imagetools" && "${3:-}" == "create" ]]; then
+  echo "ACTION:promote_imagetools_create" >> "${MOCK_ACTION_LOG}"
+  touch "${MOCK_STATE_DIR}/promoted-image"
+  exit 0
+fi
+
+if [[ "${1:-}" == "buildx" && "${2:-}" == "imagetools" && "${3:-}" == "inspect" ]]; then
+  TARGET="${@: -1}"
+  if [[ "$TARGET" == *"bedrock-guard-staging@"* ]]; then
+    cat "${SHIM_DIR}/manifest-a.json"
+    exit 0
+  fi
+  # Destination Marketplace tag lookup: before promotion vs after promotion
+  if [[ ! -f "${MOCK_STATE_DIR}/promoted-image" ]]; then
+    PRE_MODE="${INJECT_PRECHECK_MODE:-unused}"
+    case "$PRE_MODE" in
+      unused)
+        echo "ERROR: ${TARGET}: not found" >&2
+        exit 1
+        ;;
+      unauthorized_401)
+        echo "ERROR: unexpected status from HEAD request to https://709825985650.dkr.ecr.us-east-1.amazonaws.com/v2/beaconmind/bedrock-guard/manifests/1.0.1: 401 Unauthorized" >&2
+        exit 1
+        ;;
+      existing_tag)
+        cat "${SHIM_DIR}/manifest-b.json"
+        exit 0
+        ;;
+      *)
+        echo "unknown INJECT_PRECHECK_MODE=${PRE_MODE}" >&2
+        exit 2
+        ;;
+    esac
+  fi
+  if [[ "${INJECT_FINAL_VERIFY_WRONG_DIGEST_B:-0}" == "1" ]]; then
+    cat "${SHIM_DIR}/manifest-b.json"
+    exit 0
+  fi
+  cat "${SHIM_DIR}/manifest-a.json"
+  exit 0
+fi
+
+if [[ "${1:-}" == "pull" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "create" ]]; then
+  PLAT="${3:-}"
+  REF="${4:-}"
+  CID="cid-$(date +%%s%%N)-$RANDOM"
+  echo "${PLAT}|${REF}" > "${MOCK_STATE_DIR}/${CID}.meta"
+  echo "$CID"
+  exit 0
+fi
+
+if [[ "${1:-}" == "cp" ]]; then
+  SRC="${2%%:*}"
+  DST="${3}"
+  META="$(cat "${MOCK_STATE_DIR}/${SRC}.meta")"
+  PLAT="${META%%|*}"
+  case "$PLAT" in
+    linux/amd64) cp "$AMD64_BIN" "$DST" ;;
+    linux/arm64) cp "$ARM64_BIN" "$DST" ;;
+    *) echo "unknown platform $PLAT" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
+
+if [[ "${1:-}" == "rm" ]]; then
+  exit 0
+fi
+
+echo "unexpected docker args: $*" >&2
+exit 2
+`, shimDir, amd64Bin, arm64Bin, digestA)
+	if err := os.WriteFile(filepath.Join(shimDir, "docker"), []byte(dockerShim), 0o755); err != nil {
+		t.Fatalf("write docker shim: %v", err)
+	}
+
+	trivyShim := `#!/usr/bin/env bash
+set -euo pipefail
+PLAT=""
+OUT=""
+ARGS=("$@")
+for ((i=0; i<${#ARGS[@]}; i++)); do
+  if [[ "${ARGS[$i]}" == "--platform" ]]; then
+    PLAT="${ARGS[$((i+1))]}"
+  elif [[ "${ARGS[$i]}" == "--output" ]]; then
+    OUT="${ARGS[$((i+1))]}"
+  fi
+done
+TARGET="${ARGS[$((${#ARGS[@]}-1))]}"
+
+if [[ "${INJECT_QUALIFICATION_FAIL_TRIVY:-0}" == "1" && "$TARGET" == *"bedrock-guard-staging@"* && -z "$OUT" ]]; then
+  echo "CRITICAL CVE in staging candidate (${PLAT})" >&2
+  exit 1
+fi
+if [[ "${INJECT_FINAL_VERIFY_FAIL_TRIVY:-0}" == "1" && "$TARGET" != *"bedrock-guard-staging@"* && -z "$OUT" ]]; then
+  echo "CRITICAL CVE in delivered image (${PLAT})" >&2
+  exit 1
+fi
+
+if [[ -n "$OUT" ]]; then
+  printf '{"spdxVersion":"SPDX-2.3","name":"%s","platform":"%s"}\n' "$TARGET" "$PLAT" > "$OUT"
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(shimDir, "trivy"), []byte(trivyShim), 0o755); err != nil {
+		t.Fatalf("write trivy shim: %v", err)
+	}
+
+	helmShim := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+REAL_HELM=%q
+
+if [[ "${1:-}" == "registry" && "${2:-}" == "login" ]]; then
+  cat >/dev/null
+  exit 0
+fi
+
+if [[ "${1:-}" == "push" ]]; then
+  echo "ACTION:promote_helm_push" >> "${MOCK_ACTION_LOG}"
+  cp "${2}" "${MOCK_STATE_DIR}/pushed-chart.tgz"
+  exit 0
+fi
+
+if [[ "${1:-}" == "pull" ]]; then
+  DEST="."
+  VER=""
+  ARGS=("$@")
+  for ((i=0; i<${#ARGS[@]}; i++)); do
+    if [[ "${ARGS[$i]}" == "--destination" ]]; then
+      DEST="${ARGS[$((i+1))]}"
+    elif [[ "${ARGS[$i]}" == "--version" ]]; then
+      VER="${ARGS[$((i+1))]}"
+    fi
+  done
+  cp "${MOCK_STATE_DIR}/pushed-chart.tgz" "${DEST}/bedrock-guard-${VER}.tgz"
+  exit 0
+fi
+
+if [[ -n "$REAL_HELM" ]]; then
+  exec "$REAL_HELM" "$@"
+fi
+
+python3 - "$@" <<'PY'
+import pathlib, re, sys, tarfile
+
+args = sys.argv[1:]
+cmd = args[0]
+
+def load_chart_files(target: str):
+    p = pathlib.Path(target)
+    if p.is_dir():
+        return {
+            "Chart.yaml": (p / "Chart.yaml").read_text(encoding="utf-8"),
+            "values.yaml": (p / "values.yaml").read_text(encoding="utf-8"),
+        }
+    with tarfile.open(p, "r:gz") as tf:
+        return {
+            "Chart.yaml": tf.extractfile("bedrock-guard/Chart.yaml").read().decode("utf-8"),
+            "values.yaml": tf.extractfile("bedrock-guard/values.yaml").read().decode("utf-8"),
+        }
+
+if cmd == "lint":
+    load_chart_files(args[1])
+    raise SystemExit(0)
+if cmd == "template":
+    files = load_chart_files(args[2])
+    vals = files["values.yaml"]
+    m_repo = re.search(r"(?m)^\s+repository:\s+(\S+)\s*$", vals)
+    m_tag = re.search(r'(?m)^\s+tag:\s+"([^"]+)"\s*$', vals)
+    print(f"apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n        - name: bedrock-guard\n          image: \"{m_repo.group(1)}:{m_tag.group(1)}\"")
+    raise SystemExit(0)
+if cmd == "package":
+    src = pathlib.Path(args[1])
+    dest = pathlib.Path(args[args.index("-d") + 1]) if "-d" in args else pathlib.Path(".")
+    cver = re.search(r"(?m)^version:\s+(\S+)\s*$", (src / "Chart.yaml").read_text(encoding="utf-8")).group(1)
+    out_tgz = dest / f"bedrock-guard-{cver}.tgz"
+    with tarfile.open(out_tgz, "w:gz") as tf:
+        for f in sorted(src.rglob("*")):
+            if f.is_file() and not f.name.startswith("."):
+                tf.add(f, arcname="bedrock-guard/" + f.relative_to(src).as_posix())
+    raise SystemExit(0)
+raise SystemExit(f"unsupported fallback helm subcommand: {args}")
+PY
+`, realHelm)
+	if err := os.WriteFile(filepath.Join(shimDir, "helm"), []byte(helmShim), 0o755); err != nil {
+		t.Fatalf("write helm shim: %v", err)
+	}
+
+	gitShim := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+REAL_GIT=%q
+case "${1:-}" in
+  add|commit|push)
+    echo "ACTION:git_${1}" >> "${MOCK_ACTION_LOG}"
+    ;;
+esac
+exec "$REAL_GIT" "$@"
+`, realGit)
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(gitShim), 0o755); err != nil {
+		t.Fatalf("write git shim: %v", err)
+	}
+}
+
+func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.T) {
+	srcRoot := repoRootDir(t)
+
+	// 1. Verify byte-for-byte alignment between generated subshell (prepare-marketplace-release.sh),
+	//    documented Step 4 subshell (AWS_MARKETPLACE_DEPLOYMENT.md), and publish-marketplace-release.sh.
+	alignWS := copyTreeForPreparedSuiteCheck(t, srcRoot)
+	if out, err := runPrepareScript(t, alignWS, "beaconmind", "1.0.0"); err != nil {
+		t.Fatalf("seed 1.0.0 workspace: %v\n%s", err, out)
+	}
+	prepOut, err := runPrepareScript(t, alignWS, "beaconmind", "1.0.1")
+	if err != nil {
+		t.Fatalf("prepare 1.0.1 workspace: %v\n%s", err, prepOut)
+	}
+	generatedSubshell := extractSubshellFromText(t, "prepare-marketplace-release.sh output", prepOut)
+
+	runbookBytes, err := os.ReadFile(filepath.Join(srcRoot, "AWS_MARKETPLACE_DEPLOYMENT.md"))
+	if err != nil {
+		t.Fatalf("read AWS_MARKETPLACE_DEPLOYMENT.md: %v", err)
+	}
+	runbookText := string(runbookBytes)
+	step4Idx := strings.Index(runbookText, "### Step 4")
+	step5Idx := strings.Index(runbookText, "### Step 5")
+	if step4Idx < 0 || step5Idx <= step4Idx {
+		t.Fatalf("failed to locate Step 4 section in AWS_MARKETPLACE_DEPLOYMENT.md")
+	}
+	docStep4Raw := extractSubshellFromText(t, "AWS_MARKETPLACE_DEPLOYMENT.md Step 4", runbookText[step4Idx:step5Idx])
+	docStep4Resolved := strings.NewReplacer("<SELLER_ALIAS>", "beaconmind", "<VERSION>", "1.0.1").Replace(docStep4Raw)
+	if generatedSubshell != docStep4Resolved {
+		t.Fatalf("AWS_MARKETPLACE_DEPLOYMENT.md Step 4 subshell drifted from prepare-marketplace-release.sh output!\n--- prepare-marketplace-release.sh ---\n%s\n--- AWS_MARKETPLACE_DEPLOYMENT.md ---\n%s", generatedSubshell, docStep4Resolved)
+	}
+
+	// Verify Stage 6A buyer verification block in AWS_MARKETPLACE_DEPLOYMENT.md is also wrapped in a fail-fast subshell.
+	stage6AIdx := strings.Index(runbookText, "Stage 6A")
+	if stage6AIdx < 0 || !strings.Contains(runbookText[stage6AIdx:], "(\n       set -euo pipefail\n") {
+		t.Fatalf("AWS_MARKETPLACE_DEPLOYMENT.md Stage 6A buyer verification block must be wrapped in a 'set -euo pipefail' subshell")
+	}
+
+	// Verify publish-marketplace-release.sh starts with set -euo pipefail and contains the exact aligned stages.
+	pubBytes, err := os.ReadFile(filepath.Join(srcRoot, "scripts", "publish-marketplace-release.sh"))
+	if err != nil {
+		t.Fatalf("read scripts/publish-marketplace-release.sh: %v", err)
+	}
+	pubText := string(pubBytes)
+	if !strings.HasPrefix(pubText, "#!/usr/bin/env bash\nset -euo pipefail\n") {
+		t.Fatalf("scripts/publish-marketplace-release.sh must start with '#!/usr/bin/env bash\\nset -euo pipefail'")
+	}
+
+	// 2. Build real cross-arch v1.0.1 binaries once and set up tool shims for full end-to-end fault-injection runs under plain 'bash' (no -e!).
+	amd64Bin101, arm64Bin101 := buildPreparedCrossArchBinaries(t, alignWS, "1.0.1")
+	const (
+		amd64DigA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		arm64DigA = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		amd64DigB = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		arm64DigB = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	)
+	manifestA := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"architecture":"amd64","os":"linux"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"architecture":"arm64","os":"linux"}}]}`, amd64DigA, arm64DigA)
+	sumA := sha256.Sum256([]byte(manifestA))
+	digestA := "sha256:" + hex.EncodeToString(sumA[:])
+
+	manifestB := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"architecture":"amd64","os":"linux"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"architecture":"arm64","os":"linux"}}]}`, amd64DigB, arm64DigB)
+
+	shimDir := t.TempDir()
+	writePublishPipelineToolShims(t, shimDir, amd64Bin101, arm64Bin101, manifestA, digestA, manifestB)
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("lookpath git: %v", err)
+	}
+	runGit := func(dir string, args ...string) string {
+		c := exec.Command(realGit, args...)
+		c.Dir = dir
+		b, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(b))
+		}
+		return strings.TrimSpace(string(b))
+	}
+
+	// Build a reusable template git workspace once (committed at 1.0.0, tracking a bare origin.git on main, then prepared to 1.0.1).
+	templateBase := t.TempDir()
+	templateOrigin := filepath.Join(templateBase, "origin.git")
+	templateWS := copyTreeForPreparedSuiteCheck(t, srcRoot)
+	if prep100Out, err := runPrepareScript(t, templateWS, "beaconmind", "1.0.0"); err != nil {
+		t.Fatalf("seed 1.0.0: %v\n%s", err, prep100Out)
+	}
+	runGit(templateBase, "init", "--bare", "--initial-branch=main", templateOrigin)
+	runGit(templateWS, "init", "--initial-branch=main")
+	runGit(templateWS, "config", "user.email", "release-test@example.com")
+	runGit(templateWS, "config", "user.name", "Release Test")
+	runGit(templateWS, "remote", "add", "origin", templateOrigin)
+	runGit(templateWS, "add", ".")
+	runGit(templateWS, "commit", "-m", "chore: baseline 1.0.0")
+	runGit(templateWS, "push", "-u", "origin", "main")
+	if prep101Out, err := runPrepareScript(t, templateWS, "beaconmind", "1.0.1"); err != nil {
+		t.Fatalf("prepare 1.0.1 in template git ws: %v\n%s", err, prep101Out)
+	}
+
+	// Execute an entrypoint under plain `bash` (NO -e flag on the outer bash invocation!) against a fresh isolated copy.
+	runEntrypointUnderPlainBash := func(t *testing.T, entrypointKind string, faultEnv map[string]string) (out string, runErr error, actions []string, headChanged bool, remoteChanged bool) {
+		t.Helper()
+		caseBase := t.TempDir()
+		bareOrigin := filepath.Join(caseBase, "origin.git")
+		ws := filepath.Join(caseBase, "ws")
+		for _, pair := range [][2]string{{templateOrigin, bareOrigin}, {templateWS, ws}} {
+			cpCmd := exec.Command("cp", "-a", pair[0], pair[1])
+			if b, err := cpCmd.CombinedOutput(); err != nil {
+				t.Fatalf("cp -a %s -> %s: %v\n%s", pair[0], pair[1], err, string(b))
+			}
+		}
+		runGit(ws, "remote", "set-url", "origin", bareOrigin)
+		initialHead := runGit(ws, "rev-parse", "HEAD")
+		initialRemote := runGit(bareOrigin, "rev-parse", "refs/heads/main")
+
+		stateDir := t.TempDir()
+		candDir := t.TempDir()
+		actionLog := filepath.Join(stateDir, "actions.log")
+		if err := os.WriteFile(actionLog, nil, 0o644); err != nil {
+			t.Fatalf("init action log: %v", err)
+		}
+
+		var cmd *exec.Cmd
+		switch entrypointKind {
+		case "generated_subshell":
+			// Append a trailing marker AFTER a non-zero command would abort the subshell ONLY if run as the subshell script;
+			// write exact generated subshell to scratch.sh and execute with plain `bash scratch.sh` (NO -e flag!).
+			scratch := filepath.Join(stateDir, "generated-scratch.sh")
+			if err := os.WriteFile(scratch, []byte(generatedSubshell+"\n"), 0o644); err != nil {
+				t.Fatalf("write generated scratch: %v", err)
+			}
+			cmd = exec.Command("bash", scratch)
+		case "runbook_subshell":
+			scratch := filepath.Join(stateDir, "runbook-scratch.sh")
+			if err := os.WriteFile(scratch, []byte(docStep4Resolved+"\n"), 0o644); err != nil {
+				t.Fatalf("write runbook scratch: %v", err)
+			}
+			cmd = exec.Command("bash", scratch)
+		case "publish_script":
+			cmd = exec.Command("bash", filepath.Join(ws, "scripts", "publish-marketplace-release.sh"), "beaconmind", "1.0.1")
+		default:
+			t.Fatalf("unknown entrypointKind %q", entrypointKind)
+		}
+		cmd.Dir = ws
+
+		env := make([]string, 0, len(os.Environ())+len(faultEnv)+5)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "PATH=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		env = append(env,
+			"PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"MOCK_ACTION_LOG="+actionLog,
+			"MOCK_STATE_DIR="+stateDir,
+			"BG_CANDIDATE_DIR="+candDir,
+		)
+		for k, v := range faultEnv {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+
+		outBytes, runErr := cmd.CombinedOutput()
+		logBytes, err := os.ReadFile(actionLog)
+		if err != nil {
+			t.Fatalf("read action log: %v", err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(logBytes)), "\n") {
+			if strings.TrimSpace(line) != "" {
+				actions = append(actions, strings.TrimSpace(line))
+			}
+		}
+
+		afterHead := runGit(ws, "rev-parse", "HEAD")
+		afterRemote := runGit(bareOrigin, "rev-parse", "refs/heads/main")
+		return string(outBytes), runErr, actions, afterHead != initialHead, afterRemote != initialRemote
+	}
+
+	containsAction := func(actions []string, target string) bool {
+		for _, a := range actions {
+			if a == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	entrypoints := []string{"generated_subshell", "runbook_subshell", "publish_script"}
+
+	for _, ep := range entrypoints {
+		t.Run(ep, func(t *testing.T) {
+			// A. Injected failed qualification (Stage 2) -> must exit non-zero under plain bash; ZERO promotion or Git actions!
+			qualOut, qualErr, qualActions, qualHeadChanged, qualRemoteChanged := runEntrypointUnderPlainBash(
+				t, ep,
+				map[string]string{"INJECT_QUALIFICATION_FAIL_TRIVY": "1"},
+			)
+			if qualErr == nil || !strings.Contains(qualOut, "CRITICAL CVE in staging candidate") {
+				t.Fatalf("[%s] expected failed qualification containing 'CRITICAL CVE in staging candidate', got err=%v:\n%s", ep, qualErr, qualOut)
+			}
+			for _, forbidden := range []string{
+				"ACTION:promote_imagetools_create",
+				"ACTION:promote_helm_push",
+				"ACTION:git_add",
+				"ACTION:git_commit",
+				"ACTION:git_push",
+			} {
+				if containsAction(qualActions, forbidden) {
+					t.Fatalf("[%s] downstream action %s ran after failed qualification! actions=%v\n%s", ep, forbidden, qualActions, qualOut)
+				}
+			}
+			if qualHeadChanged || qualRemoteChanged {
+				t.Fatalf("[%s] git commit/push mutated repo after failed qualification (headChanged=%v remoteChanged=%v)", ep, qualHeadChanged, qualRemoteChanged)
+			}
+
+			// B. Injected failed precheck (Stage 3: 401 Unauthorized AND existing tag) -> must exit non-zero; ZERO promotion or Git actions!
+			for _, preMode := range []struct {
+				mode string
+				want string
+			}{
+				{"unauthorized_401", "registry lookup error"},
+				{"existing_tag", "already exists in the registry"},
+			} {
+				preOut, preErr, preActions, preHeadChanged, preRemoteChanged := runEntrypointUnderPlainBash(
+					t, ep,
+					map[string]string{"INJECT_PRECHECK_MODE": preMode.mode},
+				)
+				if preErr == nil || !strings.Contains(preOut, preMode.want) {
+					t.Fatalf("[%s/%s] expected precheck failure containing %q, got err=%v:\n%s", ep, preMode.mode, preMode.want, preErr, preOut)
+				}
+				for _, forbidden := range []string{
+					"ACTION:promote_imagetools_create",
+					"ACTION:promote_helm_push",
+					"ACTION:git_add",
+					"ACTION:git_commit",
+					"ACTION:git_push",
+				} {
+					if containsAction(preActions, forbidden) {
+						t.Fatalf("[%s/%s] downstream action %s ran after failed precheck! actions=%v\n%s", ep, preMode.mode, forbidden, preActions, preOut)
+					}
+				}
+				if preHeadChanged || preRemoteChanged {
+					t.Fatalf("[%s/%s] git commit/push mutated repo after failed precheck", ep, preMode.mode)
+				}
+			}
+
+			// C. Injected failed final verification (Stage 4: destination serves wrong digest B != A) -> must exit non-zero; ZERO Git actions!
+			finOut, finErr, finActions, finHeadChanged, finRemoteChanged := runEntrypointUnderPlainBash(
+				t, ep,
+				map[string]string{"INJECT_FINAL_VERIFY_WRONG_DIGEST_B": "1"},
+			)
+			if finErr == nil || !strings.Contains(finOut, "does not match expected candidate digest") {
+				t.Fatalf("[%s] expected final delivery check failure, got err=%v:\n%s", ep, finErr, finOut)
+			}
+			for _, forbidden := range []string{"ACTION:git_add", "ACTION:git_commit", "ACTION:git_push"} {
+				if containsAction(finActions, forbidden) {
+					t.Fatalf("[%s] Git action %s ran after failed final delivery verification! actions=%v\n%s", ep, forbidden, finActions, finOut)
+				}
+			}
+			if finHeadChanged || finRemoteChanged {
+				t.Fatalf("[%s] git commit/push mutated repo after failed final delivery verification (headChanged=%v remoteChanged=%v)", ep, finHeadChanged, finRemoteChanged)
+			}
+
+			// D. Happy path: all gates pass -> promotions AND git commit + git push origin main run in exact order!
+			okOut, okErr, okActions, okHeadChanged, okRemoteChanged := runEntrypointUnderPlainBash(t, ep, nil)
+			if okErr != nil {
+				t.Fatalf("[%s] happy-path release pipeline failed: %v\nactions=%v\n%s", ep, okErr, okActions, okOut)
+			}
+			wantOrder := []string{
+				"ACTION:go_run",
+				"ACTION:go_test",
+				"ACTION:docker_buildx_build_staging",
+				"ACTION:govulncheck",
+				"ACTION:promote_imagetools_create",
+				"ACTION:promote_helm_push",
+				"ACTION:govulncheck",
+				"ACTION:git_add",
+				"ACTION:git_commit",
+				"ACTION:git_push",
+			}
+			if strings.Join(okActions, ",") != strings.Join(wantOrder, ",") {
+				t.Fatalf("[%s] unexpected happy-path action sequence:\n got: %v\nwant: %v", ep, okActions, wantOrder)
+			}
+			if !okHeadChanged || !okRemoteChanged {
+				t.Fatalf("[%s] expected happy-path git commit and push to advance local HEAD and origin/main", ep)
+			}
+		})
+	}
 }

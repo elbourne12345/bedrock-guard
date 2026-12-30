@@ -526,59 +526,81 @@ if [[ "$DRY_RUN" == "false" ]]; then
 fi
 
 cat <<EOF
-Next commands to stage, qualify, promote by exact digest, and audit your artifacts on AWS Marketplace ECR:
+Next fail-fast release publication (run ./scripts/publish-marketplace-release.sh "${RAW_TARGET}" "${VERSION}", or execute this single fail-fast subshell from the repository root):
 
-# 0. Verify binary version and full race-detector test suite against the prepared tree before publishing
-go run "${REPO_ROOT}/cmd/bedrock-guard" -version
-go test -race -count=1 "${REPO_ROOT}/..."
+(
+  set -euo pipefail
 
-# 1. Authenticate Docker & Helm to your Seller private staging ECR and AWS Marketplace ECR (us-east-1)
-SELLER_ACCOUNT_ID="\$(aws sts get-caller-identity --query Account --output text)"
-STAGING_REGISTRY="\${SELLER_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com"
-STAGING_IMAGE_REPO="\${STAGING_REGISTRY}/bedrock-guard-staging"
-aws ecr describe-repositories --region us-east-1 --repository-names bedrock-guard-staging >/dev/null 2>&1 || \\
-  aws ecr create-repository --region us-east-1 --repository-name bedrock-guard-staging >/dev/null
-aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "\${STAGING_REGISTRY}"
-aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin ${REGISTRY_HOST}
-aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin ${REGISTRY_HOST}
+  # 0. Verify binary version and full race-detector test suite on the prepared tree
+  test "\$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v${VERSION}"
+  go test -race -count=1 ./...
 
-# 2. Build & qualify candidate in staging first, capturing the OCI index digest directly from BuildKit (--metadata-file)
-#    and saving candidate-attestation.json + single bedrock-guard-${VERSION}.tgz archive BEFORE touching Marketplace ECR
-CANDIDATE_DIR="/tmp/bedrock-guard-candidate-${VERSION}"
-mkdir -p "\${CANDIDATE_DIR}"
-docker buildx build --platform linux/amd64,linux/arm64 \\
-  --build-arg RELEASE_VERSION=${VERSION} \\
-  --metadata-file "\${CANDIDATE_DIR}/build-metadata.json" \\
-  -t "\${STAGING_IMAGE_REPO}:${VERSION}-candidate" \\
-  --push "${REPO_ROOT}"
-CANDIDATE_BUILD_DIGEST="\$(jq -r '.["containerimage.digest"]' "\${CANDIDATE_DIR}/build-metadata.json")"
+  # 1. Authenticate Docker & Helm to Seller private staging ECR and AWS Marketplace ECR (us-east-1)
+  SELLER_ACCOUNT_ID="\$(aws sts get-caller-identity --query Account --output text)"
+  test -n "\${SELLER_ACCOUNT_ID}"
+  STAGING_REGISTRY="\${SELLER_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com"
+  STAGING_IMAGE_REPO="\${STAGING_REGISTRY}/bedrock-guard-staging"
+  if ! aws ecr describe-repositories --region us-east-1 --repository-names bedrock-guard-staging >/dev/null 2>&1; then
+    aws ecr create-repository --region us-east-1 --repository-name bedrock-guard-staging >/dev/null
+  fi
+  aws ecr get-login-password --region us-east-1 | \\
+    docker login --username AWS --password-stdin "\${STAGING_REGISTRY}"
+  aws ecr get-login-password --region us-east-1 | \\
+    docker login --username AWS --password-stdin ${REGISTRY_HOST}
+  aws ecr get-login-password --region us-east-1 | \\
+    helm registry login --username AWS --password-stdin ${REGISTRY_HOST}
 
-"${REPO_ROOT}/scripts/verify-release-artifacts.sh" \\
-  --manifest-uri "\${STAGING_IMAGE_REPO}@\${CANDIDATE_BUILD_DIGEST}" \\
-  --expected-version ${VERSION} \\
-  --expected-index-digest "\${CANDIDATE_BUILD_DIGEST}" \\
-  --save-candidate-file "\${CANDIDATE_DIR}/candidate-attestation.json" \\
-  --out-dir "\${CANDIDATE_DIR}"
+  # 2. Build multi-arch candidate into Seller staging ECR, capture index digest from BuildKit --metadata-file,
+  #    verify both child platform digests + per-platform Trivy/SBOMs, package Helm chart once, and save candidate-attestation.json
+  CANDIDATE_DIR="\${BG_CANDIDATE_DIR:-/tmp/bedrock-guard-candidate-${VERSION}}"
+  mkdir -p "\${CANDIDATE_DIR}"
+  if docker buildx inspect bg-mp-builder >/dev/null 2>&1; then
+    docker buildx use bg-mp-builder
+  else
+    docker buildx create --use --name bg-mp-builder
+  fi
+  docker buildx build --platform linux/amd64,linux/arm64 \\
+    --build-arg RELEASE_VERSION=${VERSION} \\
+    --metadata-file "\${CANDIDATE_DIR}/build-metadata.json" \\
+    -t "\${STAGING_IMAGE_REPO}:${VERSION}-candidate" \\
+    --push .
+  CANDIDATE_BUILD_DIGEST="\$(jq -r '.["containerimage.digest"]' "\${CANDIDATE_DIR}/build-metadata.json")"
+  test -n "\${CANDIDATE_BUILD_DIGEST}"
+  test "\${CANDIDATE_BUILD_DIGEST}" != "null"
 
-# 3. Confirm Marketplace destination tag is unused, then promote the EXACT tested OCI index by digest and saved .tgz archive
-"${REPO_ROOT}/scripts/verify-release-artifacts.sh" \\
-  --check-tag-unused ${IMAGE_URI} \\
-  --expected-version ${VERSION} \\
-  --chart-tgz "\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \\
-  --out-dir "\${CANDIDATE_DIR}/prepush-check" \\
-  --skip-govulncheck --skip-trivy
+  ./scripts/verify-release-artifacts.sh \\
+    --manifest-uri "\${STAGING_IMAGE_REPO}@\${CANDIDATE_BUILD_DIGEST}" \\
+    --expected-version ${VERSION} \\
+    --expected-index-digest "\${CANDIDATE_BUILD_DIGEST}" \\
+    --save-candidate-file "\${CANDIDATE_DIR}/candidate-attestation.json" \\
+    --out-dir "\${CANDIDATE_DIR}"
 
-docker buildx imagetools create \\
-  -t ${IMAGE_URI} \\
-  "\${STAGING_IMAGE_REPO}@\${CANDIDATE_BUILD_DIGEST}"
-helm push "\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" ${CHART_OCI_PREFIX}
+  # 3. Confirm Marketplace destination tag is confirmed absent, then promote the EXACT tested index by digest + saved .tgz archive
+  ./scripts/verify-release-artifacts.sh \\
+    --check-tag-unused "${IMAGE_URI}" \\
+    --expected-version "${VERSION}" \\
+    --chart-tgz "\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \\
+    --out-dir "\${CANDIDATE_DIR}/prepush-check" \\
+    --skip-govulncheck --skip-trivy
 
-# 4. Verify the delivered Marketplace tag & OCI chart layer against the saved pre-promotion candidate attestation
-"${REPO_ROOT}/scripts/verify-release-artifacts.sh" \\
-  --require-candidate-digests \\
-  --verify-delivered-tag \\
-  --from-candidate-file "\${CANDIDATE_DIR}/candidate-attestation.json" \\
-  --manifest-uri ${IMAGE_URI} \\
-  --chart-oci-uri ${CHART_OCI_PREFIX}/bedrock-guard \\
-  --out-dir "\${CANDIDATE_DIR}/verified"
+  docker buildx imagetools create \\
+    -t "${IMAGE_URI}" \\
+    "\${STAGING_IMAGE_REPO}@\${CANDIDATE_BUILD_DIGEST}"
+  helm push "\${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \\
+    "${CHART_OCI_PREFIX}"
+
+  # 4. Verify the delivered Marketplace tag & pulled OCI chart layer against the saved pre-promotion candidate attestation
+  ./scripts/verify-release-artifacts.sh \\
+    --require-candidate-digests \\
+    --verify-delivered-tag \\
+    --from-candidate-file "\${CANDIDATE_DIR}/candidate-attestation.json" \\
+    --manifest-uri "${IMAGE_URI}" \\
+    --chart-oci-uri "${CHART_OCI_PREFIX}/bedrock-guard" \\
+    --out-dir "\${CANDIDATE_DIR}/verified"
+
+  # 5. Commit and push synchronized release pin once artifacts are live and verified in Marketplace ECR
+  git add VERSION cmd/bedrock-guard/main.go deploy/cloudformation/fargate.yaml deploy/helm/bedrock-guard/Chart.yaml deploy/helm/bedrock-guard/values.yaml deploy/terraform/main.tf
+  git commit -m "chore(release): pin AWS Marketplace ECR image URI for v${VERSION}"
+  git push origin main
+)
 EOF
