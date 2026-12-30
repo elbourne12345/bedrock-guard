@@ -48,16 +48,28 @@ type targetState struct {
 	totalFailures atomic.Int64
 }
 
+type candidateTarget struct {
+	*targetState
+	available     bool
+	snapOpenUntil time.Time
+	selectionGen  uint64
+}
+
 func (ts *targetState) isAvailable(now time.Time) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	return !now.Before(ts.openUntil)
 }
 
-func (ts *targetState) currentCooldownGen() uint64 {
+func (ts *targetState) snapshotSelection(now time.Time) candidateTarget {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	return ts.cooldownGen
+	return candidateTarget{
+		targetState:   ts,
+		available:     !now.Before(ts.openUntil),
+		snapOpenUntil: ts.openUntil,
+		selectionGen:  ts.cooldownGen,
+	}
 }
 
 func (ts *targetState) recordSuccess(dispatchGen uint64) {
@@ -218,8 +230,16 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 	var lastResp *http.Response
 	var lastRegion, lastModel string
 	var lastErr error
+	sentAttempts := 0
+	redirects := 0
+	maxRedirects := len(candidates)
 
-	for idx, ts := range candidates {
+	for idx := 0; idx < len(candidates); idx++ {
+		if idx > 0 && redirects < maxRedirects && redirectCoolingCandidate(candidates, idx, r.nowFn()) {
+			redirects++
+		}
+		cand := candidates[idx]
+		ts := cand.targetState
 		isLast := idx == len(candidates)-1
 		rewrittenModel := catalog.RewriteModelID(in.ModelID, ts.cfg.ModelRewrite)
 		bodyBytes, err := in.BuildBodyForID(rewrittenModel)
@@ -259,6 +279,7 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			req.Header.Set("Content-Type", "application/json")
 		}
 
+		sendNow := r.nowFn()
 		bearer := in.UpstreamBearer
 		if bearer == "" {
 			bearer = strings.TrimSpace(os.Getenv("AWS_BEARER_TOKEN_BEDROCK"))
@@ -266,14 +287,22 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 		if bearer != "" {
 			req.Header.Set("Authorization", "Bearer "+bearer)
 		} else {
-			if err := r.signBedrockRequest(attemptCtx, req, bodyBytes, ts.cfg.Region, now); err != nil {
+			if err := r.signBedrockRequest(attemptCtx, req, bodyBytes, ts.cfg.Region, sendNow); err != nil {
 				close(stopWatch)
 				cancelAttempt()
 				return nil, fmt.Errorf("sigv4 sign (%s): %w", ts.cfg.Region, err)
 			}
 		}
 
-		dispatchGen := ts.currentCooldownGen()
+		if redirects < maxRedirects && redirectCoolingCandidate(candidates, idx, r.nowFn()) {
+			close(stopWatch)
+			cancelAttempt()
+			redirects++
+			idx--
+			continue
+		}
+
+		sentAttempts++
 		ts.totalReqs.Add(1)
 		resp, doErr := r.httpClient.Do(req)
 		close(stopWatch)
@@ -313,7 +342,7 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 		if isRetryableStatus(resp.StatusCode) {
 			ts.recordRetryableFailure(resp.StatusCode, rs.cooldownOn429, r.nowFn())
 		} else if resp.StatusCode < 500 {
-			ts.recordSuccess(dispatchGen)
+			ts.recordSuccess(cand.selectionGen)
 		}
 
 		resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancelAttempt}
@@ -324,8 +353,8 @@ func (r *Router) Dispatch(ctx context.Context, in DispatchInput) (*DispatchResul
 			Response:         lastResp,
 			UsedRegion:       lastRegion,
 			UsedModelID:      lastModel,
-			Attempts:         idx + 1,
-			FailoverOccurred: idx > 0,
+			Attempts:         sentAttempts,
+			FailoverOccurred: sentAttempts > 1,
 		}, nil
 	}
 
@@ -397,34 +426,55 @@ func isRetryableStatus(code int) bool {
 	}
 }
 
-func selectOrderedTargets(targets []*targetState, now time.Time) []*targetState {
-	healthy := make([]*targetState, 0, len(targets))
-	cooling := make([]*targetState, 0, len(targets))
+func selectOrderedTargets(targets []*targetState, now time.Time) []candidateTarget {
+	healthy := make([]candidateTarget, 0, len(targets))
+	cooling := make([]candidateTarget, 0, len(targets))
 	for _, ts := range targets {
-		if ts.isAvailable(now) {
-			healthy = append(healthy, ts)
+		snap := ts.snapshotSelection(now)
+		if snap.available {
+			healthy = append(healthy, snap)
 		} else {
-			cooling = append(cooling, ts)
+			cooling = append(cooling, snap)
 		}
 	}
 	if len(healthy) > 0 {
 		return append(healthy, cooling...)
 	}
-	bestIdx := 0
-	for i := 1; i < len(cooling); i++ {
-		cooling[i].mu.Lock()
-		oi := cooling[i].openUntil
-		cooling[i].mu.Unlock()
+	sort.SliceStable(cooling, func(i, j int) bool {
+		return cooling[i].snapOpenUntil.Before(cooling[j].snapOpenUntil)
+	})
+	return cooling
+}
 
-		cooling[bestIdx].mu.Lock()
-		ob := cooling[bestIdx].openUntil
-		cooling[bestIdx].mu.Unlock()
-		if oi.Before(ob) {
-			bestIdx = i
+func redirectCoolingCandidate(candidates []candidateTarget, idx int, now time.Time) bool {
+	if idx >= len(candidates)-1 || candidates[idx].isAvailable(now) {
+		return false
+	}
+	hasHealthy := false
+	for j := idx + 1; j < len(candidates); j++ {
+		if candidates[j].isAvailable(now) {
+			hasHealthy = true
+			break
 		}
 	}
-	cooling[0], cooling[bestIdx] = cooling[bestIdx], cooling[0]
-	return cooling
+	if !hasHealthy {
+		return false
+	}
+	rem := make([]candidateTarget, 0, len(candidates)-idx)
+	cooling := make([]candidateTarget, 0, len(candidates)-idx)
+	for j := idx; j < len(candidates); j++ {
+		c := candidates[j]
+		if c.isAvailable(now) {
+			rem = append(rem, c)
+		} else {
+			cooling = append(cooling, c)
+		}
+	}
+	if len(rem) == 0 {
+		return false
+	}
+	copy(candidates[idx:], append(rem, cooling...))
+	return true
 }
 
 func (r *Router) HealthSnapshot() []TargetHealth {

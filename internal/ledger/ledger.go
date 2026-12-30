@@ -151,17 +151,24 @@ type bucketKeyMeta struct {
 	bucket string // YYYY-MM-DDTHH for 'h', YYYY-MM-DD for 'd', or opaque sessionID for 's'
 }
 
+type keyLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
 type MemoryLedger struct {
 	mu                     sync.Mutex
 	flushMu                sync.Mutex // Serializes full-batch flush passes
 	keyLocksMu             sync.Mutex
-	keyLocks               map[string]chan struct{} // Per-key mutexes coordinating strict admissions and in-flight settlement writes
+	keyLocks               map[string]*keyLockEntry // Refcounted per-key mutexes coordinating strict admissions and in-flight settlement writes
 	closeOnce              sync.Once
 	nowFn                  func() time.Time
 	limitsEpoch            uint64
 	scopeLimits            map[string]Limits
 	knownScopes            map[string]Limits          // Append-only historical scope registry for structural WAL/quarantine key parsing
 	keyWindows             map[string]bucketKeyMeta   // Explicit per-key window classification so opaque session IDs with '|' are never misparsed
+	activeTickets          map[string]int             // In-flight unsettled Ticket refcount per bucket key
+	keyLastActive          map[string]time.Time       // Last Reserve/settle timestamp per bucket key for bounded idle session eviction
 	hourly                 map[string]int64           // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
 	daily                  map[string]int64           // Pure-memory or strict-mode mirror: key = scope + "|d|" + YYYY-MM-DD
 	sessions               map[string]*sessionEntry
@@ -225,10 +232,12 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 	}
 	return &MemoryLedger{
 		nowFn:                  nowFn,
-		keyLocks:               make(map[string]chan struct{}),
+		keyLocks:               make(map[string]*keyLockEntry),
 		scopeLimits:            limits,
 		knownScopes:            known,
 		keyWindows:             make(map[string]bucketKeyMeta),
+		activeTickets:          make(map[string]int),
+		keyLastActive:          make(map[string]time.Time),
 		hourly:                 make(map[string]int64),
 		daily:                  make(map[string]int64),
 		sessions:               make(map[string]*sessionEntry),
@@ -316,6 +325,13 @@ func (m *MemoryLedger) ReloadScopesWithEpoch(epoch uint64, scopes map[string]con
 		if m.ddbClient != nil && !m.ddbStrict {
 			m.trackedKeys[hKey] = true
 			m.trackedKeys[dKey] = true
+			if lim.SessionMicros <= 0 {
+				for pk := range m.trackedKeys {
+					if wm, ok := m.lookupKeyWindowLocked(pk); ok && wm.scope == name && wm.kind == 's' {
+						delete(m.trackedKeys, pk)
+					}
+				}
+			}
 		}
 	}
 	m.scopeLimits = next
@@ -893,30 +909,68 @@ func (m *MemoryLedger) importNewJournalEntries() {
 	}
 }
 
-func (m *MemoryLedger) getKeyLock(pk string) chan struct{} {
+func (m *MemoryLedger) releaseKeyLockRef(pk string, ent *keyLockEntry) {
 	m.keyLocksMu.Lock()
-	ch, ok := m.keyLocks[pk]
-	if !ok {
-		ch = make(chan struct{}, 1)
-		m.keyLocks[pk] = ch
+	ent.refs--
+	if ent.refs <= 0 {
+		delete(m.keyLocks, pk)
 	}
 	m.keyLocksMu.Unlock()
-	return ch
 }
 
 func (m *MemoryLedger) lockKey(ctx context.Context, pk string) bool {
-	ch := m.getKeyLock(pk)
+	m.keyLocksMu.Lock()
+	ent, ok := m.keyLocks[pk]
+	if !ok {
+		ent = &keyLockEntry{ch: make(chan struct{}, 1)}
+		m.keyLocks[pk] = ent
+	}
+	ent.refs++
+	m.keyLocksMu.Unlock()
+
 	select {
-	case ch <- struct{}{}:
+	case ent.ch <- struct{}{}:
 		return true
 	case <-ctx.Done():
+		m.releaseKeyLockRef(pk, ent)
 		return false
 	}
 }
 
 func (m *MemoryLedger) unlockKey(pk string) {
-	ch := m.getKeyLock(pk)
-	<-ch
+	m.keyLocksMu.Lock()
+	ent := m.keyLocks[pk]
+	m.keyLocksMu.Unlock()
+	if ent == nil {
+		return
+	}
+	<-ent.ch
+	m.releaseKeyLockRef(pk, ent)
+}
+
+func (m *MemoryLedger) markTicketIssuedLocked(hKey, dKey, sKey string, now time.Time) {
+	m.activeTickets[hKey]++
+	m.keyLastActive[hKey] = now
+	m.activeTickets[dKey]++
+	m.keyLastActive[dKey] = now
+	if sKey != "" {
+		m.activeTickets[sKey]++
+		m.keyLastActive[sKey] = now
+	}
+}
+
+func (m *MemoryLedger) markTicketSettledLocked(t *Ticket, now time.Time) {
+	for _, k := range [3]string{t.hourKey, t.dayKey, t.sessionKey} {
+		if k == "" {
+			continue
+		}
+		if n := m.activeTickets[k] - 1; n > 0 {
+			m.activeTickets[k] = n
+		} else {
+			delete(m.activeTickets, k)
+		}
+		m.keyLastActive[k] = now
+	}
 }
 
 func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket, *Rejection) {
@@ -939,6 +993,9 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	if m.ddbClient != nil && m.ddbStrict {
 		m.mu.Lock()
 		m.syncReserveLimitsLocked(req)
+		if len(m.keyWindows) > 2048 {
+			m.pruneQuiescentKeysLocked(now, hourBucket, dayBucket)
+		}
 		m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 		hasPendingStrict := len(m.strictPending) > 0
 		m.mu.Unlock()
@@ -958,6 +1015,7 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 
 		m.mu.Lock()
 		m.inFlight[req.Scope] = satAdd(m.inFlight[req.Scope], reserve)
+		m.markTicketIssuedLocked(hKey, dKey, sKey, now)
 		m.mu.Unlock()
 
 		return &Ticket{
@@ -983,6 +1041,9 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	// 3. Pure In-Memory mode (checked against signed int64 overflow).
 	m.mu.Lock()
 	m.syncReserveLimitsLocked(req)
+	if len(m.keyWindows) > 2048 {
+		m.pruneQuiescentKeysLocked(now, hourBucket, dayBucket)
+	}
 	m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 
 	if req.Limits.HourlyMicros > 0 {
@@ -1040,6 +1101,7 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	if sKey != "" {
 		m.addLocalSessionLocked(sKey, reserve, now)
 	}
+	m.markTicketIssuedLocked(hKey, dKey, sKey, now)
 	m.mu.Unlock()
 
 	return &Ticket{
@@ -1060,11 +1122,19 @@ func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveReques
 	for {
 		m.mu.Lock()
 		m.syncReserveLimitsLocked(req)
+		if len(m.keyWindows) > 2048 {
+			m.pruneQuiescentKeysLocked(now, hourBucket, dayBucket)
+		}
 		m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
+		m.keyLastActive[hKey] = now
+		m.keyLastActive[dKey] = now
 		m.trackedKeys[hKey] = true
 		m.trackedKeys[dKey] = true
 		if sKey != "" {
-			m.trackedKeys[sKey] = true
+			m.keyLastActive[sKey] = now
+			if req.Limits.SessionMicros > 0 {
+				m.trackedKeys[sKey] = true
+			}
 		}
 
 		if !attemptedSeed {
@@ -1075,7 +1145,7 @@ func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveReques
 			if !m.seededKeys[dKey] {
 				unseeded = append(unseeded, dKey)
 			}
-			if sKey != "" && !m.seededKeys[sKey] {
+			if sKey != "" && req.Limits.SessionMicros > 0 && !m.seededKeys[sKey] {
 				unseeded = append(unseeded, sKey)
 			}
 			if len(unseeded) > 0 {
@@ -1172,7 +1242,7 @@ func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveReques
 			m.mu.Unlock()
 			refreshedOnce = true
 			keys := []string{hKey, dKey}
-			if sKey != "" {
+			if sKey != "" && req.Limits.SessionMicros > 0 {
 				keys = append(keys, sKey)
 			}
 			_, _ = m.refreshRemoteKeys(ctx, keys)
@@ -1221,6 +1291,7 @@ func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveReques
 		m.hourly[hKey] = m.effectiveAsyncLocked(hKey)
 		m.daily[dKey] = m.effectiveAsyncLocked(dKey)
 		m.inFlight[req.Scope] = satAdd(m.inFlight[req.Scope], reserve)
+		m.markTicketIssuedLocked(hKey, dKey, sKey, now)
 		m.mu.Unlock()
 
 		return &Ticket{
@@ -1299,6 +1370,7 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 
 	if t.strictDynamo && m.ddbClient != nil {
 		m.mu.Lock()
+		m.markTicketSettledLocked(t, now)
 		m.inFlight[t.scope] = maxZero(satSub(m.inFlight[t.scope], t.reservedMicros))
 		if actualMicros > 0 {
 			m.totalSpent[t.scope] = satAdd(m.totalSpent[t.scope], actualMicros)
@@ -1330,6 +1402,7 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 	}
 
 	m.mu.Lock()
+	m.markTicketSettledLocked(t, now)
 	m.inFlight[t.scope] = maxZero(satSub(m.inFlight[t.scope], t.reservedMicros))
 	if m.ddbClient != nil && !m.ddbStrict {
 		if delta != 0 {
@@ -1851,13 +1924,166 @@ func (m *MemoryLedger) Snapshot() []ScopeStatus {
 	return out
 }
 
-func (m *MemoryLedger) evictOldSessionsLocked(now time.Time) {
-	cutoff := now.Add(-24 * time.Hour)
-	for k, v := range m.sessions {
-		if v.updatedAt.Before(cutoff) {
-			delete(m.sessions, k)
+const (
+	maxCachedDynamoCappedSessions = 256
+	maxMemoryUncappedSessions     = 2048
+	maxMemoryCappedSessions       = 16384
+)
+
+type keyActivityEntry struct {
+	pk         string
+	lastActive time.Time
+}
+
+func (m *MemoryLedger) isQuiescentPrunableKeyLocked(pk string, busyPKs map[string]bool) bool {
+	if busyPKs[pk] ||
+		m.activeTickets[pk] > 0 ||
+		m.pendingDelta[pk] != 0 ||
+		m.asyncWriteInFlight[pk] > 0 ||
+		m.staleReadKeys[pk] ||
+		m.unpersistedKeys[pk] ||
+		m.asyncConflictKeys[pk] ||
+		m.keySyncErrs[pk] != nil {
+		return false
+	}
+	return true
+}
+
+func (m *MemoryLedger) deleteQuiescentKeyLocked(pk string) {
+	delete(m.trackedKeys, pk)
+	delete(m.seededKeys, pk)
+	delete(m.keyWindows, pk)
+	delete(m.activeTickets, pk)
+	delete(m.keyLastActive, pk)
+	delete(m.hourly, pk)
+	delete(m.daily, pk)
+	delete(m.sessions, pk)
+	delete(m.pendingDelta, pk)
+	delete(m.remoteSynced, pk)
+	delete(m.asyncLastObservedSpent, pk)
+	delete(m.asyncRemoteEpoch, pk)
+	delete(m.asyncRemoteRev, pk)
+	delete(m.asyncRetiredEpochs, pk)
+	delete(m.asyncConflictKeys, pk)
+	delete(m.asyncConflictGen, pk)
+	delete(m.asyncReadFloor, pk)
+	delete(m.staleReadKeys, pk)
+	delete(m.asyncKeyGen, pk)
+	delete(m.asyncReadSeqNext, pk)
+	delete(m.asyncPublishedReadSeq, pk)
+	delete(m.asyncWriteInFlight, pk)
+}
+
+func (m *MemoryLedger) evictOldestKeyEntriesLocked(entries []keyActivityEntry, capLimit int) {
+	if len(entries) <= capLimit {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].lastActive.Equal(entries[j].lastActive) {
+			return entries[i].pk < entries[j].pk
+		}
+		return entries[i].lastActive.Before(entries[j].lastActive)
+	})
+	evictCount := len(entries) - capLimit
+	for i := 0; i < evictCount; i++ {
+		m.deleteQuiescentKeyLocked(entries[i].pk)
+	}
+}
+
+func (m *MemoryLedger) pruneQuiescentKeysLocked(now time.Time, curHourBucket, curDayBucket string) {
+	m.retireExpiredWindowConflictsLocked(now)
+
+	busyPKs := make(map[string]bool, len(m.asyncBatches)+len(m.strictPending)+len(m.quarantined))
+	for _, b := range m.asyncBatches {
+		busyPKs[b.PK] = true
+	}
+	for _, adj := range m.strictPending {
+		busyPKs[adj.PK] = true
+	}
+	for _, q := range m.quarantined {
+		busyPKs[q.PK] = true
+	}
+
+	candidateSet := make(map[string]struct{}, len(m.keyWindows)+len(m.trackedKeys)+len(m.sessions))
+	for pk := range m.keyWindows {
+		candidateSet[pk] = struct{}{}
+	}
+	for pk := range m.trackedKeys {
+		candidateSet[pk] = struct{}{}
+	}
+	for pk := range m.sessions {
+		candidateSet[pk] = struct{}{}
+	}
+
+	memIdleCutoff := now.Add(-24 * time.Hour)
+	seedingGraceCutoff := now.Add(-60 * time.Second)
+	var ddbCappedEvictable []keyActivityEntry
+	ddbCappedTotal := 0
+	var memUncapped []keyActivityEntry
+	var memCapped []keyActivityEntry
+
+	for pk := range candidateSet {
+		if !m.isQuiescentPrunableKeyLocked(pk, busyPKs) {
+			if wm, ok := m.lookupKeyWindowLocked(pk); ok && wm.kind == 's' && m.ddbClient != nil && (m.scopeLimits[wm.scope].SessionMicros > 0 || m.trackedKeys[pk]) {
+				ddbCappedTotal++
+			}
+			continue
+		}
+		wm, ok := m.lookupKeyWindowLocked(pk)
+		if !ok {
+			continue
+		}
+		switch wm.kind {
+		case 'h', 'd':
+			if m.isExpiredTimeWindowKeyLocked(pk, curHourBucket, curDayBucket) {
+				m.deleteQuiescentKeyLocked(pk)
+			}
+		case 's':
+			capped := m.scopeLimits[wm.scope].SessionMicros > 0
+			lastActive := m.keyLastActive[pk]
+			if lastActive.IsZero() {
+				if se, hasSE := m.sessions[pk]; hasSE {
+					lastActive = se.updatedAt
+				}
+			}
+			if m.ddbClient != nil {
+				if !capped && !m.trackedKeys[pk] {
+					m.deleteQuiescentKeyLocked(pk)
+					continue
+				}
+				ddbCappedTotal++
+				if lastActive.IsZero() || !lastActive.After(seedingGraceCutoff) {
+					ddbCappedEvictable = append(ddbCappedEvictable, keyActivityEntry{pk: pk, lastActive: lastActive})
+				}
+				continue
+			}
+			if !lastActive.IsZero() && lastActive.Before(memIdleCutoff) {
+				m.deleteQuiescentKeyLocked(pk)
+				continue
+			}
+			if capped {
+				memCapped = append(memCapped, keyActivityEntry{pk: pk, lastActive: lastActive})
+			} else {
+				memUncapped = append(memUncapped, keyActivityEntry{pk: pk, lastActive: lastActive})
+			}
 		}
 	}
+
+	if m.ddbClient != nil && ddbCappedTotal > maxCachedDynamoCappedSessions && len(ddbCappedEvictable) > 0 {
+		excess := ddbCappedTotal - maxCachedDynamoCappedSessions
+		if excess > len(ddbCappedEvictable) {
+			excess = len(ddbCappedEvictable)
+		}
+		m.evictOldestKeyEntriesLocked(ddbCappedEvictable, len(ddbCappedEvictable)-excess)
+	}
+	if m.ddbClient == nil {
+		m.evictOldestKeyEntriesLocked(memUncapped, maxMemoryUncappedSessions)
+		m.evictOldestKeyEntriesLocked(memCapped, maxMemoryCappedSessions)
+	}
+}
+
+func (m *MemoryLedger) evictOldSessionsLocked(now time.Time) {
+	m.pruneQuiescentKeysLocked(now, now.Format("2006-01-02T15"), now.Format("2006-01-02"))
 }
 
 func (m *MemoryLedger) backgroundFlushLoop(interval time.Duration) {
@@ -1939,7 +2165,7 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 		touchedPKs[b.PK] = true
 	}
 
-	m.retireExpiredWindowConflictsLocked(now)
+	m.pruneQuiescentKeysLocked(now, hourBucket, dayBucket)
 	pollSet := make(map[string]bool)
 	for k := range m.trackedKeys {
 		if m.isExpiredTimeWindowKeyLocked(k, hourBucket, dayBucket) && !m.staleReadKeys[k] {
@@ -2068,13 +2294,12 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			errs = append(errs, staleErr)
 		}
 	}
-	if len(errs) == 0 {
-		m.mu.Lock()
-		if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
-			m.lastSyncErr = nil
-		}
-		m.mu.Unlock()
+	m.mu.Lock()
+	m.pruneQuiescentKeysLocked(now, hourBucket, dayBucket)
+	if len(errs) == 0 && len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
+		m.lastSyncErr = nil
 	}
+	m.mu.Unlock()
 	return errors.Join(errs...)
 }
 

@@ -593,6 +593,281 @@ func TestStaleInFlightSuccessDoesNotClearNewerCooldownAndPreservesIntentionalPro
 			t.Fatalf("expected intentional recovery probe on us-west-2 to close its circuit breaker, got %+v", westAfter)
 		}
 	})
+
+	t.Run("blocked_build_body_redirects_to_healthy_alternative_without_sending_or_clearing_cooldown", func(t *testing.T) {
+		var eastHits atomic.Int64
+		var westHits atomic.Int64
+
+		eastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := eastHits.Add(1)
+			if n == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"message":"Too many requests"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"region":"east-recovered"}`))
+		}))
+		defer eastSrv.Close()
+
+		westSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			westHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"region":"west"}`))
+		}))
+		defer westSrv.Close()
+
+		var clockMu sync.Mutex
+		t0 := time.Date(2026, 12, 30, 23, 20, 0, 0, time.UTC)
+		curNow := t0
+		setNow := func(ts time.Time) {
+			clockMu.Lock()
+			curNow = ts
+			clockMu.Unlock()
+		}
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curNow
+		}
+
+		cfg := config.Config{
+			PrimaryRegion: "us-east-1",
+			ResidencyRings: map[string]config.RingConfig{
+				"us": {
+					CooldownOn429: cooldown,
+					TTFTTimeout:   5 * time.Second,
+					Targets: []config.TargetConfig{
+						{Region: "us-east-1", ModelRewrite: "prefix:us", EndpointURL: eastSrv.URL},
+						{Region: "us-west-2", ModelRewrite: "keep", EndpointURL: westSrv.URL},
+					},
+				},
+			},
+		}
+		rtr, err := New(context.Background(), cfg, Options{
+			CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATEST", "secret", ""),
+			NowFn:               nowFn,
+		})
+		if err != nil {
+			t.Fatalf("router.New: %v", err)
+		}
+
+		// 1. Block A inside its first BuildBodyForID callback after target selection (before any HTTP send).
+		aInBuildBody := make(chan struct{})
+		releaseABuildBody := make(chan struct{})
+		var aBuiltModels []string
+		var aModelsMu sync.Mutex
+
+		type callOut struct {
+			res *DispatchResult
+			err error
+		}
+		aDone := make(chan callOut, 1)
+		go func() {
+			var blockOnce sync.Once
+			res, dErr := rtr.Dispatch(context.Background(), DispatchInput{
+				RingName:      "us",
+				ModelID:       "amazon.nova-pro-v1:0",
+				OperationPath: "converse",
+				BuildBodyForID: func(rewritten string) ([]byte, error) {
+					aModelsMu.Lock()
+					aBuiltModels = append(aBuiltModels, rewritten)
+					aModelsMu.Unlock()
+					blockOnce.Do(func() {
+						close(aInBuildBody)
+						<-releaseABuildBody
+					})
+					return []byte(`{"model":"` + rewritten + `"}`), nil
+				},
+			})
+			if dErr == nil {
+				_, _ = io.ReadAll(res.Response.Body)
+				_ = res.Response.Body.Close()
+			}
+			aDone <- callOut{res: res, err: dErr}
+		}()
+		<-aInBuildBody
+		if eastHits.Load() != 0 {
+			t.Fatalf("expected 0 HTTP hits on east while A is blocked in BuildBodyForID, got %d", eastHits.Load())
+		}
+
+		// 2. Dispatch B at tThrottle: east returns 429, west succeeds.
+		tThrottle := t0.Add(50 * time.Millisecond)
+		setNow(tThrottle)
+		resB, err := rtr.Dispatch(context.Background(), DispatchInput{
+			RingName:       "us",
+			ModelID:        "amazon.nova-pro-v1:0",
+			OperationPath:  "converse",
+			BuildBodyForID: func(id string) ([]byte, error) { return []byte(`{}`), nil },
+		})
+		if err != nil {
+			t.Fatalf("Request B failed: %v", err)
+		}
+		_, _ = io.ReadAll(resB.Response.Body)
+		_ = resB.Response.Body.Close()
+		if resB.UsedRegion != "us-west-2" || !resB.FailoverOccurred {
+			t.Fatalf("expected B to fail over to us-west-2, got %+v", resB)
+		}
+		eastAfterB := findTargetHealth(t, rtr.HealthSnapshot(), "us-east-1")
+		if !eastAfterB.CircuitOpen || eastAfterB.TotalThrottled429 != 1 || eastAfterB.TotalRequests != 1 {
+			t.Fatalf("expected east open with throttled=1, reqs=1 after B, got %+v", eastAfterB)
+		}
+
+		// 3. Release A: pre-send revalidation must redirect A to healthy us-west-2 without sending to us-east-1.
+		setNow(tThrottle.Add(100 * time.Millisecond))
+		close(releaseABuildBody)
+		outA := <-aDone
+		if outA.err != nil {
+			t.Fatalf("Request A failed: %v", outA.err)
+		}
+		if outA.res.UsedRegion != "us-west-2" || outA.res.UsedModelID != "amazon.nova-pro-v1:0" || outA.res.Attempts != 1 || outA.res.FailoverOccurred {
+			t.Fatalf("expected Request A to redirect pre-send to us-west-2 (attempts=1, failover=false), got %+v", outA.res)
+		}
+		if eastHits.Load() != 1 || westHits.Load() != 2 {
+			t.Fatalf("expected eastHits=1 (A never sent to east) and westHits=2, got eastHits=%d westHits=%d", eastHits.Load(), westHits.Load())
+		}
+		aModelsMu.Lock()
+		gotModels := append([]string(nil), aBuiltModels...)
+		aModelsMu.Unlock()
+		if len(gotModels) != 2 || gotModels[0] != "us.amazon.nova-pro-v1:0" || gotModels[1] != "amazon.nova-pro-v1:0" {
+			t.Fatalf("expected A to rebuild body for redirected target rewrite, got %v", gotModels)
+		}
+
+		// 4. At expiry minus 1ns, east MUST still report circuitOpen=true and probe C MUST hit west directly.
+		setNow(tThrottle.Add(cooldown - time.Nanosecond))
+		eastBeforeExpiry := findTargetHealth(t, rtr.HealthSnapshot(), "us-east-1")
+		if !eastBeforeExpiry.CircuitOpen || eastBeforeExpiry.TotalRequests != 1 || eastBeforeExpiry.TotalThrottled429 != 1 {
+			t.Fatalf("expected east still circuitOpen=true with reqs=1 at expiry-1ns, got %+v", eastBeforeExpiry)
+		}
+		resC, err := rtr.Dispatch(context.Background(), DispatchInput{
+			RingName:       "us",
+			ModelID:        "amazon.nova-pro-v1:0",
+			OperationPath:  "converse",
+			BuildBodyForID: func(id string) ([]byte, error) { return []byte(`{}`), nil },
+		})
+		if err != nil {
+			t.Fatalf("Request C failed: %v", err)
+		}
+		_, _ = io.ReadAll(resC.Response.Body)
+		_ = resC.Response.Body.Close()
+		if resC.UsedRegion != "us-west-2" || resC.FailoverOccurred || eastHits.Load() != 1 || westHits.Load() != 3 {
+			t.Fatalf("expected C at expiry-1ns to route to west (eastHits=1, westHits=3), got res=%+v eastHits=%d westHits=%d", resC, eastHits.Load(), westHits.Load())
+		}
+
+		// 5. At exact expiry, east recovers cleanly.
+		setNow(tThrottle.Add(cooldown))
+		resD, err := rtr.Dispatch(context.Background(), DispatchInput{
+			RingName:       "us",
+			ModelID:        "amazon.nova-pro-v1:0",
+			OperationPath:  "converse",
+			BuildBodyForID: func(id string) ([]byte, error) { return []byte(`{}`), nil },
+		})
+		if err != nil {
+			t.Fatalf("Request D at expiry failed: %v", err)
+		}
+		_, _ = io.ReadAll(resD.Response.Body)
+		_ = resD.Response.Body.Close()
+		if resD.UsedRegion != "us-east-1" || eastHits.Load() != 2 {
+			t.Fatalf("expected D at exact expiry to return to east (eastHits=2), got res=%+v eastHits=%d", resD, eastHits.Load())
+		}
+	})
+
+	t.Run("blocked_build_body_without_healthy_alternative_retains_original_selection_gen_and_preserves_cooldown", func(t *testing.T) {
+		var eastHits atomic.Int64
+		eastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if eastHits.Add(1) == 1 {
+				// First HTTP call to arrive is B (returns 429).
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			// Second HTTP call is A (no healthy alternative exists, returns 200).
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer eastSrv.Close()
+
+		var clockMu sync.Mutex
+		t0 := time.Date(2026, 12, 30, 23, 25, 0, 0, time.UTC)
+		curNow := t0
+		setNow := func(ts time.Time) {
+			clockMu.Lock()
+			curNow = ts
+			clockMu.Unlock()
+		}
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curNow
+		}
+
+		cfg := config.Config{
+			PrimaryRegion: "us-east-1",
+			ResidencyRings: map[string]config.RingConfig{
+				"us": {
+					CooldownOn429: cooldown,
+					TTFTTimeout:   5 * time.Second,
+					Targets: []config.TargetConfig{
+						{Region: "us-east-1", ModelRewrite: "keep", EndpointURL: eastSrv.URL},
+					},
+				},
+			},
+		}
+		rtr, err := New(context.Background(), cfg, Options{
+			CredentialsProvider: credentials.NewStaticCredentialsProvider("AKIATEST", "secret", ""),
+			NowFn:               nowFn,
+		})
+		if err != nil {
+			t.Fatalf("router.New: %v", err)
+		}
+
+		aInBuild := make(chan struct{})
+		releaseABuild := make(chan struct{})
+		aDone := make(chan error, 1)
+		go func() {
+			res, dErr := rtr.Dispatch(context.Background(), DispatchInput{
+				RingName:      "us",
+				ModelID:       "amazon.nova-pro-v1:0",
+				OperationPath: "converse",
+				BuildBodyForID: func(id string) ([]byte, error) {
+					close(aInBuild)
+					<-releaseABuild
+					return []byte(`{}`), nil
+				},
+			})
+			if dErr == nil {
+				_ = res.Response.Body.Close()
+			}
+			aDone <- dErr
+		}()
+		<-aInBuild
+
+		tThrottle := t0.Add(20 * time.Millisecond)
+		setNow(tThrottle)
+		resB, err := rtr.Dispatch(context.Background(), DispatchInput{
+			RingName:       "us",
+			ModelID:        "amazon.nova-pro-v1:0",
+			OperationPath:  "converse",
+			BuildBodyForID: func(id string) ([]byte, error) { return []byte(`{}`), nil },
+		})
+		if err != nil {
+			t.Fatalf("B failed: %v", err)
+		}
+		_ = resB.Response.Body.Close()
+
+		close(releaseABuild)
+		if err := <-aDone; err != nil {
+			t.Fatalf("A failed: %v", err)
+		}
+
+		setNow(tThrottle.Add(cooldown - time.Nanosecond))
+		eastBeforeExpiry := findTargetHealth(t, rtr.HealthSnapshot(), "us-east-1")
+		if !eastBeforeExpiry.CircuitOpen {
+			t.Fatalf("expected pre-throttle selection A not to clear B's cooldown when no healthy alternative existed, got %+v", eastBeforeExpiry)
+		}
+	})
 }
 
 

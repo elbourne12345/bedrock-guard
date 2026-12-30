@@ -22,3 +22,18 @@ func ValidateJournalPayloadForTest(raw []byte) (int, error) {
 	}
 	return len(entries), nil
 }
+
+// DebugStatsForTest exposes read-only map counts for quiescent pruning and LRU bounds tests.
+func DebugStatsForTest(m *MemoryLedger) (trackedKeys, windowKeys, remoteSyncedKeys, keyLocks, activeTickets int) {
+	m.keyLocksMu.Lock()
+	kl := len(m.keyLocks)
+	m.keyLocksMu.Unlock()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.trackedKeys), len(m.keyWindows), len(m.remoteSynced), kl, len(m.activeTickets)
+}
+
+func (m *MemoryLedger) DebugStatsForTest() (trackedKeys, windowKeys, remoteSyncedKeys, keyLocks, activeTickets int) {
+	return DebugStatsForTest(m)
+}
