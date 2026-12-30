@@ -293,7 +293,8 @@ func applyEnvOverrides(cfg *Config) error {
 }
 
 // ParseFailoverTargets parses compact env strings like "eu-west-2,eu:eu-central-1,eu:eu-west-1"
-// where "eu:eu-central-1" means region="eu-central-1" with model_rewrite="prefix:eu".
+// (with optional "=https://vpce-..." endpoint override per target) where "eu:eu-central-1" means
+// region="eu-central-1" with model_rewrite="prefix:eu".
 func ParseFailoverTargets(spec string) ([]TargetConfig, error) {
 	parts := strings.Split(spec, ",")
 	var out []TargetConfig
@@ -301,6 +302,14 @@ func ParseFailoverTargets(spec string) ([]TargetConfig, error) {
 		item := strings.TrimSpace(raw)
 		if item == "" {
 			continue
+		}
+		endpointURL := ""
+		if eqIdx := strings.Index(item, "="); eqIdx > 0 {
+			endpointURL = strings.TrimSpace(item[eqIdx+1:])
+			item = strings.TrimSpace(item[:eqIdx])
+			if endpointURL == "" || item == "" {
+				return nil, fmt.Errorf("invalid failover target %q", raw)
+			}
 		}
 		if strings.Contains(item, ":") && !strings.HasPrefix(item, "http") {
 			kv := strings.SplitN(item, ":", 2)
@@ -313,9 +322,9 @@ func ParseFailoverTargets(spec string) ([]TargetConfig, error) {
 			if pfx == "keep" || pfx == "strip_prefix" {
 				rewrite = pfx
 			}
-			out = append(out, TargetConfig{Region: reg, ModelRewrite: rewrite})
+			out = append(out, TargetConfig{Region: reg, ModelRewrite: rewrite, EndpointURL: endpointURL})
 		} else {
-			out = append(out, TargetConfig{Region: item, ModelRewrite: "keep"})
+			out = append(out, TargetConfig{Region: item, ModelRewrite: "keep", EndpointURL: endpointURL})
 		}
 	}
 	if len(out) == 0 {

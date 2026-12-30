@@ -409,6 +409,318 @@
       }
     },
     {
+      "modelId": "anthropic.claude-sonnet-4-6",
+      "provider": "Anthropic",
+      "displayName": "Claude Sonnet 4.6",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-sonnet-5",
+      "provider": "Anthropic",
+      "displayName": "Claude Sonnet 5",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-sonnet-5-5",
+      "provider": "Anthropic",
+      "displayName": "Claude Sonnet 5.5",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-sonnet-5-6",
+      "provider": "Anthropic",
+      "displayName": "Claude Sonnet 5.6",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "3.00",
+        "usdPerMillionOutput": "15.00",
+        "usdPerMillionCacheReadInput": "0.30",
+        "usdPerMillionCacheWriteInput": "3.75"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-opus-5-6",
+      "provider": "Anthropic",
+      "displayName": "Claude Opus 5.6",
+      "profilePrefixes": ["us", "eu", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "5.00",
+        "usdPerMillionOutput": "25.00",
+        "usdPerMillionCacheReadInput": "0.50",
+        "usdPerMillionCacheWriteInput": "6.25"
+      }
+    },
+    {
+      "modelId": "anthropic.claude-haiku-5-5",
+      "provider": "Anthropic",
+      "displayName": "Claude Haiku 5.5",
+      "profilePrefixes": ["us", "eu", "apac", "global"],
+      "supportsTools": true,
+      "supportsReasoning": true,
+      "supportsPromptCaching": true,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard",
+        "usdPerMillionInput": "1.00",
+        "usdPerMillionOutput": "5.00",
+        "usdPerMillionCacheReadInput": "0.10",
+        "usdPerMillionCacheWriteInput": "1.25"
+      }
+    },
+    {
+      "modelId": "meta.llama3-1-8b-instruct-v1:0",
+      "provider": "Meta",
+      "displayName": "Llama 3.1 8B Instruct",
+      "profilePrefixes": ["us", "eu"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard-uncached",
+        "usdPerMillionInput": "0.22",
+        "usdPerMillionOutput": "0.22"
+      }
+    },
+    {
+      "modelId": "meta.llama3-1-70b-instruct-v1:0",
+      "provider": "Meta",
+      "displayName": "Llama 3.1 70B Instruct",
+      "profilePrefixes": ["us", "eu"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard-uncached",
+        "usdPerMillionInput": "0.72",
+        "usdPerMillionOutput": "0.72"
+      }
+    },
+    {
+      "modelId": "meta.llama4-scout-17b-instruct-v1:0",
+      "provider": "Meta",
+      "displayName": "Llama 4 Scout 17B Instruct",
+      "profilePrefixes": ["us", "eu"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard-uncached",
+        "usdPerMillionInput": "0.17",
+        "usdPerMillionOutput": "0.66"
+      }
+    },
+    {
+      "modelId": "meta.llama4-maverick-17b-instruct-v1:0",
+      "provider": "Meta",
+      "displayName": "Llama 4 Maverick 17B Instruct",
+      "profilePrefixes": ["us", "eu"],
+      "supportsTools": true,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "standard-uncached",
+        "usdPerMillionInput": "0.24",
+        "usdPerMillionOutput": "0.97"
+      }
+    },
+    {
+      "modelId": "amazon.titan-embed-text-v2:0",
+      "provider": "Amazon",
+      "displayName": "Titan Text Embeddings V2",
+      "profilePrefixes": [],
+      "supportsTools": false,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "embeddings",
+        "usdPerMillionInput": "0.02",
+        "usdPerMillionOutput": "0.00"
+      }
+    },
+    {
+      "modelId": "amazon.titan-embed-text-v1",
+      "provider": "Amazon",
+      "displayName": "Titan Embeddings G1 - Text",
+      "profilePrefixes": [],
+      "supportsTools": false,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "embeddings",
+        "usdPerMillionInput": "0.10",
+        "usdPerMillionOutput": "0.00"
+      }
+    },
+    {
+      "modelId": "cohere.embed-english-v3",
+      "provider": "Cohere",
+      "displayName": "Cohere Embed English v3",
+      "profilePrefixes": [],
+      "supportsTools": false,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "embeddings",
+        "usdPerMillionInput": "0.10",
+        "usdPerMillionOutput": "0.00"
+      }
+    },
+    {
+      "modelId": "cohere.embed-multilingual-v3",
+      "provider": "Cohere",
+      "displayName": "Cohere Embed Multilingual v3",
+      "profilePrefixes": [],
+      "supportsTools": false,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "embeddings",
+        "usdPerMillionInput": "0.10",
+        "usdPerMillionOutput": "0.00"
+      }
+    },
+    {
+      "modelId": "cohere.embed-v4:0",
+      "provider": "Cohere",
+      "displayName": "Cohere Embed v4",
+      "profilePrefixes": [],
+      "supportsTools": false,
+      "supportsReasoning": false,
+      "supportsPromptCaching": false,
+      "lifecycle": {
+        "status": "active",
+        "deprecationDate": null,
+        "eolDate": null,
+        "recommendedReplacements": []
+      },
+      "pricing": {
+        "tier": "embeddings",
+        "usdPerMillionInput": "0.12",
+        "usdPerMillionOutput": "0.00"
+      }
+    },
+    {
       "modelId": "mistral.mistral-large-2407-v1:0",
       "provider": "Mistral AI",
       "displayName": "Mistral Large (24.07)",

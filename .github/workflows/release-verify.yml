@@ -1,0 +1,85 @@
+name: Release Artifact Digest Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_uri:
+        description: "Pushed multi-arch manifest URI (e.g. 709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.1)"
+        required: true
+        type: string
+      expected_version:
+        description: "Expected SemVer release version embedded in /bedrock-guard (e.g. 1.0.1)"
+        required: true
+        type: string
+      aws_role_arn:
+        description: "Optional IAM OIDC Role ARN for private/Marketplace ECR pull authentication"
+        required: false
+        default: ""
+        type: string
+      aws_region:
+        description: "AWS region for ECR login (us-east-1 for AWS Marketplace ECR)"
+        required: false
+        default: "us-east-1"
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify-pushed-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - name: Authenticate to AWS ECR via OIDC (when aws_role_arn is provided)
+        if: ${{ inputs.aws_role_arn != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Docker login to target ECR registry (when aws_role_arn is provided)
+        if: ${{ inputs.aws_role_arn != '' }}
+        run: |
+          REG_HOST="${MANIFEST_URI%%/*}"
+          aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${REG_HOST}"
+        env:
+          MANIFEST_URI: ${{ inputs.manifest_uri }}
+          AWS_REGION: ${{ inputs.aws_region }}
+
+      - name: Install govulncheck and Trivy
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+
+      - name: Extract binary from every pushed child platform digest, verify ELF + version + Trivy + SBOM, and record digests
+        run: |
+          ./scripts/verify-release-artifacts.sh \
+            --manifest-uri "${MANIFEST_URI}" \
+            --expected-version "${EXPECTED_VERSION}" \
+            --out-dir /tmp/pushed-release-gates
+          {
+            echo "## Pushed Multi-Arch Release Verification"
+            echo ""
+            echo '```json'
+            cat /tmp/pushed-release-gates/release-gate-report.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          MANIFEST_URI: ${{ inputs.manifest_uri }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+
+      - name: Upload digest attestation & SPDX SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-gate-attestation-${{ inputs.expected_version }}
+          path: |
+            /tmp/pushed-release-gates/release-gate-report.json
+            /tmp/pushed-release-gates/sbom.spdx.json
+            /tmp/pushed-release-gates/bedrock-guard-*.tgz
+          if-no-files-found: error

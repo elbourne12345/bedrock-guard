@@ -267,8 +267,10 @@ func TestHelmRenderedServiceAndReplicaBackendGuard(t *testing.T) {
 			}
 			containers := podSpec["containers"].([]any)
 			c0 := containers[0].(map[string]any)
-			if img, _ := c0["image"].(string); img != "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0" {
-				t.Fatalf("container image = %q, want pinned Marketplace URI", img)
+			wantVer := readExpectedReleaseVersion(t, root)
+			wantImg := "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:" + wantVer
+			if img, _ := c0["image"].(string); img != wantImg {
+				t.Fatalf("container image = %q, want %q", img, wantImg)
 			}
 		case "ServiceAccount":
 			foundSA = true
@@ -428,10 +430,57 @@ func TestHelmRenderedServiceAndReplicaBackendGuard(t *testing.T) {
 	}
 }
 
+var reStrictSemVer = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
+
+func readExpectedReleaseVersion(t *testing.T, root string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "VERSION"))
+	if err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\r\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("VERSION must contain exactly 1 line, got %d", len(lines))
+	}
+	ver := strings.TrimSpace(lines[0])
+	if !reStrictSemVer.MatchString(ver) {
+		t.Fatalf("VERSION %q is not a valid 3-part SemVer tag", ver)
+	}
+	return ver
+}
+
+func readMainGoVersionCoordinates(t *testing.T, root string) (goVer, goBannerVer string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "cmd", "bedrock-guard", "main.go"))
+	if err != nil {
+		t.Fatalf("read cmd/bedrock-guard/main.go: %v", err)
+	}
+	src := string(raw)
+	reGoVer := regexp.MustCompile(`(?m)^\tversion\s+=\s+"([^"]+)"$`)
+	reGoBan := regexp.MustCompile(`(?m)^\treleaseBanner\s+=\s+"bedrock-guard v([^"]+)"$`)
+	mv := reGoVer.FindAllStringSubmatch(src, -1)
+	mb := reGoBan.FindAllStringSubmatch(src, -1)
+	if len(mv) != 1 || len(mb) != 1 {
+		t.Fatalf("expected unique version and releaseBanner definitions in cmd/bedrock-guard/main.go (got %d, %d)", len(mv), len(mb))
+	}
+	return mv[0][1], mb[0][1]
+}
+
 func TestMarketplaceManifestAgreementAndReadmePrerequisites(t *testing.T) {
 	root := repoRootDir(t)
-	const wantURI = "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0"
-	const wantVer = "1.0.0"
+	wantVer := readExpectedReleaseVersion(t, root)
+	wantURI := "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:" + wantVer
+
+	if version != wantVer {
+		t.Fatalf("compiled binary version = %q, want VERSION %q", version, wantVer)
+	}
+	if gotBanner := versionString(); gotBanner != "bedrock-guard v"+wantVer {
+		t.Fatalf("versionString() = %q, want %q", gotBanner, "bedrock-guard v"+wantVer)
+	}
+	goVer, goBannerVer := readMainGoVersionCoordinates(t, root)
+	if goVer != wantVer || goBannerVer != wantVer {
+		t.Fatalf("main.go version/releaseBanner = %q/%q, want %q", goVer, goBannerVer, wantVer)
+	}
 
 	cfn, hcVer, hcApp, helmURI, tfURI := readManifestCoordinates(t, root)
 	if cfn != wantURI || helmURI != wantURI || tfURI != wantURI {
@@ -507,6 +556,8 @@ func readManifestCoordinates(t *testing.T, root string) (cfnURI, chartVer, chart
 }
 
 var releaseManagedFiles = []string{
+	"VERSION",
+	"cmd/bedrock-guard/main.go",
 	"scripts/prepare-marketplace-release.sh",
 	"deploy/cloudformation/fargate.yaml",
 	"deploy/helm/bedrock-guard/Chart.yaml",
@@ -534,6 +585,45 @@ func stageReleaseWorkspace(t *testing.T, srcRoot string) string {
 		if err := os.WriteFile(dstPath, data, mode); err != nil {
 			t.Fatalf("write %s: %v", dstPath, err)
 		}
+	}
+	return dstRoot
+}
+
+func copyTreeForPreparedSuiteCheck(t *testing.T, srcRoot string) string {
+	t.Helper()
+	dstRoot := t.TempDir()
+	err := filepath.WalkDir(srcRoot, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcRoot, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(filepath.Join(dstRoot, rel), 0o755)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dstRoot, rel), data, info.Mode()&0o777)
+	})
+	if err != nil {
+		t.Fatalf("copyTreeForPreparedSuiteCheck: %v", err)
 	}
 	return dstRoot
 }
@@ -580,19 +670,67 @@ func runPrepareScript(t *testing.T, root string, args ...string) (string, error)
 
 func TestPrepareMarketplaceReleaseScriptValidationAndAtomicity(t *testing.T) {
 	srcRoot := repoRootDir(t)
+	curVer := readExpectedReleaseVersion(t, srcRoot)
 
-	t.Run("idempotent_on_pinned_v1_0_0_across_alias_prefix_and_full_repo", func(t *testing.T) {
-		for _, target := range []string{
+	t.Run("idempotent_on_current_version_and_explicit_v1_0_0_fixture", func(t *testing.T) {
+		targets := []string{
 			"beaconmind",
 			"709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind",
 			"709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard",
-		} {
+		}
+		for _, target := range targets {
 			ws := stageReleaseWorkspace(t, srcRoot)
 			before := snapshotFiles(t, ws)
-			if out, err := runPrepareScript(t, ws, target, "1.0.0"); err != nil {
-				t.Fatalf("target %q failed: %v\n%s", target, err, out)
+			if out, err := runPrepareScript(t, ws, target, curVer); err != nil {
+				t.Fatalf("current version %q target %q failed: %v\n%s", curVer, target, err, out)
 			}
 			assertSnapshotUnchanged(t, ws, before)
+		}
+		// Explicit 1.0.0 historical fixture regardless of what VERSION currently holds on disk.
+		for _, target := range targets {
+			ws := stageReleaseWorkspace(t, srcRoot)
+			if out, err := runPrepareScript(t, ws, "beaconmind", "1.0.0"); err != nil {
+				t.Fatalf("seed explicit 1.0.0 fixture failed: %v\n%s", err, out)
+			}
+			before100 := snapshotFiles(t, ws)
+			if out, err := runPrepareScript(t, ws, target, "1.0.0"); err != nil {
+				t.Fatalf("explicit 1.0.0 target %q failed: %v\n%s", target, err, out)
+			}
+			assertSnapshotUnchanged(t, ws, before100)
+		}
+	})
+
+	t.Run("prepared_1_0_1_tree_synchronizes_binary_version_and_passes_release_tests", func(t *testing.T) {
+		ws := copyTreeForPreparedSuiteCheck(t, srcRoot)
+		if out, err := runPrepareScript(t, ws, "beaconmind", "1.0.1"); err != nil {
+			t.Fatalf("prepare 1.0.1 failed: %v\n%s", err, out)
+		}
+		if gotVer := readExpectedReleaseVersion(t, ws); gotVer != "1.0.1" {
+			t.Fatalf("prepared VERSION = %q, want 1.0.1", gotVer)
+		}
+		goVer, goBannerVer := readMainGoVersionCoordinates(t, ws)
+		if goVer != "1.0.1" || goBannerVer != "1.0.1" {
+			t.Fatalf("prepared main.go version/releaseBanner = %q/%q, want 1.0.1", goVer, goBannerVer)
+		}
+
+		verCmd := exec.Command("go", "run", "./cmd/bedrock-guard", "-version")
+		verCmd.Dir = ws
+		verOutBytes, err := verCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go run ./cmd/bedrock-guard -version in prepared 1.0.1 tree failed: %v\n%s", err, string(verOutBytes))
+		}
+		if got := strings.TrimSpace(string(verOutBytes)); got != "bedrock-guard v1.0.1" {
+			t.Fatalf("prepared binary -version = %q, want %q", got, "bedrock-guard v1.0.1")
+		}
+
+		suiteCmd := exec.Command(
+			"go", "test", "-count=1",
+			"-run", "^(TestHelmRenderedServiceAndReplicaBackendGuard|TestMarketplaceManifestAgreementAndReadmePrerequisites|TestLiveE2ERunbookPolicyJSONAndDeploymentTmpMounts|TestDockerfileMultiArchTargetArchGuard)$",
+			"./cmd/bedrock-guard",
+		)
+		suiteCmd.Dir = ws
+		if suiteOut, err := suiteCmd.CombinedOutput(); err != nil {
+			t.Fatalf("release test suite failed against prepared 1.0.1 tree: %v\n%s", err, string(suiteOut))
 		}
 	})
 
@@ -610,6 +748,12 @@ func TestPrepareMarketplaceReleaseScriptValidationAndAtomicity(t *testing.T) {
 			cfn, cVer, cApp, helm, tf := readManifestCoordinates(t, ws)
 			if cfn != wantURI || helm != wantURI || tf != wantURI || cVer != "2.3.4" || cApp != "2.3.4" {
 				t.Fatalf("target %q produced cfn=%q helm=%q tf=%q chart=%s/%s, want %q", target, cfn, helm, tf, cVer, cApp, wantURI)
+			}
+			if gotVer := readExpectedReleaseVersion(t, ws); gotVer != "2.3.4" {
+				t.Fatalf("target %q produced VERSION=%q, want 2.3.4", target, gotVer)
+			}
+			if gv, gb := readMainGoVersionCoordinates(t, ws); gv != "2.3.4" || gb != "2.3.4" {
+				t.Fatalf("target %q produced main.go %q/%q, want 2.3.4", target, gv, gb)
 			}
 		}
 	})
@@ -651,6 +795,7 @@ func TestPrepareMarketplaceReleaseScriptValidationAndAtomicity(t *testing.T) {
 	})
 
 	t.Run("rejects_unquoted_quoted_escaped_and_child_duplicate_yaml_keys_with_zero_writes", func(t *testing.T) {
+		reChildTagLine := regexp.MustCompile(`(?m)^([ \t]+tag:[ \t]+"[^"]+"\r?\n)`)
 		valMutations := []struct {
 			name   string
 			mutate func(orig string) string
@@ -700,7 +845,11 @@ func TestPrepareMarketplaceReleaseScriptValidationAndAtomicity(t *testing.T) {
 			{
 				name: "double_quoted_duplicate_child_tag",
 				mutate: func(orig string) string {
-					return strings.Replace(orig, "  tag: \"1.0.0\"\n", "  tag: \"1.0.0\"\n  \"tag\": \"old\"\n", 1)
+					loc := reChildTagLine.FindStringIndex(orig)
+					if loc == nil {
+						return orig
+					}
+					return orig[:loc[1]] + "  \"tag\": \"old\"\n" + orig[loc[1]:]
 				},
 			},
 			{
@@ -712,7 +861,11 @@ func TestPrepareMarketplaceReleaseScriptValidationAndAtomicity(t *testing.T) {
 			{
 				name: "unicode_escaped_duplicate_child_tag",
 				mutate: func(orig string) string {
-					return strings.Replace(orig, "  tag: \"1.0.0\"\n", "  tag: \"1.0.0\"\n  \"\\u0074ag\": \"old\"\n", 1)
+					loc := reChildTagLine.FindStringIndex(orig)
+					if loc == nil {
+						return orig
+					}
+					return orig[:loc[1]] + "  \"\\u0074ag\": \"old\"\n" + orig[loc[1]:]
 				},
 			},
 		}

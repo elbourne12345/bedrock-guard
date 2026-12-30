@@ -35,26 +35,75 @@ jobs:
           ./bedrock-guard catalog | head -n 10
           BG_KEY_SUPPORT=ci-test-token ./bedrock-guard validate -config examples/config.yaml
 
-      - name: Build distroless Docker image and verify container healthcheck & stub inference
+      - name: Run govulncheck (0 reachable Go vulnerabilities)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+      - name: Lint and template Helm chart (single-replica and multi-replica DynamoDB)
+        run: |
+          helm lint ./deploy/helm/bedrock-guard
+          helm template bedrock-guard ./deploy/helm/bedrock-guard >/dev/null
+          helm template bedrock-guard ./deploy/helm/bedrock-guard \
+            --set replicaCount=2 \
+            --set env.BG_STATE_BACKEND=dynamodb \
+            --set env.BG_DYNAMODB_TABLE=bedrock-guard-ledger >/dev/null
+
+      - name: Build distroless Docker image and verify hardened container healthcheck & stub inference
         run: |
           docker build -t bedrock-guard:ci .
-          docker run -d --name bg-ci -p 18080:8080 -e BG_UPSTREAM_MODE=stub bedrock-guard:ci
+          docker run -d --name bg-ci --read-only --cap-drop=ALL --tmpfs /tmp:rw,noexec,nosuid,size=16m -p 18080:8080 -e BG_UPSTREAM_MODE=stub bedrock-guard:ci
           sleep 2
           docker exec bg-ci /bedrock-guard healthcheck
           curl -fsS http://127.0.0.1:18080/healthz
-          curl -fsS -X POST http://127.0.0.1:18080/v1/messages \
+          curl -fsS -X POST "http://127.0.0.1:18080/v1/messages?beta=true" \
             -H "Content-Type: application/json" \
-            -d '{"model":"anthropic.claude-sonnet-4-20250514-v1:0","max_tokens":64,"messages":[{"role":"user","content":"ping"}]}'
+            -d '{"model":"anthropic.claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"ping"}]}'
           curl -fsS -X POST http://127.0.0.1:18080/mcp \
             -H "Content-Type: application/json" \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
           docker rm -f bg-ci
 
-      - name: Verify linux/arm64 distroless cross-build produces genuine EM_AARCH64 ELF
+      - name: Verify disposable release preparation (1.0.1 binary version + manifest suite)
         run: |
-          docker buildx build --platform linux/arm64 --load -t bedrock-guard:ci-arm64 .
-          CID=$(docker create --platform linux/arm64 bedrock-guard:ci-arm64)
-          docker cp "$CID:/bedrock-guard" /tmp/bg-ci-arm64
-          docker rm -f "$CID"
-          python3 -c 'import struct; b=open("/tmp/bg-ci-arm64","rb").read(20); em=struct.unpack("<H", b[18:20])[0]; assert em == 183, f"expected EM_AARCH64 (183), got {em}"'
-          rm -f /tmp/bg-ci-arm64
+          TMP_REL="$(mktemp -d)"
+          cp -a . "$TMP_REL/"
+          (
+            cd "$TMP_REL"
+            bash scripts/prepare-marketplace-release.sh beaconmind 1.0.1
+            test "$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v1.0.1"
+            go test -race -count=1 -run 'TestHelmRendered|TestMarketplaceManifest|TestPrepareMarketplace|TestLiveE2ERunbook' ./cmd/bedrock-guard
+          )
+          rm -rf "$TMP_REL"
+
+      - name: Push multi-arch manifest index to local OCI registry & verify every pushed child platform digest + ELF + binary version
+        run: |
+          REL_VER="$(tr -d ' \t\r\n' < VERSION)"
+          docker run -d --name bg-oci-reg -p 127.0.0.1:5000:5000 registry:2
+          docker buildx create --name bg-multi --driver docker-container --driver-opt network=host --use
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg RELEASE_VERSION="${REL_VER}" \
+            -t "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
+            --push .
+          ./scripts/verify-release-artifacts.sh \
+            --manifest-uri "127.0.0.1:5000/beaconmind/bedrock-guard:${REL_VER}" \
+            --expected-version "${REL_VER}" \
+            --skip-govulncheck \
+            --skip-trivy \
+            --out-dir /tmp/bg-release-gates
+          cat /tmp/bg-release-gates/release-gate-report.json
+          docker buildx use default
+          docker buildx rm bg-multi
+          docker rm -f bg-oci-reg
+
+      - name: Trivy image vulnerability scan (0 High/Critical) & SPDX SBOM generation across both platforms
+        run: |
+          REL_VER="$(tr -d ' \t\r\n' < VERSION)"
+          docker buildx build --platform linux/amd64 --build-arg RELEASE_VERSION="${REL_VER}" --load -t bedrock-guard:ci-amd64 .
+          docker buildx build --platform linux/arm64 --build-arg RELEASE_VERSION="${REL_VER}" --load -t bedrock-guard:ci-arm64 .
+          curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+          trivy image --severity HIGH,CRITICAL --exit-code 1 bedrock-guard:ci-amd64
+          trivy image --severity HIGH,CRITICAL --exit-code 1 bedrock-guard:ci-arm64
+          trivy image --format spdx-json --output /tmp/bg-release-gates/sbom-amd64.spdx.json bedrock-guard:ci-amd64
+          test -s /tmp/bg-release-gates/sbom-amd64.spdx.json

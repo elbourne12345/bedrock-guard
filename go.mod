@@ -1,6 +1,6 @@
 module github.com/elbourne12345/bedrock-guard
 
-go 1.25
+go 1.26.12
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.51.2

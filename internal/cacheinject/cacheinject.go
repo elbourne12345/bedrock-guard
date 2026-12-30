@@ -9,13 +9,36 @@ const maxBedrockCachePoints = 4
 
 var defaultCachePointBlock = json.RawMessage(`{"cachePoint":{"type":"default"}}`)
 
+// supportsToolConfigCachePoint returns whether targetModelID supports Bedrock cachePoint blocks inside toolConfig.tools[].
+// Anthropic Claude supports cachePoint in system, messages, and toolConfig.tools; Amazon Nova models only support
+// cachePoint in system and messages (and reject toolConfig.tools cachePoint with HTTP 400 Malformed input request).
+func supportsToolConfigCachePoint(modelID string) bool {
+	if modelID == "" {
+		return true
+	}
+	for i := 0; i+len("amazon.nova") <= len(modelID); i++ {
+		seg := modelID[i : i+len("amazon.nova")]
+		if bytes.EqualFold([]byte(seg), []byte("amazon.nova")) {
+			return false
+		}
+	}
+	return true
+}
+
 // MaybeInject inspects a Converse / ConverseStream JSON body and safely injects Bedrock cachePoint
-// blocks after large static system prompts and toolConfig.tools lists when:
+// blocks after large static system prompts and toolConfig.tools lists.
+func MaybeInject(rawBody []byte, supportsCaching bool, minChars int) ([]byte, int) {
+	return MaybeInjectForModel("", rawBody, supportsCaching, minChars)
+}
+
+// MaybeInjectForModel inspects a Converse / ConverseStream JSON body for a specific targetModelID and safely
+// injects Bedrock cachePoint blocks after large static system prompts (and toolConfig.tools lists for models
+// whose schema permits tool-level cachePoints, such as Anthropic Claude) when:
 //   - supportsCaching is true and minChars > 0
 //   - total cachePoint blocks across system, toolConfig.tools, and messages remain <= 4
 //
 // It preserves all unknown top-level and nested JSON fields losslessly.
-func MaybeInject(rawBody []byte, supportsCaching bool, minChars int) ([]byte, int) {
+func MaybeInjectForModel(targetModelID string, rawBody []byte, supportsCaching bool, minChars int) ([]byte, int) {
 	if !supportsCaching || minChars <= 0 || len(rawBody) < minChars {
 		return rawBody, 0
 	}
@@ -46,19 +69,21 @@ func MaybeInject(rawBody []byte, supportsCaching bool, minChars int) ([]byte, in
 		}
 	}
 
-	// 2. Check toolConfig.tools[] blocks
-	if tcRaw, ok := top["toolConfig"]; ok && len(tcRaw) >= minChars && existing+injected < maxBedrockCachePoints {
-		var tcMap map[string]json.RawMessage
-		if json.Unmarshal(tcRaw, &tcMap) == nil {
-			if toolsRaw, hasTools := tcMap["tools"]; hasTools && len(toolsRaw) >= minChars {
-				var tools []json.RawMessage
-				if json.Unmarshal(toolsRaw, &tools) == nil && len(tools) > 0 && !hasCachePointKey(tools[len(tools)-1]) {
-					tools = append(tools, defaultCachePointBlock)
-					if updatedTools, err := json.Marshal(tools); err == nil {
-						tcMap["tools"] = updatedTools
-						if updatedTC, err := json.Marshal(tcMap); err == nil {
-							top["toolConfig"] = updatedTC
-							injected++
+	// 2. Check toolConfig.tools[] blocks (only for models supporting toolConfig cachePoint)
+	if supportsToolConfigCachePoint(targetModelID) {
+		if tcRaw, ok := top["toolConfig"]; ok && len(tcRaw) >= minChars && existing+injected < maxBedrockCachePoints {
+			var tcMap map[string]json.RawMessage
+			if json.Unmarshal(tcRaw, &tcMap) == nil {
+				if toolsRaw, hasTools := tcMap["tools"]; hasTools && len(toolsRaw) >= minChars {
+					var tools []json.RawMessage
+					if json.Unmarshal(toolsRaw, &tools) == nil && len(tools) > 0 && !hasCachePointKey(tools[len(tools)-1]) {
+						tools = append(tools, defaultCachePointBlock)
+						if updatedTools, err := json.Marshal(tools); err == nil {
+							tcMap["tools"] = updatedTools
+							if updatedTC, err := json.Marshal(tcMap); err == nil {
+								top["toolConfig"] = updatedTC
+								injected++
+							}
 						}
 					}
 				}

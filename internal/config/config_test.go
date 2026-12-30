@@ -257,3 +257,20 @@ func TestValidateRejectsPipeInScopeName(t *testing.T) {
 		t.Fatal("expected config.Load to reject '|' in scope name")
 	}
 }
+
+func TestParseFailoverTargetsEndpointOverride(t *testing.T) {
+	targets, err := config.ParseFailoverTargets("eu-west-2=https://vpce-123.bedrock-runtime.eu-west-2.vpce.amazonaws.com,eu:eu-central-1=http://10.55.1.10:19090")
+	if err != nil {
+		t.Fatalf("ParseFailoverTargets failed: %v", err)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("expected 2 targets, got %d", len(targets))
+	}
+	if targets[0].Region != "eu-west-2" || targets[0].ModelRewrite != "keep" || targets[0].EndpointURL != "https://vpce-123.bedrock-runtime.eu-west-2.vpce.amazonaws.com" {
+		t.Fatalf("unexpected target[0]: %+v", targets[0])
+	}
+	if targets[1].Region != "eu-central-1" || targets[1].ModelRewrite != "prefix:eu" || targets[1].EndpointURL != "http://10.55.1.10:19090" {
+		t.Fatalf("unexpected target[1]: %+v", targets[1])
+	}
+}
+

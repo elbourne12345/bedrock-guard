@@ -114,15 +114,17 @@ image_uri = sys.argv[3]
 version = sys.argv[4]
 dry_run = sys.argv[5] == "true"
 
+ver_path = root / "VERSION"
+main_go_path = root / "cmd/bedrock-guard/main.go"
 cfn_path = root / "deploy/cloudformation/fargate.yaml"
 chart_path = root / "deploy/helm/bedrock-guard/Chart.yaml"
 vals_path = root / "deploy/helm/bedrock-guard/values.yaml"
 tf_path = root / "deploy/terraform/main.tf"
 
-targets = [cfn_path, chart_path, vals_path, tf_path]
+targets = [ver_path, main_go_path, cfn_path, chart_path, vals_path, tf_path]
 for p in targets:
     if not p.is_file() or p.is_symlink():
-        raise SystemExit(f"ERROR: required deployment manifest missing or not a regular file: {p}")
+        raise SystemExit(f"ERROR: required release file missing or not a regular file: {p}")
 
 YAML_SIMPLE_ESCAPES = {
     "\\": "\\",
@@ -422,15 +424,43 @@ tf_new, n_tf = re.subn(tf_pat, rf'\1"{image_uri}"', tf, count=1)
 if n_tf != 1:
     raise SystemExit("ERROR: failed to update marketplace_ecr_image_uri default in deploy/terraform/main.tf")
 
-# Cross-verify rendered coordinates agree across all four manifests before committing writes.
+# 5. VERSION (canonical independent SemVer release pin)
+semver_re = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$")
+ver_raw = ver_path.read_text(encoding="utf-8")
+ver_lines = ver_raw.splitlines()
+if len(ver_lines) != 1 or not semver_re.match(ver_lines[0].strip()):
+    raise SystemExit("ERROR: VERSION must contain a single valid 3-part SemVer line")
+ver_new = f"{version}\n"
+
+# 6. cmd/bedrock-guard/main.go (binary version and embedded release banner)
+main_go = main_go_path.read_text(encoding="utf-8")
+ver_go_pat = r'(?m)^(\tversion[ \t]+=[ \t]+)"([^"]+)"$'
+ban_go_pat = r'(?m)^(\treleaseBanner[ \t]+=[ \t]+)"bedrock-guard v([^"]+)"$'
+if len(re.findall(ver_go_pat, main_go)) != 1 or len(re.findall(ban_go_pat, main_go)) != 1:
+    raise SystemExit("ERROR: failed to match unique version and releaseBanner definitions in cmd/bedrock-guard/main.go")
+main_go_new, n_gv = re.subn(ver_go_pat, rf'\1"{version}"', main_go, count=1)
+main_go_new, n_gb = re.subn(ban_go_pat, rf'\1"bedrock-guard v{version}"', main_go_new, count=1)
+if n_gv != 1 or n_gb != 1:
+    raise SystemExit("ERROR: failed to update version/releaseBanner in cmd/bedrock-guard/main.go")
+
+# Cross-verify rendered coordinates agree across all six release files before committing writes.
 m_cfn = re.findall(cfn_pat, cfn_new)
 m_cver = re.findall(cver_pat, chart_new)
 m_capp = re.findall(capp_pat, chart_new)
 v_repo, v_tag, _ = extract_or_rewrite_top_level_image(vals_new)
 m_tf = re.findall(tf_pat, tf_new)
+m_gv = re.findall(ver_go_pat, main_go_new)
+m_gb = re.findall(ban_go_pat, main_go_new)
 
-if not (len(m_cfn) == 1 and len(m_cver) == 1 and len(m_capp) == 1 and len(m_tf) == 1):
-    raise SystemExit("ERROR: post-transform coordinate verification failed to parse unique rendered manifests")
+if not (
+    len(m_cfn) == 1
+    and len(m_cver) == 1
+    and len(m_capp) == 1
+    and len(m_tf) == 1
+    and len(m_gv) == 1
+    and len(m_gb) == 1
+):
+    raise SystemExit("ERROR: post-transform coordinate verification failed to parse unique rendered release files")
 
 helm_uri = f"{v_repo}:{v_tag}"
 if not (m_cfn[0][1] == image_uri and m_tf[0][1] == image_uri and helm_uri == image_uri):
@@ -439,9 +469,13 @@ if not (m_cfn[0][1] == image_uri and m_tf[0][1] == image_uri and helm_uri == ima
     )
 if not (m_cver[0][0] == version and m_capp[0][0] == version):
     raise SystemExit("ERROR: rendered Chart.yaml version/appVersion mismatch")
+if not (ver_new.strip() == version and m_gv[0][1] == version and m_gb[0][1] == version):
+    raise SystemExit("ERROR: rendered VERSION or cmd/bedrock-guard/main.go version mismatch")
 
 if not dry_run:
     updates = [
+        (ver_path, ver_raw, ver_new),
+        (main_go_path, main_go, main_go_new),
         (cfn_path, cfn, cfn_new),
         (chart_path, chart, chart_new),
         (vals_path, vals, vals_new),
@@ -476,11 +510,14 @@ echo "  Registry Host : ${REGISTRY_HOST}"
 echo "  Image Repo    : ${IMAGE_REPO}"
 echo "  Image URI     : ${IMAGE_URI}"
 echo "  Helm OCI Repo : ${CHART_OCI_PREFIX}/bedrock-guard:${VERSION}"
+echo "  Binary Ver    : bedrock-guard v${VERSION}"
 echo "  Dry Run       : ${DRY_RUN}"
 echo ""
 
 if [[ "$DRY_RUN" == "false" ]]; then
-  echo "Verified & synchronized manifests:"
+  echo "Verified & synchronized release files:"
+  echo "  - VERSION"
+  echo "  - cmd/bedrock-guard/main.go"
   echo "  - deploy/cloudformation/fargate.yaml"
   echo "  - deploy/helm/bedrock-guard/Chart.yaml"
   echo "  - deploy/helm/bedrock-guard/values.yaml"
@@ -489,18 +526,27 @@ if [[ "$DRY_RUN" == "false" ]]; then
 fi
 
 cat <<EOF
-Next commands to authenticate and push your artifacts to AWS Marketplace ECR:
+Next commands to verify, authenticate, push, and audit your artifacts on AWS Marketplace ECR:
+
+# 0. Verify binary version and full race-detector test suite against the prepared tree before publishing
+go run "${REPO_ROOT}/cmd/bedrock-guard" -version
+go test -race -count=1 "${REPO_ROOT}/..."
 
 # 1. Authenticate Docker & Helm to AWS Marketplace ECR (us-east-1) using your Seller AWS Account
 aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin ${REGISTRY_HOST}
 aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin ${REGISTRY_HOST}
 
-# 2. Build and push multi-architecture (linux/amd64 + linux/arm64) distroless image
+# 2. Verify target tag does not already exist, then build and push multi-arch (linux/amd64 + linux/arm64) distroless image
+"${REPO_ROOT}/scripts/verify-release-artifacts.sh" --check-tag-unused ${IMAGE_URI} --skip-govulncheck --skip-trivy
 docker buildx build --platform linux/amd64,linux/arm64 \\
+  --build-arg RELEASE_VERSION=${VERSION} \\
   -t ${IMAGE_URI} \\
   --push "${REPO_ROOT}"
 
-# 3. (Optional, if publishing Helm / Amazon EKS Add-on delivery option) Package and push Helm chart
+# 3. Extract and verify ELF architecture + packaged executable version from every pushed child digest
+"${REPO_ROOT}/scripts/verify-release-artifacts.sh" --manifest-uri ${IMAGE_URI} --expected-version ${VERSION}
+
+# 4. (Optional, if publishing Helm / Amazon EKS Add-on delivery option) Package and push Helm chart
 helm package "${REPO_ROOT}/deploy/helm/bedrock-guard" -d /tmp
 helm push "/tmp/bedrock-guard-${VERSION}.tgz" ${CHART_OCI_PREFIX}
 EOF

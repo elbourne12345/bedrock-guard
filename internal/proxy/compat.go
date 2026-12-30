@@ -44,16 +44,16 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 	out := make(map[string]any)
 
 	// System can be a string or an array of {type:"text", text:"..."} blocks (including cache_control).
+	var convSys []map[string]any
 	if len(req.System) > 0 && string(req.System) != "null" {
 		var sysStr string
 		if json.Unmarshal(req.System, &sysStr) == nil {
 			if sysStr != "" {
-				out["system"] = []map[string]any{{"text": sysStr}}
+				convSys = append(convSys, map[string]any{"text": sysStr})
 			}
 		} else {
 			var blocks []map[string]any
 			if json.Unmarshal(req.System, &blocks) == nil {
-				var convSys []map[string]any
 				for _, b := range blocks {
 					if txt, ok := b["text"].(string); ok {
 						convSys = append(convSys, map[string]any{"text": txt})
@@ -62,34 +62,82 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 						}
 					}
 				}
-				if len(convSys) > 0 {
-					out["system"] = convSys
-				}
 			}
 		}
 	}
 
 	var convMsgs []map[string]any
+	appendCoalescedMsg := func(role string, blocks []map[string]any) {
+		if len(blocks) == 0 {
+			return
+		}
+		if len(convMsgs) > 0 && convMsgs[len(convMsgs)-1]["role"] == role {
+			prev, _ := convMsgs[len(convMsgs)-1]["content"].([]map[string]any)
+			convMsgs[len(convMsgs)-1]["content"] = append(prev, blocks...)
+			return
+		}
+		convMsgs = append(convMsgs, map[string]any{
+			"role":    role,
+			"content": blocks,
+		})
+	}
+
 	for _, m := range req.Messages {
+		isInlineSystem := m.Role == "system" || m.Role == "developer"
 		var textStr string
 		if json.Unmarshal(m.Content, &textStr) == nil {
-			convMsgs = append(convMsgs, map[string]any{
-				"role":    m.Role,
-				"content": []map[string]any{{"text": textStr}},
-			})
+			if isInlineSystem {
+				if strings.TrimSpace(textStr) != "" {
+					convSys = append(convSys, map[string]any{"text": textStr})
+				}
+			} else if textStr != "" {
+				normRole := "user"
+				if m.Role == "assistant" {
+					normRole = "assistant"
+				}
+				appendCoalescedMsg(normRole, []map[string]any{{"text": textStr}})
+			}
 			continue
 		}
 		var parts []map[string]any
 		if json.Unmarshal(m.Content, &parts) != nil {
 			continue
 		}
+		if isInlineSystem {
+			for _, p := range parts {
+				if t, ok := p["text"].(string); ok && strings.TrimSpace(t) != "" {
+					convSys = append(convSys, map[string]any{"text": t})
+					if p["cache_control"] != nil {
+						convSys = append(convSys, map[string]any{"cachePoint": map[string]any{"type": "default"}})
+					}
+				}
+			}
+			continue
+		}
 		var cBlocks []map[string]any
+		isNovaModel := strings.Contains(strings.ToLower(req.Model), "amazon.nova")
 		for _, p := range parts {
+			addedKind := ""
 			switch p["type"] {
 			case "text":
-				if t, ok := p["text"].(string); ok {
+				if t, ok := p["text"].(string); ok && t != "" {
 					cBlocks = append(cBlocks, map[string]any{"text": t})
+					addedKind = "text"
 				}
+			case "image":
+				imgBlk, imgErr := translateAnthropicImagePart(p)
+				if imgErr != nil {
+					return "", nil, false, imgErr
+				}
+				cBlocks = append(cBlocks, imgBlk)
+				addedKind = "image"
+			case "document":
+				docBlk, docErr := translateAnthropicDocumentPart(p)
+				if docErr != nil {
+					return "", nil, false, docErr
+				}
+				cBlocks = append(cBlocks, docBlk)
+				addedKind = "document"
 			case "tool_use":
 				inObj := p["input"]
 				if inObj == nil {
@@ -102,28 +150,47 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 						"input":     inObj,
 					},
 				})
+				addedKind = "toolUse"
 			case "tool_result":
 				var trContent []map[string]any
 				switch cv := p["content"].(type) {
 				case string:
-					trContent = []map[string]any{{"text": cv}}
+					if cv != "" {
+						trContent = []map[string]any{{"text": cv}}
+					} else {
+						trContent = []map[string]any{{"text": "(empty)"}}
+					}
 				case []any:
 					for _, item := range cv {
 						if im, ok := item.(map[string]any); ok {
 							if txt, ok := im["text"].(string); ok {
-								trContent = append(trContent, map[string]any{"text": txt})
+								if txt != "" {
+									trContent = append(trContent, map[string]any{"text": txt})
+								}
 								continue
+							}
+							if im["type"] == "image" {
+								if imgBlk, imgErr := translateAnthropicImagePart(im); imgErr == nil {
+									trContent = append(trContent, imgBlk)
+									continue
+								}
 							}
 						}
 						b, _ := json.Marshal(item)
-						trContent = append(trContent, map[string]any{"text": string(b)})
+						if len(b) > 0 {
+							trContent = append(trContent, map[string]any{"text": string(b)})
+						}
 					}
 					if len(trContent) == 0 {
-						trContent = []map[string]any{{"text": ""}}
+						trContent = []map[string]any{{"text": "(empty)"}}
 					}
 				default:
 					b, _ := json.Marshal(cv)
-					trContent = []map[string]any{{"text": string(b)}}
+					txt := string(b)
+					if txt == "" || txt == "null" {
+						txt = "(empty)"
+					}
+					trContent = []map[string]any{{"text": txt}}
 				}
 				status := "success"
 				if isErr, ok := p["is_error"].(bool); ok && isErr {
@@ -136,26 +203,37 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 						"status":    status,
 					},
 				})
+				addedKind = "toolResult"
 			}
-			if p["cache_control"] != nil {
-				cBlocks = append(cBlocks, map[string]any{"cachePoint": map[string]any{"type": "default"}})
+			if p["cache_control"] != nil && addedKind != "" {
+				// Bedrock never allows an orphaned cachePoint at content[0], and Amazon Nova rejects cachePoint after toolUse/toolResult.
+				if !isNovaModel || addedKind == "text" {
+					cBlocks = append(cBlocks, map[string]any{"cachePoint": map[string]any{"type": "default"}})
+				}
 			}
 		}
-		if len(cBlocks) > 0 {
-			convMsgs = append(convMsgs, map[string]any{
-				"role":    m.Role,
-				"content": cBlocks,
-			})
+		normRole := "user"
+		if m.Role == "assistant" {
+			normRole = "assistant"
 		}
+		appendCoalescedMsg(normRole, cBlocks)
+	}
+	if len(convSys) > 0 {
+		out["system"] = convSys
 	}
 	out["messages"] = convMsgs
 
-	infCfg := make(map[string]any)
-	if req.MaxTokens > 0 {
-		infCfg["maxTokens"] = req.MaxTokens
-	} else {
-		infCfg["maxTokens"] = 4096
+	maxTok := req.MaxTokens
+	if maxTok <= 0 {
+		maxTok = 4096
 	}
+	lowerModel := strings.ToLower(req.Model)
+	if strings.Contains(lowerModel, "amazon.nova-2-") && maxTok > 10000 {
+		maxTok = 10000
+	} else if strings.Contains(lowerModel, "amazon.nova-") && maxTok > 5000 {
+		maxTok = 5000
+	}
+	infCfg := map[string]any{"maxTokens": maxTok}
 	if req.Temperature != nil {
 		infCfg["temperature"] = *req.Temperature
 	}
@@ -167,10 +245,13 @@ func translateAnthropicToConverse(raw []byte) (modelID string, converseBody []by
 	}
 	out["inferenceConfig"] = infCfg
 
-	if len(req.Thinking) > 0 && string(req.Thinking) != "null" {
-		var th any
-		if json.Unmarshal(req.Thinking, &th) == nil {
-			out["additionalModelRequestFields"] = map[string]any{"thinking": th}
+	if len(req.Thinking) > 0 && string(req.Thinking) != "null" && strings.Contains(lowerModel, "claude") {
+		var thMap map[string]any
+		if json.Unmarshal(req.Thinking, &thMap) == nil {
+			tType, _ := thMap["type"].(string)
+			if tType != "" && tType != "disabled" {
+				out["additionalModelRequestFields"] = map[string]any{"thinking": thMap}
+			}
 		}
 	}
 
@@ -333,28 +414,159 @@ type openAITool struct {
 	} `json:"function"`
 }
 
-func extractOpenAIText(raw json.RawMessage) string {
+func normalizeBedrockImageFormat(mediaType string) (string, error) {
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	mt = strings.TrimPrefix(mt, "image/")
+	switch mt {
+	case "png":
+		return "png", nil
+	case "jpeg", "jpg":
+		return "jpeg", nil
+	case "gif":
+		return "gif", nil
+	case "webp":
+		return "webp", nil
+	default:
+		return "", fmt.Errorf("unsupported image media_type %q (supported: png, jpeg, gif, webp)", mediaType)
+	}
+}
+
+func translateAnthropicImagePart(part map[string]any) (map[string]any, error) {
+	src, ok := part["source"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("anthropic image block missing 'source' object")
+	}
+	srcType, _ := src["type"].(string)
+	if srcType != "base64" {
+		return nil, fmt.Errorf("unsupported anthropic image source type %q (only 'base64' is supported)", srcType)
+	}
+	mt, _ := src["media_type"].(string)
+	fmtName, err := normalizeBedrockImageFormat(mt)
+	if err != nil {
+		return nil, err
+	}
+	dataStr, _ := src["data"].(string)
+	dataStr = strings.TrimSpace(dataStr)
+	if dataStr == "" {
+		return nil, fmt.Errorf("anthropic image block has empty base64 'data'")
+	}
+	return map[string]any{
+		"image": map[string]any{
+			"format": fmtName,
+			"source": map[string]any{
+				"bytes": dataStr,
+			},
+		},
+	}, nil
+}
+
+func translateAnthropicDocumentPart(part map[string]any) (map[string]any, error) {
+	src, ok := part["source"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("anthropic document block missing 'source' object")
+	}
+	srcType, _ := src["type"].(string)
+	if srcType != "base64" {
+		return nil, fmt.Errorf("unsupported anthropic document source type %q (only 'base64' is supported)", srcType)
+	}
+	mt := strings.ToLower(strings.TrimSpace(fmt.Sprint(src["media_type"])))
+	docFmt := "pdf"
+	switch mt {
+	case "application/pdf", "pdf":
+		docFmt = "pdf"
+	case "text/plain", "txt":
+		docFmt = "txt"
+	case "text/csv", "csv":
+		docFmt = "csv"
+	case "text/markdown", "md":
+		docFmt = "md"
+	case "text/html", "html":
+		docFmt = "html"
+	default:
+		return nil, fmt.Errorf("unsupported document media_type %q", mt)
+	}
+	dataStr := strings.TrimSpace(fmt.Sprint(src["data"]))
+	if dataStr == "" || dataStr == "<nil>" {
+		return nil, fmt.Errorf("anthropic document block has empty base64 'data'")
+	}
+	name, _ := part["title"].(string)
+	if strings.TrimSpace(name) == "" {
+		name = "document"
+	}
+	return map[string]any{
+		"document": map[string]any{
+			"format": docFmt,
+			"name":   name,
+			"source": map[string]any{
+				"bytes": dataStr,
+			},
+		},
+	}, nil
+}
+
+func extractOpenAIContentBlocks(raw json.RawMessage) (plainText string, blocks []map[string]any, err error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return ""
+		return "", nil, nil
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s
+		if s != "" {
+			return s, []map[string]any{{"text": s}}, nil
+		}
+		return "", nil, nil
 	}
 	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		ImageURL *struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
 	}
 	if json.Unmarshal(raw, &parts) == nil {
 		var sb strings.Builder
 		for _, p := range parts {
-			if p.Type == "text" || p.Text != "" {
-				sb.WriteString(p.Text)
+			switch p.Type {
+			case "image_url":
+				if p.ImageURL == nil || strings.TrimSpace(p.ImageURL.URL) == "" {
+					return "", nil, fmt.Errorf("openai image_url block missing url")
+				}
+				u := strings.TrimSpace(p.ImageURL.URL)
+				if !strings.HasPrefix(u, "data:") {
+					return "", nil, fmt.Errorf("openai image_url must use a base64 data: URI (external HTTP image fetches are disabled inside VPC)")
+				}
+				metaAndData := strings.TrimPrefix(u, "data:")
+				semiIdx := strings.Index(metaAndData, ";base64,")
+				if semiIdx <= 0 {
+					return "", nil, fmt.Errorf("openai image_url data URI must include ';base64,'")
+				}
+				fmtName, fErr := normalizeBedrockImageFormat(metaAndData[:semiIdx])
+				if fErr != nil {
+					return "", nil, fErr
+				}
+				b64 := strings.TrimSpace(metaAndData[semiIdx+len(";base64,"):])
+				if b64 == "" {
+					return "", nil, fmt.Errorf("openai image_url data URI has empty base64 payload")
+				}
+				blocks = append(blocks, map[string]any{
+					"image": map[string]any{
+						"format": fmtName,
+						"source": map[string]any{
+							"bytes": b64,
+						},
+					},
+				})
+			default:
+				if p.Type == "text" || p.Text != "" {
+					sb.WriteString(p.Text)
+					if p.Text != "" {
+						blocks = append(blocks, map[string]any{"text": p.Text})
+					}
+				}
 			}
 		}
-		return sb.String()
+		return sb.String(), blocks, nil
 	}
-	return ""
+	return "", nil, nil
 }
 
 func translateOpenAIToConverse(raw []byte) (modelID string, converseBody []byte, isStream bool, err error) {
@@ -369,7 +581,10 @@ func translateOpenAIToConverse(raw []byte) (modelID string, converseBody []byte,
 	var convMsgs []map[string]any
 
 	for _, m := range req.Messages {
-		text := extractOpenAIText(m.Content)
+		text, contentBlocks, cErr := extractOpenAIContentBlocks(m.Content)
+		if cErr != nil {
+			return "", nil, false, cErr
+		}
 		if m.Role == "system" || m.Role == "developer" {
 			if strings.TrimSpace(text) != "" {
 				sysBlocks = append(sysBlocks, map[string]any{"text": text})
@@ -404,8 +619,8 @@ func translateOpenAIToConverse(raw []byte) (modelID string, converseBody []byte,
 			role = "assistant"
 		}
 		var blocks []map[string]any
-		if text != "" {
-			blocks = append(blocks, map[string]any{"text": text})
+		if len(contentBlocks) > 0 {
+			blocks = append(blocks, contentBlocks...)
 		}
 		for _, tc := range m.ToolCalls {
 			var parsedArgs any = map[string]any{}

@@ -49,12 +49,18 @@ type Server struct {
 	capture   *capture.Sink
 	mcp       *mcpstatus.Handler
 
+	draining                atomic.Bool
 	totalRequests           atomic.Int64
 	cacheInjectedCount      atomic.Int64
 	hardCeilingBreaches     atomic.Int64
 	hardCeilingExcessMicros atomic.Int64
 	legacyMu                sync.Mutex
 	legacyHits              map[string]int64
+}
+
+// SetDraining marks the proxy as draining on SIGTERM so /healthz returns 503 to load balancers/readiness probes while active streams finish.
+func (s *Server) SetDraining(v bool) {
+	s.draining.Store(v)
 }
 
 func NewServer(
@@ -149,6 +155,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rawPath == "/healthz" || rawPath == "/ping":
 		cfg := s.currentConfig()
 		w.Header().Set("Content-Type", "application/json")
+		if s.draining.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":       "draining",
+				"upstreamMode": cfg.UpstreamMode,
+			})
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":       "ok",
@@ -179,6 +193,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case rawPath == "/v1/models" && r.Method == http.MethodGet:
 		s.handleListModels(w, r)
+		return
+	case rawPath == "/v1/messages/count_tokens" && r.Method == http.MethodPost:
+		s.handleAnthropicCountTokens(w, r)
 		return
 	case rawPath == "/v1/messages" && r.Method == http.MethodPost:
 		s.handleAnthropicMessages(w, r)
@@ -314,7 +331,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 		if isConverse && cfg.AutoCacheMinChars > 0 {
 			sanitized := sanitizeConverseParameters(cleanBody)
 			targetEntry, _ := catSnap.Lookup(modelID)
-			if _, count := cacheinject.MaybeInject(sanitized, targetEntry.SupportsPromptCaching, cfg.AutoCacheMinChars); count > 0 {
+			if _, count := cacheinject.MaybeInjectForModel(modelID, sanitized, targetEntry.SupportsPromptCaching, cfg.AutoCacheMinChars); count > 0 {
 				s.cacheInjectedCount.Add(int64(count))
 				w.Header().Set("X-Bedrock-Guard-Cache-Injected", strconv.Itoa(count))
 			}
@@ -331,7 +348,7 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 				return sanitized, nil
 			}
 			targetEntry, _ := catSnap.Lookup(targetModelID)
-			mutated, count := cacheinject.MaybeInject(sanitized, targetEntry.SupportsPromptCaching, cfg.AutoCacheMinChars)
+			mutated, count := cacheinject.MaybeInjectForModel(targetModelID, sanitized, targetEntry.SupportsPromptCaching, cfg.AutoCacheMinChars)
 			injectedCount.Store(int32(count))
 			return mutated, nil
 		}
@@ -360,6 +377,11 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	w.Header().Set("X-Bedrock-Guard-Region", dispRes.UsedRegion)
 	w.Header().Set("X-Bedrock-Guard-Model", dispRes.UsedModelID)
 	w.Header().Set("X-Bedrock-Guard-Scope", scopeName)
+	if _, knownPricing := catSnap.Lookup(dispRes.UsedModelID); knownPricing {
+		w.Header().Set("X-Bedrock-Guard-Pricing", "catalog")
+	} else {
+		w.Header().Set("X-Bedrock-Guard-Pricing", "fallback_estimate")
+	}
 	if dispRes.FailoverOccurred {
 		w.Header().Set("X-Bedrock-Guard-Failover", "true")
 	}
@@ -510,6 +532,39 @@ func (s *Server) handleBedrockInvoke(w http.ResponseWriter, r *http.Request, mod
 	}
 }
 
+func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Request) {
+	cfg := s.currentConfig()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil || len(raw) > maxRequestBodyBytes {
+		writeProtocolError(w, streamFormatAnthropicSSE, http.StatusBadRequest, "ValidationException", "invalid or oversized request body", 0)
+		return
+	}
+	scopeName, scopeCfg, _, _, authErr := s.resolveScopeAndSanitize(cfg, r, nil)
+	if authErr != "" {
+		writeProtocolError(w, streamFormatAnthropicSSE, http.StatusForbidden, "AccessDeniedException", authErr, 0)
+		return
+	}
+	modelID, convBody, _, err := translateAnthropicToConverse(raw)
+	if err != nil {
+		writeProtocolError(w, streamFormatAnthropicSSE, http.StatusBadRequest, "ValidationException", err.Error(), 0)
+		return
+	}
+	if !isModelAllowed(modelID, scopeCfg.AllowedModels) {
+		writeProtocolError(w, streamFormatAnthropicSSE, http.StatusForbidden, "AccessDeniedException",
+			fmt.Sprintf("bedrock-guard: model %q is not in allowed_models for scope %q", modelID, scopeName), 0)
+		return
+	}
+	estTokens := int64((len(convBody) + 3) / 4)
+	if estTokens < 1 {
+		estTokens = 1
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"input_tokens": estTokens,
+	})
+}
+
 func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil || len(raw) > maxRequestBodyBytes {
@@ -526,6 +581,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		op = "converse-stream"
 	}
 	cloneReq := r.Clone(r.Context())
+	cloneReq.URL.RawQuery = ""
 	cloneReq.Body = io.NopCloser(bytes.NewReader(convBody))
 	cloneReq.ContentLength = int64(len(convBody))
 	s.handleBedrockInvoke(w, cloneReq, modelID, op, streamFormatAnthropicSSE)
@@ -547,6 +603,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		op = "converse-stream"
 	}
 	cloneReq := r.Clone(r.Context())
+	cloneReq.URL.RawQuery = ""
 	cloneReq.Body = io.NopCloser(bytes.NewReader(convBody))
 	cloneReq.ContentLength = int64(len(convBody))
 	s.handleBedrockInvoke(w, cloneReq, modelID, op, streamFormatOpenAISSE)

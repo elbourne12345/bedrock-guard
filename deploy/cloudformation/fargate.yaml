@@ -12,8 +12,14 @@ Parameters:
     Description: At least two private subnets for the internal ALB and Fargate tasks.
   AllowedCallerCidr:
     Type: String
-    Default: "10.0.0.0/8"
-    Description: VPC CIDR allowed to reach the internal Bedrock proxy on port 8080.
+    Default: ""
+    Description: Optional single caller CIDR allowed to reach port 8080 (leave blank to allow standard RFC1918 private VPC ranges 10.0.0.0/8, 172.16.0.0/12, and 192.168.0.0/16).
+  AlbIdleTimeoutSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 4000
+    Description: Internal ALB connection idle timeout in seconds (default 300s prevents silent 60s cut-offs on long Bedrock streams).
   ContainerImageUri:
     Type: String
     Default: "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0"
@@ -43,6 +49,9 @@ Parameters:
       - "X86_64"
       - "ARM64"
     Description: Fargate CPU architecture (X86_64 or AWS Graviton ARM64).
+
+Conditions:
+  UseDefaultPrivateCidrs: !Equals [!Ref AllowedCallerCidr, ""]
 
 Resources:
   BudgetLedgerTable:
@@ -124,11 +133,28 @@ Resources:
     Properties:
       GroupDescription: Internal VPC access to bedrock-guard proxy
       VpcId: !Ref VpcId
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 8080
-          ToPort: 8080
-          CidrIp: !Ref AllowedCallerCidr
+      SecurityGroupIngress: !If
+        - UseDefaultPrivateCidrs
+        - - IpProtocol: tcp
+            FromPort: 8080
+            ToPort: 8080
+            CidrIp: "10.0.0.0/8"
+            Description: Allow private RFC1918 10.0.0.0/8 VPC callers
+          - IpProtocol: tcp
+            FromPort: 8080
+            ToPort: 8080
+            CidrIp: "172.16.0.0/12"
+            Description: Allow private RFC1918 172.16.0.0/12 VPC callers (including AWS default VPCs)
+          - IpProtocol: tcp
+            FromPort: 8080
+            ToPort: 8080
+            CidrIp: "192.168.0.0/16"
+            Description: Allow private RFC1918 192.168.0.0/16 VPC callers
+        - - IpProtocol: tcp
+            FromPort: 8080
+            ToPort: 8080
+            CidrIp: !Ref AllowedCallerCidr
+            Description: Allow configured VPC caller CIDR
 
   ProxySelfIngress:
     Type: AWS::EC2::SecurityGroupIngress
@@ -148,6 +174,9 @@ Resources:
       Subnets: !Ref PrivateSubnets
       SecurityGroups:
         - !Ref ProxySecurityGroup
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: !Sub "${AlbIdleTimeoutSeconds}"
 
   TargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
@@ -159,6 +188,9 @@ Resources:
       HealthCheckPath: /healthz
       HealthCheckIntervalSeconds: 15
       HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "60"
 
   Listener:
     Type: AWS::ElasticLoadBalancingV2::Listener
@@ -190,7 +222,13 @@ Resources:
         - Name: bedrock-guard
           Image: !Ref ContainerImageUri
           Essential: true
+          User: "65532:65532"
           ReadonlyRootFilesystem: true
+          StopTimeout: 60
+          LinuxParameters:
+            Capabilities:
+              Drop:
+                - "ALL"
           MountPoints:
             - SourceVolume: tmp
               ContainerPath: /tmp
@@ -210,6 +248,8 @@ Resources:
           Environment:
             - Name: BG_LISTEN
               Value: "0.0.0.0:8080"
+            - Name: BG_SHUTDOWN_TIMEOUT
+              Value: "55s"
             - Name: BG_PRIMARY_REGION
               Value: !Ref PrimaryRegion
             - Name: BG_FAILOVER_TARGETS
@@ -237,6 +277,9 @@ Resources:
       DesiredCount: !Ref DesiredCount
       LaunchType: FARGATE
       TaskDefinition: !Ref TaskDefinition
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED

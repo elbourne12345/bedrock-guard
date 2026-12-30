@@ -25,13 +25,37 @@ import (
 	"github.com/elbourne12345/bedrock-guard/internal/router"
 )
 
-const version = "1.0.0"
+var (
+	version       = "1.0.0"
+	releaseBanner = "bedrock-guard v1.0.0"
+)
+
+func versionString() string {
+	if releaseBanner == "bedrock-guard v"+version {
+		return releaseBanner
+	}
+	return "bedrock-guard v" + version
+}
+
+func parseEnvDuration(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+		return d
+	}
+	if sec, err := time.ParseDuration(raw + "s"); err == nil && sec >= 0 {
+		return sec
+	}
+	return fallback
+}
 
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "--version", "-version":
-			fmt.Printf("bedrock-guard v%s\n", version)
+			fmt.Println(versionString())
 			return
 		case "healthcheck":
 			os.Exit(runHealthcheck(os.Args[2:]))
@@ -250,10 +274,21 @@ func runServe(args []string) {
 	}()
 
 	<-ctx.Done()
-	logger.Info("shutting down bedrock-guard gracefully...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	srvHandler.SetDraining(true)
+	drainDelay := parseEnvDuration("BG_DRAIN_DELAY", 0)
+	shutdownTimeout := parseEnvDuration("BG_SHUTDOWN_TIMEOUT", 55*time.Second)
+	logger.Info("shutting down bedrock-guard gracefully...",
+		"drain_delay", drainDelay.String(),
+		"shutdown_timeout", shutdownTimeout.String(),
+	)
+	if drainDelay > 0 {
+		time.Sleep(drainDelay)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	_ = httpServer.Shutdown(shutdownCtx)
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("http server shutdown deadline reached before all streams completed", "error", err)
+	}
 	if err := ldg.Close(); err != nil {
 		logger.Error("failed flushing budget ledger on shutdown", "error", err)
 		os.Exit(1)
