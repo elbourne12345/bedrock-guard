@@ -296,6 +296,124 @@ def check_git_branch_and_remote_base(repo_root: pathlib.Path, expected_head_sha:
     return local_head
 
 
+def rewrite_top_level_helm_image_from_base(vals_text: str, want_repo: str, want_ver: str) -> str:
+    lines = vals_text.splitlines(keepends=True)
+    in_image = False
+    repo_idxs: list[tuple[int, re.Match[str]]] = []
+    tag_idxs: list[tuple[int, re.Match[str]]] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line.startswith((" ", "\t")):
+            in_image = re.match(r"^image:\s*(?:#.*)?$", line.rstrip("\r\n")) is not None
+            continue
+        if in_image:
+            m_repo = re.match(r"^([ \t]+repository:[ \t]+)(\S+)([ \t]*(?:#.*)?\r?\n?)$", line)
+            if m_repo:
+                repo_idxs.append((idx, m_repo))
+            m_tag = re.match(r'^([ \t]+tag:[ \t]+)"([^"]+)"([ \t]*(?:#.*)?\r?\n?)$', line)
+            if m_tag:
+                tag_idxs.append((idx, m_tag))
+    if len(repo_idxs) != 1 or len(tag_idxs) != 1:
+        fatal("base commit deploy/helm/bedrock-guard/values.yaml missing unique top-level image.repository / image.tag")
+    out_lines = list(lines)
+    r_idx, r_m = repo_idxs[0]
+    t_idx, t_m = tag_idxs[0]
+    out_lines[r_idx] = f"{r_m.group(1)}{want_repo}{r_m.group(3)}"
+    out_lines[t_idx] = f'{t_m.group(1)}"{want_ver}"{t_m.group(3)}'
+    return "".join(out_lines)
+
+
+def compute_expected_release_files_from_base_commit(
+    repo_root: pathlib.Path,
+    base_head_sha: str,
+    want_ver: str,
+    want_image_uri: str,
+) -> dict[str, bytes]:
+    expected_suffix = f"/bedrock-guard:{want_ver}"
+    if not want_image_uri.endswith(expected_suffix) or want_image_uri.count("/") < 2:
+        fatal(f"normalized destination image URI '{want_image_uri}' must match '<registry-host>/<seller>/bedrock-guard:{want_ver}'")
+    seller_prefix = want_image_uri[: -len(expected_suffix)]
+    want_repo = f"{seller_prefix}/bedrock-guard"
+
+    base_text: dict[str, str] = {}
+    for rel in RELEASE_PATHS:
+        res = run_cmd(["git", "cat-file", "blob", f"{base_head_sha}:{rel}"], repo_root)
+        if res.returncode != 0:
+            fatal(f"failed to read base commit blob '{base_head_sha}:{rel}'")
+        base_text[rel] = res.stdout.decode("utf-8")
+
+    readme_pat = r'(default to the pinned AWS Marketplace ECR image `)([^`]+)(` \(matching \[`VERSION`\]\(VERSION\)\))'
+    readme_exp, n_rm = re.subn(readme_pat, rf"\g<1>{want_image_uri}\g<3>", base_text["README.md"], count=1)
+    if n_rm != 1:
+        fatal("base commit README.md missing unique documented repository default image pattern")
+
+    ver_exp = f"{want_ver}\n"
+
+    ver_go_pat = r'(?m)^(\tversion[ \t]+=[ \t]+)"([^"]+)"$'
+    ban_go_pat = r'(?m)^(\treleaseBanner[ \t]+=[ \t]+)"bedrock-guard v([^"]+)"$'
+    main_exp, n_gv = re.subn(ver_go_pat, rf'\1"{want_ver}"', base_text["cmd/bedrock-guard/main.go"], count=1)
+    main_exp, n_gb = re.subn(ban_go_pat, rf'\1"bedrock-guard v{want_ver}"', main_exp, count=1)
+    if n_gv != 1 or n_gb != 1:
+        fatal("base commit cmd/bedrock-guard/main.go missing unique version/releaseBanner definitions")
+
+    cfn_pat = r'(ContainerImageUri:\n[ \t]+Type:[ \t]+String\n[ \t]+Default:[ \t]+)"([^"]+)"'
+    cfn_exp, n_cfn = re.subn(cfn_pat, rf'\1"{want_image_uri}"', base_text["deploy/cloudformation/fargate.yaml"], count=1)
+    if n_cfn != 1:
+        fatal("base commit deploy/cloudformation/fargate.yaml missing unique ContainerImageUri default")
+
+    cver_pat = r"(?m)^version:[ \t]+(\S+)([ \t]*(?:#.*)?)$"
+    capp_pat = r'(?m)^appVersion:[ \t]+"([^"]+)"([ \t]*(?:#.*)?)$'
+    chart_exp, n_cv = re.subn(cver_pat, rf"version: {want_ver}\2", base_text["deploy/helm/bedrock-guard/Chart.yaml"], count=1)
+    chart_exp, n_ca = re.subn(capp_pat, rf'appVersion: "{want_ver}"\2', chart_exp, count=1)
+    if n_cv != 1 or n_ca != 1:
+        fatal("base commit deploy/helm/bedrock-guard/Chart.yaml missing unique top-level version/appVersion")
+
+    vals_exp = rewrite_top_level_helm_image_from_base(base_text["deploy/helm/bedrock-guard/values.yaml"], want_repo, want_ver)
+
+    tf_pat = r'(variable[ \t]+"marketplace_ecr_image_uri"[ \t]+\{[^}]*?\bdefault[ \t]+=[ \t]+)"([^"]+)"'
+    tf_exp, n_tf = re.subn(tf_pat, rf'\1"{want_image_uri}"', base_text["deploy/terraform/main.tf"], count=1)
+    if n_tf != 1:
+        fatal("base commit deploy/terraform/main.tf missing unique marketplace_ecr_image_uri default")
+
+    return {
+        "README.md": readme_exp.encode("utf-8"),
+        "VERSION": ver_exp.encode("utf-8"),
+        "cmd/bedrock-guard/main.go": main_exp.encode("utf-8"),
+        "deploy/cloudformation/fargate.yaml": cfn_exp.encode("utf-8"),
+        "deploy/helm/bedrock-guard/Chart.yaml": chart_exp.encode("utf-8"),
+        "deploy/helm/bedrock-guard/values.yaml": vals_exp.encode("utf-8"),
+        "deploy/terraform/main.tf": tf_exp.encode("utf-8"),
+    }
+
+
+def verify_release_files_match_exact_base_substitution(
+    repo_root: pathlib.Path,
+    base_head_sha: str,
+    want_ver: str,
+    want_image_uri: str,
+    phase: str,
+) -> dict[str, bytes]:
+    expected_from_base = compute_expected_release_files_from_base_commit(
+        repo_root=repo_root,
+        base_head_sha=base_head_sha,
+        want_ver=want_ver,
+        want_image_uri=want_image_uri,
+    )
+    for rel in RELEASE_PATHS:
+        p = repo_root / rel
+        if not p.is_file() or p.is_symlink():
+            fatal(f"release file '{rel}' missing or replaced with symlink before {phase}; preserving work and aborting")
+        disk_bytes = p.read_bytes()
+        if disk_bytes != expected_from_base[rel]:
+            fatal(
+                f"prepared release file '{rel}' contains non-release modifications relative to base commit {base_head_sha} "
+                f"before {phase}; preserving operator working copy and aborting"
+            )
+    return expected_from_base
+
+
 def check_git_worktree_only_unstaged_release_files(repo_root: pathlib.Path) -> None:
     allowed = set(RELEASE_PATHS)
     st_res = run_cmd(["git", "status", "--porcelain=v1", "-z", "-uall"], repo_root)
@@ -316,7 +434,7 @@ def check_git_worktree_only_unstaged_release_files(repo_root: pathlib.Path) -> N
         if xy[0] != " ":
             fatal(f"pre-existing staged/index change '{xy} {path}' detected; aborting without altering index")
         if path not in allowed or xy[1] != "M":
-            fatal(f"unrelated working tree change '{xy} {path}' outside the 6 release files; aborting")
+            fatal(f"unrelated working tree change '{xy} {path}' outside the 7 release files; aborting")
 
 
 def verify_disk_hashes_match_snapshot(repo_root: pathlib.Path, expected_hashes: dict[str, str], phase: str) -> None:
@@ -349,10 +467,17 @@ def cmd_record(args: argparse.Namespace) -> None:
     )
 
     if git_push_enabled:
-        # Re-confirm Git HEAD & status did not change during coordinate inspection.
+        # Re-confirm Git HEAD, status, and exact base-commit substitution did not change during coordinate inspection.
         after_head = check_git_branch_and_remote_base(repo_root, expected_head_sha=base_head_sha)
         assert after_head == base_head_sha
         check_git_worktree_only_unstaged_release_files(repo_root)
+        verify_release_files_match_exact_base_substitution(
+            repo_root=repo_root,
+            base_head_sha=base_head_sha,
+            want_ver=args.expected_version,
+            want_image_uri=args.expected_image_uri,
+            phase="record",
+        )
 
     snap_path = pathlib.Path(args.snapshot_file)
     snap_path.parent.mkdir(parents=True, exist_ok=True)
@@ -386,11 +511,20 @@ def cmd_verify_pre_promote(args: argparse.Namespace) -> None:
     verify_disk_hashes_match_snapshot(repo_root, expected_hashes, phase="promotion")
     if snap.get("gitPushEnabled", True):
         base_head = str(snap.get("baseHeadSha", "")).strip()
-        if not base_head:
-            fatal("release snapshot missing baseHeadSha")
+        want_ver = str(snap.get("expectedVersion", "")).strip()
+        want_image_uri = str(snap.get("expectedImageUri", "")).strip()
+        if not base_head or not want_ver or not want_image_uri:
+            fatal("release snapshot missing baseHeadSha, expectedVersion, or expectedImageUri")
         check_git_branch_and_remote_base(repo_root, expected_head_sha=base_head)
         check_git_worktree_only_unstaged_release_files(repo_root)
         verify_disk_hashes_match_snapshot(repo_root, expected_hashes, phase="promotion")
+        verify_release_files_match_exact_base_substitution(
+            repo_root=repo_root,
+            base_head_sha=base_head,
+            want_ver=want_ver,
+            want_image_uri=want_image_uri,
+            phase="promotion",
+        )
 
 
 def cmd_commit_and_push(args: argparse.Namespace) -> None:
@@ -401,16 +535,24 @@ def cmd_commit_and_push(args: argparse.Namespace) -> None:
 
     base_head = str(snap.get("baseHeadSha", "")).strip()
     want_ver = str(snap.get("expectedVersion", "")).strip()
+    want_image_uri = str(snap.get("expectedImageUri", "")).strip()
     expected_hashes: dict[str, str] = snap["releaseFileSha256"]
-    if not base_head or not want_ver:
-        fatal("release snapshot missing baseHeadSha or expectedVersion")
+    if not base_head or not want_ver or not want_image_uri:
+        fatal("release snapshot missing baseHeadSha, expectedVersion, or expectedImageUri")
 
     # 1. Pre-staging checks: on ANY drift, abort BEFORE running `git add` so working tree and index remain untouched.
     check_git_branch_and_remote_base(repo_root, expected_head_sha=base_head)
     check_git_worktree_only_unstaged_release_files(repo_root)
     verify_disk_hashes_match_snapshot(repo_root, expected_hashes, phase="git-commit")
+    expected_from_base = verify_release_files_match_exact_base_substitution(
+        repo_root=repo_root,
+        base_head_sha=base_head,
+        want_ver=want_ver,
+        want_image_uri=want_image_uri,
+        phase="git-commit",
+    )
 
-    # 2. Stage ONLY the 6 expected release paths.
+    # 2. Stage ONLY the 7 expected release paths.
     add_res = run_cmd(["git", "add", "--", *RELEASE_PATHS], repo_root)
     if add_res.returncode != 0:
         fatal(f"git add failed: {add_res.stderr.decode('utf-8', errors='replace').strip()}")
@@ -419,7 +561,7 @@ def cmd_commit_and_push(args: argparse.Namespace) -> None:
         run_cmd(["git", "reset", "--quiet", "HEAD", "--", *RELEASE_PATHS], repo_root)
         fatal(reason)
 
-    # 3. Verify the EXACT staged index snapshot (:0:<path> blobs), disk hashes, HEAD, and absence of any other staged/untracked files.
+    # 3. Verify the EXACT staged index snapshot (:0:<path> blobs), disk hashes, exact base-commit substitutions, HEAD, and absence of any other staged/untracked files.
     br_res = run_cmd(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], repo_root)
     if br_res.returncode != 0 or br_res.stdout.decode("utf-8").strip() != "main":
         unstage_preserving_worktree_and_abort("active Git branch changed away from 'main' during staging; preserving edits and stopping Git publication")
@@ -441,13 +583,18 @@ def cmd_commit_and_push(args: argparse.Namespace) -> None:
         blob_res = run_cmd(["git", "cat-file", "blob", f":0:{rel}"], repo_root)
         if blob_res.returncode != 0:
             unstage_preserving_worktree_and_abort(f"failed to read staged index blob for '{rel}'")
+        disk_bytes = (repo_root / rel).read_bytes()
         staged_sha = sha256_bytes(blob_res.stdout)
-        disk_sha = sha256_bytes((repo_root / rel).read_bytes())
+        disk_sha = sha256_bytes(disk_bytes)
         want_sha = expected_hashes[rel]
         if staged_sha != want_sha or disk_sha != want_sha:
             unstage_preserving_worktree_and_abort(
                 f"staged or working-tree snapshot for '{rel}' drifted from recorded pre-test hash "
                 f"(want sha256:{want_sha}, staged sha256:{staged_sha}, disk sha256:{disk_sha}); preserving edits and stopping Git publication"
+            )
+        if blob_res.stdout != expected_from_base[rel] or disk_bytes != expected_from_base[rel]:
+            unstage_preserving_worktree_and_abort(
+                f"staged or working-tree snapshot for '{rel}' contains non-release modifications relative to base commit {base_head}; preserving edits and stopping Git publication"
             )
 
     st_res = run_cmd(["git", "status", "--porcelain=v1", "-z", "-uall"], repo_root)

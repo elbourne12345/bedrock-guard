@@ -1848,6 +1848,72 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 				t.Fatalf("[%s] expected unstaged TESTING.md preflight abort with 0 actions, got err=%v actions=%v:\n%s", ep, unstagedOtherRes.runErr, unstagedOtherRes.actions, unstagedOtherRes.out)
 			}
 
+			// Unrelated draft edit inside a release file (README.md and values.yaml) BEFORE running prepare-marketplace-release.sh:
+			// Must be rejected against the base commit's exact expected substitution with 0 actions while preserving the operator's draft!
+			for _, draftCase := range []struct {
+				relPath   string
+				draftLine string
+			}{
+				{relPath: "README.md", draftLine: "\n<!-- unrelated operator README draft before prepare -->\n"},
+				{relPath: filepath.Join("deploy", "helm", "bedrock-guard", "values.yaml"), draftLine: "\n# unrelated operator values draft before prepare\n"},
+			} {
+				prePrepDraftRes := runEntrypointUnderPlainBash(
+					t, ep, nil, nil,
+					func(ws, _ string) {
+						runGit(ws, "checkout", "--", ".")
+						targetPath := filepath.Join(ws, draftCase.relPath)
+						orig, err := os.ReadFile(targetPath)
+						if err != nil {
+							t.Fatalf("read %s: %v", draftCase.relPath, err)
+						}
+						if err := os.WriteFile(targetPath, append(orig, []byte(draftCase.draftLine)...), 0o644); err != nil {
+							t.Fatalf("write draft %s: %v", draftCase.relPath, err)
+						}
+						if prepOut, err := runPrepareScript(t, ws, "beaconmind", "1.0.1"); err != nil {
+							t.Fatalf("prepare 1.0.1 on draft %s: %v\n%s", draftCase.relPath, err, prepOut)
+						}
+					},
+				)
+				if prePrepDraftRes.runErr == nil || !strings.Contains(prePrepDraftRes.out, "contains non-release modifications relative to base commit") || len(prePrepDraftRes.actions) != 0 {
+					t.Fatalf("[%s/%s] expected pre-prepare draft abort with 0 actions, got err=%v actions=%v:\n%s",
+						ep, draftCase.relPath, prePrepDraftRes.runErr, prePrepDraftRes.actions, prePrepDraftRes.out)
+				}
+				if prePrepDraftRes.headChanged || prePrepDraftRes.remoteChanged {
+					t.Fatalf("[%s/%s] pre-prepare draft mutated HEAD or origin/main", ep, draftCase.relPath)
+				}
+				preservedBytes, err := os.ReadFile(filepath.Join(prePrepDraftRes.ws, draftCase.relPath))
+				if err != nil || !strings.Contains(string(preservedBytes), strings.TrimSpace(draftCase.draftLine)) {
+					t.Fatalf("[%s/%s] operator's pre-prepare working copy draft was not preserved (err=%v)", ep, draftCase.relPath, err)
+				}
+			}
+
+			// Unrelated draft edit to README.md AFTER prepare-marketplace-release.sh (before record):
+			// Must also be rejected with 0 actions while preserving the operator's working copy!
+			postPrepReadmeRes := runEntrypointUnderPlainBash(
+				t, ep, nil, nil,
+				func(ws, _ string) {
+					readmePath := filepath.Join(ws, "README.md")
+					orig, err := os.ReadFile(readmePath)
+					if err != nil {
+						t.Fatalf("read README.md: %v", err)
+					}
+					if err := os.WriteFile(readmePath, append(orig, []byte("\n<!-- operator README draft after prepare -->\n")...), 0o644); err != nil {
+						t.Fatalf("write README.md: %v", err)
+					}
+				},
+			)
+			if postPrepReadmeRes.runErr == nil || !strings.Contains(postPrepReadmeRes.out, "contains non-release modifications relative to base commit") || len(postPrepReadmeRes.actions) != 0 {
+				t.Fatalf("[%s] expected post-prepare README draft abort with 0 actions, got err=%v actions=%v:\n%s",
+					ep, postPrepReadmeRes.runErr, postPrepReadmeRes.actions, postPrepReadmeRes.out)
+			}
+			if postPrepReadmeRes.headChanged || postPrepReadmeRes.remoteChanged {
+				t.Fatalf("[%s] post-prepare README draft mutated HEAD or origin/main", ep)
+			}
+			postReadmeBytes, err := os.ReadFile(filepath.Join(postPrepReadmeRes.ws, "README.md"))
+			if err != nil || !strings.Contains(string(postReadmeBytes), "<!-- operator README draft after prepare -->") {
+				t.Fatalf("[%s] operator's post-prepare README draft was not preserved (err=%v)", ep, err)
+			}
+
 			// Remote origin/main moved ahead of local HEAD (stale local base).
 			staleBaseRes := runEntrypointUnderPlainBash(
 				t, ep, nil, nil,
@@ -2381,6 +2447,204 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 		}
 		if remoteUnrel := runGit(noGitRes.bareOrigin, "ls-tree", "-r", "--name-only", "refs/heads/main", "unrelated.txt"); remoteUnrel != "" {
 			t.Fatalf("unrelated.txt leaked to bare remote under --no-git-push: %q", remoteUnrel)
+		}
+	})
+}
+
+func TestReleaseStateGuardRejectsPreAndPostPrepareReleaseFileDrafts(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm not installed")
+	}
+	root := repoRootDir(t)
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		b, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(b))
+		}
+		return strings.TrimSpace(string(b))
+	}
+
+	makeRepoWithBareOrigin := func(t *testing.T) (ws, bareOrigin, baseHead string) {
+		t.Helper()
+		base := t.TempDir()
+		seed := copyTreeForPreparedSuiteCheck(t, root)
+		runGit(seed, "init", "-b", "main")
+		runGit(seed, "config", "user.email", "release-test@example.com")
+		runGit(seed, "config", "user.name", "Release Test")
+		runGit(seed, "add", ".")
+		runGit(seed, "commit", "-m", "initial clean main")
+
+		bareOrigin = filepath.Join(base, "origin.git")
+		runGit(base, "init", "--bare", bareOrigin)
+		runGit(seed, "remote", "add", "origin", bareOrigin)
+		runGit(seed, "push", "-u", "origin", "main")
+		runGit(bareOrigin, "symbolic-ref", "HEAD", "refs/heads/main")
+
+		ws = filepath.Join(base, "ws")
+		runGit(base, "clone", bareOrigin, ws)
+		runGit(ws, "config", "user.email", "release-test@example.com")
+		runGit(ws, "config", "user.name", "Release Test")
+		baseHead = runGit(ws, "rev-parse", "HEAD")
+		return ws, bareOrigin, baseHead
+	}
+
+	runGuard := func(ws string, args ...string) (string, error) {
+		cmd := exec.Command("python3", append([]string{filepath.Join(ws, "scripts", "release-state-guard.py")}, args...)...)
+		cmd.Dir = ws
+		b, err := cmd.CombinedOutput()
+		return string(b), err
+	}
+
+	const (
+		targetVer = "1.0.4"
+		targetURI = "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.4"
+		targetOCI = "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/charts"
+	)
+
+	// 1. Before-preparation draft on README.md (exact peer-review reproduction):
+	//    Append an unstaged draft line to README.md on clean main matching origin/main, run prepare-marketplace-release.sh beaconmind 1.0.4,
+	//    and verify record (AND verify-pre-promote / commit-and-push even against a forged snapshot) rejects while preserving the draft!
+	t.Run("before_prepare_readme_draft", func(t *testing.T) {
+		ws, bareOrigin, baseHead := makeRepoWithBareOrigin(t)
+		readmePath := filepath.Join(ws, "README.md")
+		origReadme, err := os.ReadFile(readmePath)
+		if err != nil {
+			t.Fatalf("read README.md: %v", err)
+		}
+		const draftLine = "\n<!-- operator local draft line before prepare -->\n"
+		if err := os.WriteFile(readmePath, append(origReadme, []byte(draftLine)...), 0o644); err != nil {
+			t.Fatalf("append draft to README.md: %v", err)
+		}
+
+		if prepOut, err := runPrepareScript(t, ws, "beaconmind", targetVer); err != nil {
+			t.Fatalf("prepare %s: %v\n%s", targetVer, err, prepOut)
+		}
+		preparedWithDraftBytes, err := os.ReadFile(readmePath)
+		if err != nil {
+			t.Fatalf("read prepared README.md: %v", err)
+		}
+
+		snapFile := filepath.Join(t.TempDir(), "snapshot.json")
+		recOut, recErr := runGuard(ws, "record",
+			"--snapshot-file", snapFile,
+			"--expected-version", targetVer,
+			"--expected-image-uri", targetURI,
+			"--expected-chart-oci-prefix", targetOCI,
+		)
+		if recErr == nil || !strings.Contains(recOut, "prepared release file 'README.md' contains non-release modifications relative to base commit") {
+			t.Fatalf("expected record to reject pre-prepare README draft, got err=%v:\n%s", recErr, recOut)
+		}
+
+		// Defense-in-depth: even if a snapshot recorded matching SHA-256 hashes of the dirty files, both verify-pre-promote and commit-and-push MUST reject!
+		forgedHashes := make(map[string]string)
+		for _, rel := range []string{
+			"README.md",
+			"VERSION",
+			"cmd/bedrock-guard/main.go",
+			"deploy/cloudformation/fargate.yaml",
+			"deploy/helm/bedrock-guard/Chart.yaml",
+			"deploy/helm/bedrock-guard/values.yaml",
+			"deploy/terraform/main.tf",
+		} {
+			b, rErr := os.ReadFile(filepath.Join(ws, rel))
+			if rErr != nil {
+				t.Fatalf("read %s: %v", rel, rErr)
+			}
+			sum := sha256.Sum256(b)
+			forgedHashes[rel] = hex.EncodeToString(sum[:])
+		}
+		forgedDoc, _ := json.Marshal(map[string]any{
+			"expectedVersion":        targetVer,
+			"expectedImageUri":       targetURI,
+			"expectedChartOciPrefix": targetOCI,
+			"gitPushEnabled":         true,
+			"baseHeadSha":            baseHead,
+			"releaseFileSha256":      forgedHashes,
+		})
+		if err := os.WriteFile(snapFile, forgedDoc, 0o644); err != nil {
+			t.Fatalf("write forged snapshot: %v", err)
+		}
+
+		for _, subcmd := range []string{"verify-pre-promote", "commit-and-push"} {
+			out, gErr := runGuard(ws, subcmd, "--snapshot-file", snapFile)
+			if gErr == nil || !strings.Contains(out, "prepared release file 'README.md' contains non-release modifications relative to base commit") {
+				t.Fatalf("expected %s to reject forged snapshot with pre-prepare README draft, got err=%v:\n%s", subcmd, gErr, out)
+			}
+		}
+
+		afterBytes, err := os.ReadFile(readmePath)
+		if err != nil || string(afterBytes) != string(preparedWithDraftBytes) {
+			t.Fatalf("operator working copy of README.md was altered")
+		}
+		if idxDiff := runGit(ws, "diff", "--cached", "--name-only"); idxDiff != "" {
+			t.Fatalf("expected clean Git index, got %q", idxDiff)
+		}
+		if remoteTip := runGit(bareOrigin, "rev-parse", "refs/heads/main"); remoteTip != baseHead {
+			t.Fatalf("origin/main moved unexpectedly from %s to %s", baseHead, remoteTip)
+		}
+	})
+
+	// 2. After-preparation & after-record draft on README.md (and positive control when clean):
+	t.Run("after_prepare_readme_draft_and_clean_control", func(t *testing.T) {
+		ws, bareOrigin, baseHead := makeRepoWithBareOrigin(t)
+		if prepOut, err := runPrepareScript(t, ws, "beaconmind", targetVer); err != nil {
+			t.Fatalf("prepare %s: %v\n%s", targetVer, err, prepOut)
+		}
+		snapFile := filepath.Join(t.TempDir(), "snapshot.json")
+		if recOut, recErr := runGuard(ws, "record",
+			"--snapshot-file", snapFile,
+			"--expected-version", targetVer,
+			"--expected-image-uri", targetURI,
+			"--expected-chart-oci-prefix", targetOCI,
+		); recErr != nil {
+			t.Fatalf("clean record failed: %v\n%s", recErr, recOut)
+		}
+
+		readmePath := filepath.Join(ws, "README.md")
+		cleanPreparedReadme, err := os.ReadFile(readmePath)
+		if err != nil {
+			t.Fatalf("read prepared README.md: %v", err)
+		}
+		const lateDraft = "\n<!-- operator local draft line after record -->\n"
+		withLateDraft := append(append([]byte(nil), cleanPreparedReadme...), []byte(lateDraft)...)
+		if err := os.WriteFile(readmePath, withLateDraft, 0o644); err != nil {
+			t.Fatalf("write late draft: %v", err)
+		}
+
+		for _, subcmd := range []string{"verify-pre-promote", "commit-and-push"} {
+			out, gErr := runGuard(ws, subcmd, "--snapshot-file", snapFile)
+			if gErr == nil || !strings.Contains(out, "drifted from recorded pre-test snapshot") {
+				t.Fatalf("expected %s to reject post-record README draft, got err=%v:\n%s", subcmd, gErr, out)
+			}
+		}
+		diskAfterReject, err := os.ReadFile(readmePath)
+		if err != nil || string(diskAfterReject) != string(withLateDraft) {
+			t.Fatalf("operator post-record README draft was not preserved")
+		}
+		if idxDiff := runGit(ws, "diff", "--cached", "--name-only"); idxDiff != "" {
+			t.Fatalf("expected clean Git index after post-record reject, got %q", idxDiff)
+		}
+		if remoteTip := runGit(bareOrigin, "rev-parse", "refs/heads/main"); remoteTip != baseHead {
+			t.Fatalf("origin/main moved unexpectedly on post-record reject")
+		}
+
+		// Restore exact clean prepared README and verify verify-pre-promote + commit-and-push succeed cleanly!
+		if err := os.WriteFile(readmePath, cleanPreparedReadme, 0o644); err != nil {
+			t.Fatalf("restore clean prepared README.md: %v", err)
+		}
+		if preOut, preErr := runGuard(ws, "verify-pre-promote", "--snapshot-file", snapFile); preErr != nil {
+			t.Fatalf("clean verify-pre-promote failed: %v\n%s", preErr, preOut)
+		}
+		if comOut, comErr := runGuard(ws, "commit-and-push", "--snapshot-file", snapFile); comErr != nil {
+			t.Fatalf("clean commit-and-push failed: %v\n%s", comErr, comOut)
+		}
+		remoteReadme := runGit(bareOrigin, "show", "refs/heads/main:README.md")
+		if strings.Contains(remoteReadme, "operator local draft") || !strings.Contains(remoteReadme, targetURI) {
+			t.Fatalf("unexpected committed README.md on origin/main")
 		}
 	})
 }

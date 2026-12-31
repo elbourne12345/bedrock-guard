@@ -1102,9 +1102,10 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 		se, exists := m.sessions[sKey]
 		if exists {
 			lastActive := m.sessionLastActiveLocked(sKey, se)
-			if !lastActive.IsZero() && lastActive.Before(now.Add(-24*time.Hour)) && m.activeTickets[sKey] == 0 {
+			if m.activeTickets[sKey] == 0 && (se.micros <= 0 || (!lastActive.IsZero() && lastActive.Before(now.Add(-24*time.Hour)))) {
 				m.deleteQuiescentKeyLocked(sKey)
 				m.cappedCapacityFullUntil = time.Time{}
+				m.cappedCapacityCheckedAt = time.Time{}
 				se = nil
 				exists = false
 			}
@@ -1431,26 +1432,45 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 		if cacheSavedMicros > 0 {
 			m.cacheSaved[t.scope] = satAdd(m.cacheSaved[t.scope], cacheSavedMicros)
 		}
+		blockErr := m.quarantineBlockReplayLocked()
+		var ownAdjs []*strictAdjustment
 		if delta != 0 {
 			hAdj := newStrictAdjustment("adj|"+t.id+"|h", t.reserveOpIDs[t.hourKey], m.ddbTable, t.hourKey, t.scope, t.rowEpochs[t.hourKey], delta, t.cappedKeys[t.hourKey], now)
+			hAdj.WindowKind = "h"
 			dAdj := newStrictAdjustment("adj|"+t.id+"|d", t.reserveOpIDs[t.dayKey], m.ddbTable, t.dayKey, t.scope, t.rowEpochs[t.dayKey], delta, t.cappedKeys[t.dayKey], now)
+			dAdj.WindowKind = "d"
 			m.strictPending[hAdj.ID] = hAdj
 			m.strictPending[dAdj.ID] = dAdj
+			ownAdjs = append(ownAdjs, hAdj.clone(), dAdj.clone())
 			if t.sessionKey != "" {
 				sAdj := newStrictAdjustment("adj|"+t.id+"|s", t.reserveOpIDs[t.sessionKey], m.ddbTable, t.sessionKey, t.scope, t.rowEpochs[t.sessionKey], delta, t.cappedKeys[t.sessionKey], now)
+				sAdj.WindowKind = "s"
 				m.strictPending[sAdj.ID] = sAdj
+				ownAdjs = append(ownAdjs, sAdj.clone())
 			}
 			m.hourly[t.hourKey] = maxZero(satAdd(m.hourly[t.hourKey], delta))
 			m.daily[t.dayKey] = maxZero(satAdd(m.daily[t.dayKey], delta))
 		}
-		hasPending := len(m.strictPending) > 0
+		hasOtherPending := len(m.strictPending) > len(ownAdjs)
 		m.mu.Unlock()
 
-		if delta == 0 && !hasPending {
+		if len(ownAdjs) == 0 && !hasOtherPending && blockErr == nil {
 			return m.Err()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
+		if len(ownAdjs) > 0 && blockErr == nil {
+			ownErr := m.settleStrictBatchDirect(ctx, ownAdjs, now)
+			if !hasOtherPending {
+				if ownErr != nil {
+					return ownErr
+				}
+				return m.Err()
+			}
+			if ownErr != nil {
+				return ownErr
+			}
+		}
 		return m.flushStrictPending(ctx)
 	}
 
@@ -1474,6 +1494,13 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 			if se, ok := m.sessions[t.sessionKey]; ok {
 				se.micros = maxZero(satAdd(se.micros, delta))
 				se.updatedAt = now
+				if se.micros == 0 && m.activeTickets[t.sessionKey] == 0 {
+					m.deleteQuiescentKeyLocked(t.sessionKey)
+					m.cappedCapacityFullUntil = time.Time{}
+					m.cappedCapacityCheckedAt = time.Time{}
+				}
+			} else if actualMicros > 0 {
+				m.addLocalSessionLocked(t.sessionKey, actualMicros, m.scopeLimits[t.scope].SessionMicros > 0, now)
 			}
 		}
 	}
@@ -1485,6 +1512,116 @@ func (m *MemoryLedger) settle(t *Ticket, actualMicros, cacheSavedMicros int64) e
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *MemoryLedger) settleStrictBatchDirect(ctx context.Context, ownAdjs []*strictAdjustment, now time.Time) error {
+	bucketTTL := now.Add(7 * 24 * time.Hour).Unix()
+	opTTL := now.Add(StrictOpRetention).Unix()
+
+	type directResult struct {
+		adj       *strictAdjustment
+		rawErr    error
+		removedID string
+	}
+	results := make([]directResult, len(ownAdjs))
+
+	runOne := func(i int) {
+		cand := ownAdjs[i]
+		if !m.lockKey(ctx, cand.PK) {
+			err := ctx.Err()
+			if err == nil {
+				err = context.Canceled
+			}
+			results[i] = directResult{adj: cand, rawErr: err}
+			return
+		}
+		m.mu.Lock()
+		if _, alreadyQuarantined := m.quarantined[cand.ID]; alreadyQuarantined {
+			var remID string
+			if live, ok := m.strictPending[cand.ID]; ok && live.Persisted {
+				remID = cand.ID
+			}
+			delete(m.strictPending, cand.ID)
+			delete(m.unpersistedKeys, cand.PK)
+			if !m.hasPendingForKeyLocked(cand.PK) {
+				delete(m.keySyncErrs, cand.PK)
+			}
+			m.mu.Unlock()
+			m.unlockKey(cand.PK)
+			results[i] = directResult{adj: cand, removedID: remID}
+			return
+		}
+		curAdj, exists := m.strictPending[cand.ID]
+		if !exists {
+			m.mu.Unlock()
+			m.unlockKey(cand.PK)
+			results[i] = directResult{adj: cand}
+			return
+		}
+		snapAdj := curAdj.clone()
+		m.mu.Unlock()
+
+		err := m.transactStrictAdjustment(ctx, snapAdj, bucketTTL, opTTL)
+		if err != nil {
+			m.mu.Lock()
+			m.keySyncErrs[snapAdj.PK] = err
+			m.lastSyncErr = err
+			m.mu.Unlock()
+			m.unlockKey(cand.PK)
+			results[i] = directResult{adj: snapAdj, rawErr: err}
+			return
+		}
+		wasPersisted := m.completeStrictAdj(snapAdj, 0, false)
+		m.unlockKey(cand.PK)
+		var remID string
+		if wasPersisted {
+			remID = snapAdj.ID
+		}
+		results[i] = directResult{adj: snapAdj, removedID: remID}
+	}
+
+	if len(ownAdjs) == 1 {
+		runOne(0)
+	} else {
+		var wg sync.WaitGroup
+		for i := 1; i < len(ownAdjs); i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				runOne(idx)
+			}(i)
+		}
+		runOne(0)
+		wg.Wait()
+	}
+
+	var failedAdjs []*strictAdjustment
+	var failedErrs []error
+	var removedIDs []string
+	for _, r := range results {
+		if r.removedID != "" {
+			removedIDs = append(removedIDs, r.removedID)
+		}
+		if r.rawErr != nil {
+			failedAdjs = append(failedAdjs, r.adj)
+			failedErrs = append(failedErrs, r.rawErr)
+		}
+	}
+
+	var errs []error
+	if len(failedAdjs) > 0 {
+		errs = append(errs, m.persistFailedStrictAdjBatch(failedAdjs, failedErrs)...)
+	}
+	if len(removedIDs) > 0 {
+		if rErr := removeJournalEntries(m.journalPath, removedIDs); rErr != nil {
+			rWrap := sanitizeStorageErr("clean strict ledger journal", rErr)
+			m.mu.Lock()
+			m.lastSyncErr = rWrap
+			m.mu.Unlock()
+			errs = append(errs, rWrap)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (m *MemoryLedger) sumPendingStrictLocked(pk string) int64 {
@@ -1610,14 +1747,41 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 	opTTL := now.Add(StrictOpRetention).Unix()
 	var errs []error
 	var removedIDs []string
+	var failedAdjs []*strictAdjustment
+	var failedErrs []error
 
-	for _, candidate := range list {
+	appendRemainingOnCtxDone := func(startIdx int, ctxErr error) {
+		if ctxErr == nil {
+			ctxErr = context.Canceled
+		}
+		for j := startIdx; j < len(list); j++ {
+			rem := list[j]
+			m.mu.Lock()
+			live, exists := m.strictPending[rem.ID]
+			_, alreadyQ := m.quarantined[rem.ID]
+			var cp *strictAdjustment
+			if exists && !alreadyQ {
+				cp = live.clone()
+			}
+			m.mu.Unlock()
+			if cp != nil {
+				failedAdjs = append(failedAdjs, cp)
+				failedErrs = append(failedErrs, ctxErr)
+			}
+		}
+	}
+
+	for idx, candidate := range list {
+		if err := ctx.Err(); err != nil {
+			appendRemainingOnCtxDone(idx, err)
+			break
+		}
 		if !m.lockKey(ctx, candidate.PK) {
 			err := ctx.Err()
 			if err == nil {
 				err = context.Canceled
 			}
-			errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(candidate.PK), err))
+			appendRemainingOnCtxDone(idx, err)
 			break
 		}
 
@@ -1693,13 +1857,28 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 		if snapAdj.Kind == "compensate_reserve" {
 			err := m.reconcileUncertainReserve(ctx, snapAdj, bucketTTL, opTTL)
 			if err != nil {
-				m.persistFailedStrictAdj(snapAdj, err)
-				errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(snapAdj.PK), err))
+				m.mu.Lock()
+				m.keySyncErrs[snapAdj.PK] = err
+				m.lastSyncErr = err
+				m.mu.Unlock()
 				m.unlockKey(candidate.PK)
+				failedAdjs = append(failedAdjs, snapAdj)
+				failedErrs = append(failedErrs, err)
+				if cErr := ctx.Err(); cErr != nil {
+					appendRemainingOnCtxDone(idx+1, cErr)
+					break
+				}
 				continue
 			}
-			curVal, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK)
-			wasPersisted := m.completeStrictAdj(snapAdj, curVal, gErr == nil && found)
+			var curVal int64
+			updateMirror := false
+			if !m.isSessionBucketKey(snapAdj.PK) {
+				if cur, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK); gErr == nil && found {
+					curVal = cur
+					updateMirror = true
+				}
+			}
+			wasPersisted := m.completeStrictAdj(snapAdj, curVal, updateMirror)
 			if wasPersisted {
 				removedIDs = append(removedIDs, snapAdj.ID)
 			}
@@ -1717,12 +1896,16 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 				m.mu.Unlock()
 				errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(snapAdj.PK), verifyErr))
 				m.unlockKey(candidate.PK)
+				if cErr := ctx.Err(); cErr != nil {
+					appendRemainingOnCtxDone(idx+1, cErr)
+					break
+				}
 				continue
 			}
 			if stale || alreadyApplied {
 				var curVal int64
 				hasCur := false
-				if alreadyApplied {
+				if alreadyApplied && !m.isSessionBucketKey(snapAdj.PK) {
 					if cur, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK); gErr == nil && found {
 						curVal = cur
 						hasCur = true
@@ -1745,20 +1928,38 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 
 		err := m.transactStrictAdjustment(ctx, snapAdj, bucketTTL, opTTL)
 		if err != nil {
-			joinedErr := m.persistFailedStrictAdj(snapAdj, err)
-			errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(snapAdj.PK), joinedErr))
+			m.mu.Lock()
+			m.keySyncErrs[snapAdj.PK] = err
+			m.lastSyncErr = err
+			m.mu.Unlock()
 			m.unlockKey(candidate.PK)
+			failedAdjs = append(failedAdjs, snapAdj)
+			failedErrs = append(failedErrs, err)
+			if cErr := ctx.Err(); cErr != nil {
+				appendRemainingOnCtxDone(idx+1, cErr)
+				break
+			}
 			continue
 		}
 
-		curVal, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK)
-		wasPersisted := m.completeStrictAdj(snapAdj, curVal, gErr == nil && found)
+		var curVal int64
+		updateMirror := false
+		if !m.isSessionBucketKey(snapAdj.PK) {
+			if cur, found, gErr := m.getDynamoBalance(ctx, snapAdj.PK); gErr == nil && found {
+				curVal = cur
+				updateMirror = true
+			}
+		}
+		wasPersisted := m.completeStrictAdj(snapAdj, curVal, updateMirror)
 		if wasPersisted {
 			removedIDs = append(removedIDs, snapAdj.ID)
 		}
 		m.unlockKey(candidate.PK)
 	}
 
+	if len(failedAdjs) > 0 {
+		errs = append(errs, m.persistFailedStrictAdjBatch(failedAdjs, failedErrs)...)
+	}
 	if len(removedIDs) > 0 {
 		if rErr := removeJournalEntries(m.journalPath, removedIDs); rErr != nil {
 			rWrap := sanitizeStorageErr("clean strict ledger journal", rErr)
@@ -1771,35 +1972,67 @@ func (m *MemoryLedger) flushStrictPendingLocked(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (m *MemoryLedger) persistFailedStrictAdj(snapAdj *strictAdjustment, err error) error {
+func (m *MemoryLedger) isSessionBucketKey(pk string) bool {
 	m.mu.Lock()
-	var persistCopy *strictAdjustment
-	if live, ok := m.strictPending[snapAdj.ID]; ok && !live.Persisted {
-		persistCopy = live.clone()
+	wm, ok := m.lookupKeyWindowLocked(pk)
+	m.mu.Unlock()
+	return ok && wm.kind == 's'
+}
+
+func (m *MemoryLedger) persistFailedStrictAdjBatch(failedAdjs []*strictAdjustment, rawErrs []error) []error {
+	var toPersist []*strictAdjustment
+	m.mu.Lock()
+	for i, snapAdj := range failedAdjs {
+		err := rawErrs[i]
+		if live, ok := m.strictPending[snapAdj.ID]; ok && !live.Persisted {
+			toPersist = append(toPersist, live.clone())
+		}
+		m.keySyncErrs[snapAdj.PK] = err
+		m.lastSyncErr = err
 	}
-	m.keySyncErrs[snapAdj.PK] = err
-	m.lastSyncErr = err
 	m.mu.Unlock()
 
-	if persistCopy != nil {
-		if jErr := upsertJournalEntries(m.journalPath, []*strictAdjustment{persistCopy}); jErr != nil {
-			err = errors.Join(err, fmt.Errorf("persist ledger journal: %w", jErr))
+	var jWrap error
+	if len(toPersist) > 0 {
+		if jErr := upsertJournalEntries(m.journalPath, toPersist); jErr != nil {
+			jWrap = fmt.Errorf("persist ledger journal: %w", jErr)
 			m.mu.Lock()
-			if persistCopy.Delta > 0 || persistCopy.Kind == "compensate_reserve" {
-				m.unpersistedKeys[snapAdj.PK] = true
+			for _, p := range toPersist {
+				if p.Delta > 0 || p.Kind == "compensate_reserve" {
+					m.unpersistedKeys[p.PK] = true
+				}
 			}
-			m.keySyncErrs[snapAdj.PK] = err
-			m.lastSyncErr = err
+			m.lastSyncErr = jWrap
 			m.mu.Unlock()
 		} else {
+			persistedIDs := make(map[string]bool, len(toPersist))
+			for _, p := range toPersist {
+				persistedIDs[p.ID] = true
+			}
 			m.mu.Lock()
-			if live, ok := m.strictPending[snapAdj.ID]; ok {
-				live.Persisted = true
+			for id := range persistedIDs {
+				if live, ok := m.strictPending[id]; ok {
+					live.Persisted = true
+				}
 			}
 			m.mu.Unlock()
 		}
 	}
-	return err
+
+	outErrs := make([]error, 0, len(failedAdjs))
+	m.mu.Lock()
+	for i, snapAdj := range failedAdjs {
+		joined := rawErrs[i]
+		if jWrap != nil {
+			joined = errors.Join(joined, jWrap)
+			m.keySyncErrs[snapAdj.PK] = joined
+			m.lastSyncErr = joined
+		}
+		_, _, lbl := m.redactKeyLabelLocked(snapAdj.PK)
+		outErrs = append(outErrs, fmt.Errorf("%s: %w", lbl, joined))
+	}
+	m.mu.Unlock()
+	return outErrs
 }
 
 func (m *MemoryLedger) completeStrictAdj(snapAdj *strictAdjustment, curVal int64, updateMirror bool) bool {
@@ -2165,16 +2398,14 @@ func (m *MemoryLedger) pruneQuiescentKeysLocked(now time.Time, curHourBucket, cu
 				}
 				continue
 			}
-			if !lastActive.IsZero() && lastActive.Before(memIdleCutoff) {
+			if !hasSE || se.micros <= 0 || (!lastActive.IsZero() && lastActive.Before(memIdleCutoff)) {
 				m.deleteQuiescentKeyLocked(pk)
 				continue
 			}
 			if capped {
-				// Never count-evict nonexpired in-memory capped sessions: unlike DynamoDB, pure memory
-				// has no external store from which to reload a still-active 24h session's settled spend.
-				if hasSE {
-					recordNonExpiredMemCapped(lastActive)
-				}
+				// Never count-evict nonexpired in-memory capped sessions with positive spend: unlike DynamoDB,
+				// pure memory has no external store from which to reload a still-active 24h session's settled spend.
+				recordNonExpiredMemCapped(lastActive)
 			} else {
 				memUncapped = append(memUncapped, keyActivityEntry{pk: pk, lastActive: lastActive})
 			}
@@ -2227,7 +2458,15 @@ func (m *MemoryLedger) backgroundFlushLoop(interval time.Duration) {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			done := make(chan struct{})
+			go func() {
+				select {
+				case <-m.stopCh:
+					cancel()
+				case <-done:
+				}
+			}()
 			m.syncQuarantineFromDisk()
 			if m.ddbStrict {
 				m.mu.Lock()
@@ -2239,15 +2478,18 @@ func (m *MemoryLedger) backgroundFlushLoop(interval time.Duration) {
 			} else {
 				_ = m.flushPendingToDynamo(ctx)
 			}
+			close(done)
 			cancel()
 		}
 	}
 }
 
+const maxAsyncDynamoFlushConcurrency = 16
+
 // flushPendingToDynamo seals new non-zero pendingDelta entries into immutable asyncBatches, persists all
 // unpersisted sealed batches to the WAL journal BEFORE attempting per-key FIFO delivery, and executes each
-// batch via TransactWriteItems (Put op#async|<id> + Update bucket) so both AWS SDK HTTP retries and later
-// application flushes are idempotent.
+// batch via TransactWriteItems (Put op#async|<id> + Update bucket) across a bounded concurrent per-PK worker
+// pool so independent partition keys flush in parallel while preserving strict per-key FIFO ordering.
 func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
@@ -2365,52 +2607,124 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 
 	bucketTTL := now.Add(7 * 24 * time.Hour).Unix()
 	opTTL := now.Add(StrictOpRetention).Unix()
-	failedPKs := make(map[string]bool)
-	var removedIDs []string
 
-	// 2. Attempt per-key FIFO delivery to DynamoDB.
+	type asyncPKGroup struct {
+		pk    string
+		items []*strictAdjustment
+	}
+	type asyncGroupResult struct {
+		errs       []error
+		removedIDs []string
+	}
+
+	var pkGroups []*asyncPKGroup
+	groupIdxByPK := make(map[string]int, len(touchedPKs))
 	for _, b := range batches {
-		if failedPKs[b.PK] {
-			// Preserve per-key FIFO ordering while an earlier immutable batch on b.PK remains unresolved.
-			continue
+		gIdx, exists := groupIdxByPK[b.PK]
+		if !exists {
+			gIdx = len(pkGroups)
+			groupIdxByPK[b.PK] = gIdx
+			pkGroups = append(pkGroups, &asyncPKGroup{pk: b.PK})
 		}
-		if wasPersisted, already := m.evictAlreadyQuarantinedAsyncBatch(b); already {
-			if wasPersisted {
-				removedIDs = append(removedIDs, b.ID)
-			}
-			continue
-		}
-		if b.isExpired(now) {
-			wasPersisted, expErr, qErr := m.quarantineExpiredAsyncBatch(b, now)
-			if qErr != nil {
-				failedPKs[b.PK] = true
-				errs = append(errs, qErr)
+		pkGroups[gIdx].items = append(pkGroups[gIdx].items, b)
+	}
+
+	// 2. Attempt per-key FIFO delivery to DynamoDB across up to 16 concurrent distinct-PK workers.
+	groupResults := make([]asyncGroupResult, len(pkGroups))
+	processPKGroup := func(gIdx int) {
+		grp := pkGroups[gIdx]
+		var res asyncGroupResult
+		for _, b := range grp.items {
+			if wasPersisted, already := m.evictAlreadyQuarantinedAsyncBatch(b); already {
+				if wasPersisted {
+					res.removedIDs = append(res.removedIDs, b.ID)
+				}
 				continue
 			}
-			if wasPersisted {
-				removedIDs = append(removedIDs, b.ID)
+			if b.isExpired(now) {
+				wasPersisted, expErr, qErr := m.quarantineExpiredAsyncBatch(b, now)
+				if qErr != nil {
+					res.errs = append(res.errs, qErr)
+					break
+				}
+				if wasPersisted {
+					res.removedIDs = append(res.removedIDs, b.ID)
+				}
+				res.errs = append(res.errs, expErr)
+				continue
 			}
-			errs = append(errs, expErr)
-			continue
-		}
+			if cErr := ctx.Err(); cErr != nil {
+				m.mu.Lock()
+				m.keySyncErrs[b.PK] = cErr
+				m.lastSyncErr = cErr
+				m.mu.Unlock()
+				res.errs = append(res.errs, fmt.Errorf("%s: %w", m.redactKeyLabel(b.PK), cErr))
+				break
+			}
 
-		m.beginAsyncBatchAttempt(b.ID, b.PK)
-		confirmedNotApplied, err := m.transactStrictAdjustmentStatus(ctx, b, bucketTTL, opTTL)
-		if err != nil {
-			failedPKs[b.PK] = true
-			m.finishFailedAsyncBatchAttempt(b.ID, b.PK, confirmedNotApplied, err)
-			errs = append(errs, fmt.Errorf("%s: %w", m.redactKeyLabel(b.PK), err))
-			continue
-		}
+			m.beginAsyncBatchAttempt(b.ID, b.PK)
+			confirmedNotApplied, err := m.transactStrictAdjustmentStatus(ctx, b, bucketTTL, opTTL)
+			if err != nil {
+				m.finishFailedAsyncBatchAttempt(b.ID, b.PK, confirmedNotApplied, err)
+				res.errs = append(res.errs, fmt.Errorf("%s: %w", m.redactKeyLabel(b.PK), err))
+				break
+			}
 
-		meta, gErr := m.getDynamoItemMeta(ctx, b.PK)
-		wasPersisted := m.completeAsyncBatch(b.ID, b.PK, b.Delta, meta, gErr)
-		if wasPersisted {
-			removedIDs = append(removedIDs, b.ID)
+			if m.isUntrackedUncappedSessionKey(b.PK) {
+				if m.completeUntrackedAsyncBatch(b.ID, b.PK) {
+					res.removedIDs = append(res.removedIDs, b.ID)
+				}
+				continue
+			}
+
+			meta, gErr := m.getDynamoItemMeta(ctx, b.PK)
+			wasPersisted := m.completeAsyncBatch(b.ID, b.PK, b.Delta, meta, gErr)
+			if wasPersisted {
+				res.removedIDs = append(res.removedIDs, b.ID)
+			}
+			if gErr != nil {
+				res.errs = append(res.errs, fmt.Errorf("%s balance read: %w", m.redactKeyLabel(b.PK), gErr))
+			}
 		}
-		if gErr != nil {
-			errs = append(errs, fmt.Errorf("%s balance read: %w", m.redactKeyLabel(b.PK), gErr))
+		groupResults[gIdx] = res
+	}
+
+	if len(pkGroups) == 1 {
+		processPKGroup(0)
+	} else if len(pkGroups) > 1 {
+		workers := len(pkGroups)
+		if workers > maxAsyncDynamoFlushConcurrency {
+			workers = maxAsyncDynamoFlushConcurrency
 		}
+		var nextGroup atomic.Int64
+		var wg sync.WaitGroup
+		for w := 1; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					gIdx := int(nextGroup.Add(1) - 1)
+					if gIdx >= len(pkGroups) {
+						return
+					}
+					processPKGroup(gIdx)
+				}
+			}()
+		}
+		for {
+			gIdx := int(nextGroup.Add(1) - 1)
+			if gIdx >= len(pkGroups) {
+				break
+			}
+			processPKGroup(gIdx)
+		}
+		wg.Wait()
+	}
+
+	var removedIDs []string
+	for _, r := range groupResults {
+		errs = append(errs, r.errs...)
+		removedIDs = append(removedIDs, r.removedIDs...)
 	}
 
 	if len(removedIDs) > 0 {
@@ -2422,7 +2736,7 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 			errs = append(errs, rWrap)
 		}
 	}
-	if len(pollKeys) > 0 {
+	if len(pollKeys) > 0 && ctx.Err() == nil {
 		if staleErr, _ := m.refreshRemoteKeys(ctx, pollKeys); staleErr != nil {
 			errs = append(errs, staleErr)
 		}
@@ -2434,6 +2748,69 @@ func (m *MemoryLedger) flushPendingToDynamo(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 	return errors.Join(errs...)
+}
+
+func (m *MemoryLedger) isUntrackedUncappedSessionKey(pk string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.trackedKeys[pk] || m.staleReadKeys[pk] || m.asyncConflictKeys[pk] {
+		return false
+	}
+	wm, ok := m.lookupKeyWindowLocked(pk)
+	if !ok || wm.kind != 's' {
+		return false
+	}
+	if m.scopeLimits[wm.scope].SessionMicros > 0 {
+		return false
+	}
+	if se := m.sessions[pk]; se != nil && se.capped {
+		return false
+	}
+	return true
+}
+
+func (m *MemoryLedger) removeAsyncBatchByIDLocked(id string) (removed bool, wasPersisted bool) {
+	old := m.asyncBatches
+	next := old[:0]
+	for _, live := range old {
+		if live.ID == id {
+			removed = true
+			wasPersisted = live.Persisted
+			continue
+		}
+		next = append(next, live)
+	}
+	for i := len(next); i < len(old); i++ {
+		old[i] = nil
+	}
+	if cap(next) > 256 && len(next) <= cap(next)/4 {
+		shrunk := make([]*strictAdjustment, len(next))
+		copy(shrunk, next)
+		m.asyncBatches = shrunk
+	} else {
+		m.asyncBatches = next
+	}
+	return removed, wasPersisted
+}
+
+func (m *MemoryLedger) completeUntrackedAsyncBatch(id, pk string) bool {
+	m.mu.Lock()
+	if m.asyncWriteInFlight[pk] > 0 {
+		m.asyncWriteInFlight[pk]--
+	}
+	m.asyncKeyGen[pk]++
+	_, wasPersisted := m.removeAsyncBatchByIDLocked(id)
+	if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
+		delete(m.unpersistedKeys, pk)
+	}
+	if !m.hasAsyncBatchForKeyLocked(pk) && !m.unpersistedKeys[pk] && !m.staleReadKeys[pk] {
+		delete(m.keySyncErrs, pk)
+	}
+	if len(m.asyncBatches) == 0 && len(m.keySyncErrs) == 0 && len(m.staleReadKeys) == 0 && len(m.unpersistedKeys) == 0 {
+		m.lastSyncErr = nil
+	}
+	m.mu.Unlock()
+	return wasPersisted
 }
 
 func (m *MemoryLedger) beginAsyncBatchAttempt(id, pk string) {
@@ -2476,17 +2853,7 @@ func (m *MemoryLedger) evictAlreadyQuarantinedAsyncBatch(b *strictAdjustment) (w
 	if _, ok := m.quarantined[b.ID]; !ok {
 		return false, false
 	}
-	next := m.asyncBatches[:0]
-	for _, live := range m.asyncBatches {
-		if live.ID == b.ID {
-			if live.Persisted {
-				wasPersisted = true
-			}
-			continue
-		}
-		next = append(next, live)
-	}
-	m.asyncBatches = next
+	_, wasPersisted = m.removeAsyncBatchByIDLocked(b.ID)
 	m.asyncKeyGen[b.PK]++
 	if !m.hasUnpersistedPositiveAsyncBatchLocked(b.PK) {
 		delete(m.unpersistedKeys, b.PK)
@@ -2513,17 +2880,8 @@ func (m *MemoryLedger) quarantineExpiredAsyncBatch(b *strictAdjustment, now time
 		return false, expErr, joined
 	}
 
-	wasPersisted := false
 	m.mu.Lock()
-	next := m.asyncBatches[:0]
-	for _, live := range m.asyncBatches {
-		if live.ID == b.ID {
-			wasPersisted = live.Persisted
-			continue
-		}
-		next = append(next, live)
-	}
-	m.asyncBatches = next
+	_, wasPersisted := m.removeAsyncBatchByIDLocked(b.ID)
 	m.asyncKeyGen[b.PK]++
 	if !m.hasUnpersistedPositiveAsyncBatchLocked(b.PK) {
 		delete(m.unpersistedKeys, b.PK)
@@ -2754,7 +3112,6 @@ func (m *MemoryLedger) tryPublishAsyncMetaLocked(pk string, meta dynamoItemMeta,
 // generation and published read sequence so any older in-flight GetItem is discarded, and either updates
 // remoteSynced (and epoch-scoped rev) from a confirmed GetItem or preserves a conservative local floor.
 func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta int64, meta dynamoItemMeta, readErr error) bool {
-	wasPersisted := false
 	var conflictAlert *mixedVersionConflictAlert
 	m.mu.Lock()
 	if m.asyncWriteInFlight[pk] > 0 {
@@ -2763,15 +3120,7 @@ func (m *MemoryLedger) completeAsyncBatch(id, pk string, committedDelta int64, m
 	m.asyncKeyGen[pk]++
 	m.asyncReadSeqNext[pk]++
 	postWriteSeq := m.asyncReadSeqNext[pk]
-	next := m.asyncBatches[:0]
-	for _, live := range m.asyncBatches {
-		if live.ID == id {
-			wasPersisted = live.Persisted
-			continue
-		}
-		next = append(next, live)
-	}
-	m.asyncBatches = next
+	_, wasPersisted := m.removeAsyncBatchByIDLocked(id)
 	if !m.hasUnpersistedPositiveAsyncBatchLocked(pk) {
 		delete(m.unpersistedKeys, pk)
 	}
@@ -2887,18 +3236,7 @@ func (m *MemoryLedger) refreshRemoteKeys(ctx context.Context, keys []string) (st
 				var conflictAlert *mixedVersionConflictAlert
 				m.mu.Lock()
 				if m.asyncWriteInFlight[pk] == 0 && m.asyncKeyGen[pk] == startGen {
-					removed := false
-					wasPersisted := false
-					next := m.asyncBatches[:0]
-					for _, live := range m.asyncBatches {
-						if live.ID == b.ID {
-							removed = true
-							wasPersisted = live.Persisted
-							continue
-						}
-						next = append(next, live)
-					}
-					m.asyncBatches = next
+					removed, wasPersisted := m.removeAsyncBatchByIDLocked(b.ID)
 					if removed {
 						if wasPersisted {
 							removedJournalIDs = append(removedJournalIDs, b.ID)

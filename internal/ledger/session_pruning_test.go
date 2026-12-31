@@ -250,3 +250,95 @@ func TestAsyncDynamoCappedSessionLRUBoundsCacheAndReSeedsOnDemand(t *testing.T) 
 		t.Fatalf("expected evicted capped-0000 to re-seed 40 micros from DynamoDB and reject +70, got %v", rej)
 	}
 }
+
+type delayedDynamoTable struct {
+	*mockDynamoTable
+	delay time.Duration
+}
+
+func (d *delayedDynamoTable) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	select {
+	case <-time.After(d.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return d.mockDynamoTable.TransactWriteItems(ctx, in, opts...)
+}
+
+func (d *delayedDynamoTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	select {
+	case <-time.After(d.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return d.mockDynamoTable.GetItem(ctx, in, opts...)
+}
+
+func TestHighConcurrencyDynamoSoakNoBacklog(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		flushIntervalMS int
+		delay           time.Duration
+		sessions        int
+		turnsPerSession int
+	}{
+		{name: "async_32_sessions_35ms_rtt", flushIntervalMS: 250, delay: 35 * time.Millisecond, sessions: 32, turnsPerSession: 4},
+		{name: "strict_16_sessions_10ms_rtt", flushIntervalMS: 0, delay: 10 * time.Millisecond, sessions: 16, turnsPerSession: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &delayedDynamoTable{mockDynamoTable: newMockDynamoTable(), delay: tc.delay}
+			cfg := config.DefaultConfig()
+			cfg.State.Backend = "dynamodb"
+			cfg.State.Table = "soak-no-backlog-" + tc.name
+			cfg.State.JournalPath = t.TempDir() + "/wal.json"
+			cfg.State.FlushIntervalMS = tc.flushIntervalMS
+
+			m := ledger.NewWithDynamo(cfg, db, nil)
+			defer func() { _ = m.Close() }()
+			ctx := context.Background()
+
+			var wg sync.WaitGroup
+			for s := 0; s < tc.sessions; s++ {
+				wg.Add(1)
+				go func(sessIdx int) {
+					defer wg.Done()
+					sid := fmt.Sprintf("soak-session-%02d", sessIdx)
+					for turn := 0; turn < tc.turnsPerSession; turn++ {
+						tk, rej := m.Reserve(ctx, ledger.ReserveRequest{
+							Scope:          "default",
+							SessionID:      sid,
+							ReservedMicros: 10,
+							Limits: ledger.Limits{
+								HourlyMicros:  10_000_000,
+								DailyMicros:   50_000_000,
+								SessionMicros: 0,
+							},
+						})
+						if rej != nil || tk == nil {
+							t.Errorf("Reserve(%s, %d) failed: %v", sid, turn, rej)
+							return
+						}
+						if err := tk.Commit(4, 0); err != nil {
+							t.Errorf("Commit(%s, %d) failed: %v", sid, turn, err)
+							return
+						}
+					}
+				}(s)
+			}
+			wg.Wait()
+
+			flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := m.FlushNow(flushCtx); err != nil {
+				t.Fatalf("FlushNow failed: %v", err)
+			}
+			if err := m.Err(); err != nil {
+				t.Fatalf("expected nil ledger sync error after high-concurrency RTT burst, got %v", err)
+			}
+			snap := m.Snapshot()
+			if len(snap) != 1 || snap[0].PendingAdjustmentUSD != 0 || snap[0].SyncError != "" {
+				t.Fatalf("expected 0 pending adjustments and empty syncError, got %+v", snap)
+			}
+		})
+	}
+}

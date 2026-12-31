@@ -276,6 +276,16 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("BG_DYNAMODB_TABLE"); v != "" {
 		cfg.State.Table = v
 	}
+	if v := os.Getenv("BG_DYNAMODB_REGION"); v != "" {
+		cfg.State.Region = v
+	}
+	if v := os.Getenv("BG_FLUSH_INTERVAL_MS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid BG_FLUSH_INTERVAL_MS %q", v)
+		}
+		cfg.State.FlushIntervalMS = n
+	}
 	if v := os.Getenv("BG_LEDGER_JOURNAL_PATH"); v != "" {
 		cfg.State.JournalPath = v
 	}

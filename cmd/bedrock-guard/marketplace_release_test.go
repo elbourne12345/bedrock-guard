@@ -508,7 +508,7 @@ func TestMarketplaceManifestAgreementAndReadmePrerequisites(t *testing.T) {
 		"does not confer buyer entitlement",
 		"`linux/amd64` (`X86_64`) only",
 		"--parameter-overrides CpuArchitecture=X86_64 ContainerImageUri=" + publicV100URI,
-		"--set image.repository=" + publicV100Repo + " --set image.tag=1.0.0",
+		`--set image.repository=` + publicV100Repo + ` --set image.tag=1.0.0 --set nodeSelector."kubernetes\.io/arch"=amd64`,
 		"env.BG_STATE_BACKEND=dynamodb",
 		"env.BG_DYNAMODB_TABLE",
 		`-var="marketplace_ecr_image_uri=` + publicV100URI + `"`,
@@ -538,19 +538,34 @@ func TestMarketplaceManifestAgreementAndReadmePrerequisites(t *testing.T) {
 		}
 	}
 
-	// 2) Helm: render chart with the exact documented :1.0.0 override flags and assert Deployment container image == publicV100URI.
+	// 2) Helm: verify default chart omits nodeSelector (multi-arch), and documented :1.0.0 mixed-arch override renders
+	//    both image == publicV100URI and nodeSelector kubernetes.io/arch: amd64.
 	if helmPath, hErr := exec.LookPath("helm"); hErr == nil {
+		chartDir := filepath.Join(root, "deploy", "helm", "bedrock-guard")
+		defOut, err := exec.Command(helmPath, "template", "bedrock-guard", chartDir).CombinedOutput()
+		if err != nil {
+			t.Fatalf("default helm template failed: %v\n%s", err, string(defOut))
+		}
+		if strings.Contains(string(defOut), "nodeSelector:") {
+			t.Fatalf("default multi-arch helm template should omit nodeSelector when empty:\n%s", string(defOut))
+		}
+
 		hCmd := exec.Command(
-			helmPath, "template", "bedrock-guard", filepath.Join(root, "deploy", "helm", "bedrock-guard"),
+			helmPath, "template", "bedrock-guard", chartDir,
 			"--set", "image.repository="+publicV100Repo,
 			"--set", "image.tag=1.0.0",
+			"--set", `nodeSelector.kubernetes\.io/arch=amd64`,
 		)
 		hOut, err := hCmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("helm template with documented :1.0.0 override failed: %v\n%s", err, string(hOut))
+			t.Fatalf("helm template with documented :1.0.0 mixed-arch override failed: %v\n%s", err, string(hOut))
 		}
-		if !strings.Contains(string(hOut), `image: "`+publicV100URI+`"`) && !strings.Contains(string(hOut), "image: "+publicV100URI) {
-			t.Fatalf("helm template with documented :1.0.0 override did not render %q:\n%s", publicV100URI, string(hOut))
+		rendered100 := string(hOut)
+		if !strings.Contains(rendered100, `image: "`+publicV100URI+`"`) && !strings.Contains(rendered100, "image: "+publicV100URI) {
+			t.Fatalf("helm template with documented :1.0.0 override did not render %q:\n%s", publicV100URI, rendered100)
+		}
+		if !strings.Contains(rendered100, "nodeSelector:\n        kubernetes.io/arch: amd64") {
+			t.Fatalf("helm template with documented :1.0.0 override did not render amd64 nodeSelector:\n%s", rendered100)
 		}
 	}
 

@@ -43,3 +43,11 @@ resources:
   limits:
     cpu: 500m
     memory: 256Mi
+
+# Optional pod scheduling constraints (e.g. --set nodeSelector."kubernetes\.io/arch"=amd64 when pinning X86_64-only :1.0.0 on mixed amd64/Graviton EKS clusters).
+nodeSelector: {}
+
+tolerations: []
+
+affinity: {}
+
