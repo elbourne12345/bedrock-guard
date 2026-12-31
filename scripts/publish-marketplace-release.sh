@@ -201,6 +201,6 @@ helm push "${CANDIDATE_DIR}/bedrock-guard-${VERSION}.tgz" \
   --chart-oci-uri "${CHART_OCI_PREFIX}/bedrock-guard" \
   --out-dir "${CANDIDATE_DIR}/verified"
 
-# 5. Verify exact staged snapshot against recorded pre-test hashes, commit ONLY the 6 release paths on main, push, and verify remote tip
+# 5. Verify exact staged snapshot against recorded pre-test hashes, commit ONLY the 7 release paths on main, push, and verify remote tip
 python3 ./scripts/release-state-guard.py commit-and-push \
   --snapshot-file "${RELEASE_SNAPSHOT_FILE}"

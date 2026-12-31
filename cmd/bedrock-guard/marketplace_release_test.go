@@ -495,18 +495,73 @@ func TestMarketplaceManifestAgreementAndReadmePrerequisites(t *testing.T) {
 		t.Fatalf("read README.md: %v", err)
 	}
 	readme := string(readmeBytes)
+	reReadmeDefault := regexp.MustCompile("default to the pinned AWS Marketplace ECR image `([^`]+)` \\(matching \\[`VERSION`\\]\\(VERSION\\)\\)")
+	rmMatch := reReadmeDefault.FindStringSubmatch(readme)
+	if len(rmMatch) != 2 || rmMatch[1] != wantURI {
+		t.Fatalf("README.md documented repository default image = %v, want %q (matching VERSION %q)", rmMatch, wantURI, wantVer)
+	}
+
+	const publicV100URI = "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0"
+	const publicV100Repo = "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard"
 	for _, snippet := range []string{
 		"AWS Marketplace subscription",
-		"ContainerImageUri",
-		"image.repository",
-		"image.tag",
+		"does not confer buyer entitlement",
+		"`linux/amd64` (`X86_64`) only",
+		"--parameter-overrides CpuArchitecture=X86_64 ContainerImageUri=" + publicV100URI,
+		"--set image.repository=" + publicV100Repo + " --set image.tag=1.0.0",
 		"env.BG_STATE_BACKEND=dynamodb",
 		"env.BG_DYNAMODB_TABLE",
-		"use_aws_marketplace_ecr=false",
+		`-var="marketplace_ecr_image_uri=` + publicV100URI + `"`,
+		"`oss_image_uri` has no effect while `use_aws_marketplace_ecr=true`",
+		`-var="use_aws_marketplace_ecr=false"`,
+		`-var="oss_image_uri=<your-image-uri>"`,
 	} {
 		if !strings.Contains(readme, snippet) {
 			t.Fatalf("README.md deployment section missing expected guidance %q", snippet)
 		}
+	}
+
+	// Programmatically test each documented :1.0.0 explicit override against the real templates:
+	// 1) CloudFormation: verify CpuArchitecture (allowing X86_64) and ContainerImageUri parameters wire into TaskDefinition.
+	cfnText, err := os.ReadFile(filepath.Join(root, "deploy", "cloudformation", "fargate.yaml"))
+	if err != nil {
+		t.Fatalf("read fargate.yaml: %v", err)
+	}
+	for _, cfnReq := range []string{
+		"CpuArchitecture:",
+		`- "X86_64"`,
+		"CpuArchitecture: !Ref CpuArchitecture",
+		"Image: !Ref ContainerImageUri",
+	} {
+		if !strings.Contains(string(cfnText), cfnReq) {
+			t.Fatalf("deploy/cloudformation/fargate.yaml missing %q required for documented :1.0.0 X86_64 override", cfnReq)
+		}
+	}
+
+	// 2) Helm: render chart with the exact documented :1.0.0 override flags and assert Deployment container image == publicV100URI.
+	if helmPath, hErr := exec.LookPath("helm"); hErr == nil {
+		hCmd := exec.Command(
+			helmPath, "template", "bedrock-guard", filepath.Join(root, "deploy", "helm", "bedrock-guard"),
+			"--set", "image.repository="+publicV100Repo,
+			"--set", "image.tag=1.0.0",
+		)
+		hOut, err := hCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template with documented :1.0.0 override failed: %v\n%s", err, string(hOut))
+		}
+		if !strings.Contains(string(hOut), `image: "`+publicV100URI+`"`) && !strings.Contains(string(hOut), "image: "+publicV100URI) {
+			t.Fatalf("helm template with documented :1.0.0 override did not render %q:\n%s", publicV100URI, string(hOut))
+		}
+	}
+
+	// 3) Terraform: verify resolved_image selects marketplace_ecr_image_uri while use_aws_marketplace_ecr=true (ignoring oss_image_uri)
+	//    and selects oss_image_uri only when use_aws_marketplace_ecr=false.
+	tfText, err := os.ReadFile(filepath.Join(root, "deploy", "terraform", "main.tf"))
+	if err != nil {
+		t.Fatalf("read main.tf: %v", err)
+	}
+	if !strings.Contains(string(tfText), "resolved_image = var.use_aws_marketplace_ecr ? var.marketplace_ecr_image_uri : var.oss_image_uri") {
+		t.Fatalf("deploy/terraform/main.tf missing expected resolved_image conditional matching README Terraform override guidance")
 	}
 
 	valsBytes, err := os.ReadFile(filepath.Join(root, "deploy", "helm", "bedrock-guard", "values.yaml"))
@@ -556,6 +611,7 @@ func readManifestCoordinates(t *testing.T, root string) (cfnURI, chartVer, chart
 }
 
 var releaseManagedFiles = []string{
+	"README.md",
 	"VERSION",
 	"cmd/bedrock-guard/main.go",
 	"scripts/prepare-marketplace-release.sh",

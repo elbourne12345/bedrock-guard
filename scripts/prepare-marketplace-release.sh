@@ -114,6 +114,7 @@ image_uri = sys.argv[3]
 version = sys.argv[4]
 dry_run = sys.argv[5] == "true"
 
+readme_path = root / "README.md"
 ver_path = root / "VERSION"
 main_go_path = root / "cmd/bedrock-guard/main.go"
 cfn_path = root / "deploy/cloudformation/fargate.yaml"
@@ -121,7 +122,7 @@ chart_path = root / "deploy/helm/bedrock-guard/Chart.yaml"
 vals_path = root / "deploy/helm/bedrock-guard/values.yaml"
 tf_path = root / "deploy/terraform/main.tf"
 
-targets = [ver_path, main_go_path, cfn_path, chart_path, vals_path, tf_path]
+targets = [readme_path, ver_path, main_go_path, cfn_path, chart_path, vals_path, tf_path]
 for p in targets:
     if not p.is_file() or p.is_symlink():
         raise SystemExit(f"ERROR: required release file missing or not a regular file: {p}")
@@ -443,7 +444,16 @@ main_go_new, n_gb = re.subn(ban_go_pat, rf'\1"bedrock-guard v{version}"', main_g
 if n_gv != 1 or n_gb != 1:
     raise SystemExit("ERROR: failed to update version/releaseBanner in cmd/bedrock-guard/main.go")
 
-# Cross-verify rendered coordinates agree across all six release files before committing writes.
+# 7. README.md (documented repository default Marketplace image URI matching VERSION; preserves explicit :1.0.0 fallback overrides)
+readme_raw = readme_path.read_text(encoding="utf-8")
+readme_pat = r'(default to the pinned AWS Marketplace ECR image `)([^`]+)(` \(matching \[`VERSION`\]\(VERSION\)\))'
+if len(re.findall(readme_pat, readme_raw)) != 1:
+    raise SystemExit("ERROR: failed to match unique documented repository default Marketplace image URI in README.md")
+readme_new, n_rm = re.subn(readme_pat, rf"\g<1>{image_uri}\g<3>", readme_raw, count=1)
+if n_rm != 1:
+    raise SystemExit("ERROR: failed to update documented repository default Marketplace image URI in README.md")
+
+# Cross-verify rendered coordinates agree across all seven release files before committing writes.
 m_cfn = re.findall(cfn_pat, cfn_new)
 m_cver = re.findall(cver_pat, chart_new)
 m_capp = re.findall(capp_pat, chart_new)
@@ -451,6 +461,7 @@ v_repo, v_tag, _ = extract_or_rewrite_top_level_image(vals_new)
 m_tf = re.findall(tf_pat, tf_new)
 m_gv = re.findall(ver_go_pat, main_go_new)
 m_gb = re.findall(ban_go_pat, main_go_new)
+m_rm = re.findall(readme_pat, readme_new)
 
 if not (
     len(m_cfn) == 1
@@ -459,13 +470,14 @@ if not (
     and len(m_tf) == 1
     and len(m_gv) == 1
     and len(m_gb) == 1
+    and len(m_rm) == 1
 ):
     raise SystemExit("ERROR: post-transform coordinate verification failed to parse unique rendered release files")
 
 helm_uri = f"{v_repo}:{v_tag}"
-if not (m_cfn[0][1] == image_uri and m_tf[0][1] == image_uri and helm_uri == image_uri):
+if not (m_cfn[0][1] == image_uri and m_tf[0][1] == image_uri and helm_uri == image_uri and m_rm[0][1] == image_uri):
     raise SystemExit(
-        f"ERROR: rendered image URI mismatch across manifests: cfn={m_cfn[0][1]} helm={helm_uri} tf={m_tf[0][1]}"
+        f"ERROR: rendered image URI mismatch across manifests/README: cfn={m_cfn[0][1]} helm={helm_uri} tf={m_tf[0][1]} readme={m_rm[0][1]}"
     )
 if not (m_cver[0][0] == version and m_capp[0][0] == version):
     raise SystemExit("ERROR: rendered Chart.yaml version/appVersion mismatch")
@@ -474,6 +486,7 @@ if not (ver_new.strip() == version and m_gv[0][1] == version and m_gb[0][1] == v
 
 if not dry_run:
     updates = [
+        (readme_path, readme_raw, readme_new),
         (ver_path, ver_raw, ver_new),
         (main_go_path, main_go, main_go_new),
         (cfn_path, cfn, cfn_new),
@@ -516,6 +529,7 @@ echo ""
 
 if [[ "$DRY_RUN" == "false" ]]; then
   echo "Verified & synchronized release files:"
+  echo "  - README.md"
   echo "  - VERSION"
   echo "  - cmd/bedrock-guard/main.go"
   echo "  - deploy/cloudformation/fargate.yaml"
@@ -616,7 +630,7 @@ Next fail-fast release publication (run ./scripts/publish-marketplace-release.sh
     --chart-oci-uri "${CHART_OCI_PREFIX}/bedrock-guard" \\
     --out-dir "\${CANDIDATE_DIR}/verified"
 
-  # 5. Verify exact staged snapshot against recorded pre-test hashes, commit ONLY the 6 release paths on main, push, and verify remote tip
+  # 5. Verify exact staged snapshot against recorded pre-test hashes, commit ONLY the 7 release paths on main, push, and verify remote tip
   python3 ./scripts/release-state-guard.py commit-and-push \\
     --snapshot-file "\${RELEASE_SNAPSHOT_FILE}"
 )

@@ -73,6 +73,7 @@ jobs:
             bash scripts/prepare-marketplace-release.sh beaconmind 1.0.1
             test "$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v1.0.1"
             go test -race -count=1 -run 'TestHelmRendered|TestMarketplaceManifest|TestPrepareMarketplace|TestLiveE2ERunbook' ./cmd/bedrock-guard
+            go test -race -count=1 -run 'TestMemoryCappedSessionAuthoritativeBalanceAtCapacityAndAmortizedPruning|TestAsyncDynamo' ./internal/ledger
           )
           rm -rf "$TMP_REL"
 

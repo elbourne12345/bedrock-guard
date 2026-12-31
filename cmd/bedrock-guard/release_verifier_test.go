@@ -464,6 +464,13 @@ func TestVerifyReleaseArtifactsScriptFalsePositiveAndNegativeGuards(t *testing.T
 				newStr: `version       = "1.0.0"`,
 				want:   "cmd/bedrock-guard/main.go version/releaseBanner",
 			},
+			{
+				name:   "readme_default_image_tag_drift",
+				rel:    "README.md",
+				oldStr: ":1.0.1` (matching [`VERSION`](VERSION))",
+				newStr: ":1.0.0` (matching [`VERSION`](VERSION))",
+				want:   "README.md documented repository default image",
+			},
 		}
 		for _, tc := range drifts {
 			ws := copyTreeForPreparedSuiteCheck(t, prepared101)
@@ -1827,18 +1834,18 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			unstagedOtherRes := runEntrypointUnderPlainBash(
 				t, ep, nil, nil,
 				func(ws, _ string) {
-					readmePath := filepath.Join(ws, "README.md")
-					orig, err := os.ReadFile(readmePath)
+					testingDocPath := filepath.Join(ws, "TESTING.md")
+					orig, err := os.ReadFile(testingDocPath)
 					if err != nil {
-						t.Fatalf("read README.md: %v", err)
+						t.Fatalf("read TESTING.md: %v", err)
 					}
-					if err := os.WriteFile(readmePath, append(orig, []byte("\nlocal edit\n")...), 0o644); err != nil {
-						t.Fatalf("write README.md: %v", err)
+					if err := os.WriteFile(testingDocPath, append(orig, []byte("\nlocal edit\n")...), 0o644); err != nil {
+						t.Fatalf("write TESTING.md: %v", err)
 					}
 				},
 			)
 			if unstagedOtherRes.runErr == nil || !strings.Contains(unstagedOtherRes.out, "unrelated working tree change") || len(unstagedOtherRes.actions) != 0 {
-				t.Fatalf("[%s] expected unstaged README.md preflight abort with 0 actions, got err=%v actions=%v:\n%s", ep, unstagedOtherRes.runErr, unstagedOtherRes.actions, unstagedOtherRes.out)
+				t.Fatalf("[%s] expected unstaged TESTING.md preflight abort with 0 actions, got err=%v actions=%v:\n%s", ep, unstagedOtherRes.runErr, unstagedOtherRes.actions, unstagedOtherRes.out)
 			}
 
 			// Remote origin/main moved ahead of local HEAD (stale local base).
@@ -2249,6 +2256,7 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			}
 			committedFiles := strings.Split(strings.TrimSpace(runGit(okRes.bareOrigin, "diff-tree", "--no-commit-id", "--name-only", "-r", "refs/heads/main")), "\n")
 			wantFiles := []string{
+				"README.md",
 				"VERSION",
 				"cmd/bedrock-guard/main.go",
 				"deploy/cloudformation/fargate.yaml",

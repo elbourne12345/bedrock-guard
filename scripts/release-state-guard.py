@@ -42,6 +42,7 @@ import sys
 
 
 RELEASE_PATHS = (
+    "README.md",
     "VERSION",
     "cmd/bedrock-guard/main.go",
     "deploy/cloudformation/fargate.yaml",
@@ -170,6 +171,16 @@ def verify_deployment_files_match_destination(
     if v_repo != want_repo or v_tag != want_ver:
         fatal(
             f"deploy/helm/bedrock-guard/values.yaml image '{v_repo}:{v_tag}' does not match destination image URI '{want_image_uri}'"
+        )
+
+    readme = raw_by_path["README.md"].decode("utf-8")
+    m_rm = re.findall(
+        r'default to the pinned AWS Marketplace ECR image `([^`]+)` \(matching \[`VERSION`\]\(VERSION\)\)',
+        readme,
+    )
+    if m_rm != [want_image_uri]:
+        fatal(
+            f"README.md documented repository default image ({m_rm}) does not match destination image URI '{want_image_uri}'"
         )
 
     chart_dir = str(repo_root / "deploy/helm/bedrock-guard")

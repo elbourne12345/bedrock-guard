@@ -459,9 +459,19 @@ if len(m_tf) != 1 or not m_tf[0].endswith(f":{want}"):
         f"FATAL: deploy/terraform/main.tf marketplace_ecr_image_uri default ({m_tf}) does not end with ':{want}'"
     )
 
-if m_cfn[0] != helm_uri or m_tf[0] != helm_uri:
+readme = (root / "README.md").read_text(encoding="utf-8")
+m_readme = re.findall(
+    r'default to the pinned AWS Marketplace ECR image `([^`]+)` \(matching \[`VERSION`\]\(VERSION\)\)',
+    readme,
+)
+if len(m_readme) != 1 or not m_readme[0].endswith(f":{want}"):
     raise SystemExit(
-        f"FATAL: deployment manifest image URIs disagree across templates (cfn='{m_cfn[0]}', tf='{m_tf[0]}', helm='{helm_uri}')"
+        f"FATAL: README.md documented repository default image ({m_readme}) does not end with ':{want}'"
+    )
+
+if m_cfn[0] != helm_uri or m_tf[0] != helm_uri or m_readme[0] != helm_uri:
+    raise SystemExit(
+        f"FATAL: deployment manifest image URIs disagree across templates/README (cfn='{m_cfn[0]}', tf='{m_tf[0]}', helm='{helm_uri}', readme='{m_readme[0]}')"
     )
 
 if want_uri:
@@ -477,8 +487,12 @@ if want_uri:
         raise SystemExit(
             f"FATAL: deploy/helm/bedrock-guard/values.yaml image '{helm_uri}' disagrees with destination image URI '{want_uri}'"
         )
+    if m_readme[0] != want_uri:
+        raise SystemExit(
+            f"FATAL: README.md documented repository default image '{m_readme[0]}' disagrees with destination image URI '{want_uri}'"
+        )
 PY
-echo "    OK: VERSION, main.go, Chart.yaml, values.yaml, fargate.yaml, and main.tf all match ${EXPECTED_VERSION}."
+echo "    OK: README.md, VERSION, main.go, Chart.yaml, values.yaml, fargate.yaml, and main.tf all match ${EXPECTED_VERSION}."
 
 mkdir -p "$OUT_DIR"
 PLATFORMS_NDJSON="${OUT_DIR}/verified-platforms.ndjson"

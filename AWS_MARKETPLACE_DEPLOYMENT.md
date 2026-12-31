@@ -69,7 +69,7 @@ chmod +x ./scripts/prepare-marketplace-release.sh ./scripts/publish-marketplace-
 ./scripts/prepare-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"
 ```
 
-This atomically updates `VERSION`, `cmd/bedrock-guard/main.go`, `deploy/cloudformation/fargate.yaml`, `deploy/helm/bedrock-guard/Chart.yaml`, `deploy/helm/bedrock-guard/values.yaml`, and `deploy/terraform/main.tf` so the compiled binary (`bedrock-guard v<VERSION>`) and all four deployment templates reference `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>`.
+This atomically updates `README.md`, `VERSION`, `cmd/bedrock-guard/main.go`, `deploy/cloudformation/fargate.yaml`, `deploy/helm/bedrock-guard/Chart.yaml`, `deploy/helm/bedrock-guard/values.yaml`, and `deploy/terraform/main.tf` so `README.md`'s documented repository default, the compiled binary (`bedrock-guard v<VERSION>`), and all four deployment templates reference `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>`.
 
 Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` (or execute the identical single fail-fast `set -euo pipefail` subshell printed by `prepare-marketplace-release.sh`; pass `--no-git-push` to `publish-marketplace-release.sh` only when intentionally skipping the `main` branch Git commit/push) so any Git branch/index mismatch, missing `crane` binary, test failure, staging qualification error, unused-tag precheck error, or delivered-tag mismatch immediately aborts without altering your work or running downstream steps:
 
@@ -162,7 +162,7 @@ Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` 
     --chart-oci-uri "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts/bedrock-guard" \
     --out-dir "${CANDIDATE_DIR}/verified"
 
-  # 5. Verify exact staged snapshot against recorded pre-test hashes, commit ONLY the 6 release paths on main, push, and verify remote tip
+  # 5. Verify exact staged snapshot against recorded pre-test hashes, commit ONLY the 7 release paths on main, push, and verify remote tip
   python3 ./scripts/release-state-guard.py commit-and-push \
     --snapshot-file "${RELEASE_SNAPSHOT_FILE}"
 )
