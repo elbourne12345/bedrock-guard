@@ -541,7 +541,8 @@ Next fail-fast release publication (run ./scripts/publish-marketplace-release.sh
     --expected-image-uri "${IMAGE_URI}" \\
     --expected-chart-oci-prefix "${CHART_OCI_PREFIX}"
 
-  # 0b. Pin GOTOOLCHAIN to go.mod toolchain and verify binary version + full race-detector test suite
+  # 0b. Preflight crane CLI before staging, pin GOTOOLCHAIN to go.mod toolchain, and verify binary version + full race-detector test suite
+  command -v crane >/dev/null 2>&1 || { echo "ERROR: crane is required on PATH before staging (go install github.com/google/go-containerregistry/cmd/crane@v0.22.1)" >&2; exit 1; }
   GO_MOD_VER="\$(awk '\$1=="go"{print \$2; exit}' go.mod)"
   export GOTOOLCHAIN="go\${GO_MOD_VER}"
   test "\$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v${VERSION}"

@@ -140,9 +140,15 @@ func (t *Ticket) Rollback() error {
 	return t.Commit(0, 0)
 }
 
+// ErrSessionTableAtCapacity is returned inside an Uncertain Rejection when the pure in-memory
+// ledger already holds maxMemoryCappedSessions nonexpired (<= 24h) capped session balances and
+// cannot admit a brand-new capped SessionID without forgetting an active capped session's spend.
+var ErrSessionTableAtCapacity = errors.New("in-memory capped session table at capacity; configure DynamoDB backend or wait for active 24h session windows to expire")
+
 type sessionEntry struct {
 	micros    int64
 	updatedAt time.Time
+	capped    bool
 }
 
 type bucketKeyMeta struct {
@@ -157,25 +163,30 @@ type keyLockEntry struct {
 }
 
 type MemoryLedger struct {
-	mu                     sync.Mutex
-	flushMu                sync.Mutex // Serializes full-batch flush passes
-	keyLocksMu             sync.Mutex
-	keyLocks               map[string]*keyLockEntry // Refcounted per-key mutexes coordinating strict admissions and in-flight settlement writes
-	closeOnce              sync.Once
-	nowFn                  func() time.Time
-	limitsEpoch            uint64
-	scopeLimits            map[string]Limits
-	knownScopes            map[string]Limits          // Append-only historical scope registry for structural WAL/quarantine key parsing
-	keyWindows             map[string]bucketKeyMeta   // Explicit per-key window classification so opaque session IDs with '|' are never misparsed
-	activeTickets          map[string]int             // In-flight unsettled Ticket refcount per bucket key
-	keyLastActive          map[string]time.Time       // Last Reserve/settle timestamp per bucket key for bounded idle session eviction
-	hourly                 map[string]int64           // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
-	daily                  map[string]int64           // Pure-memory or strict-mode mirror: key = scope + "|d|" + YYYY-MM-DD
-	sessions               map[string]*sessionEntry
-	inFlight               map[string]int64
-	totalSpent             map[string]int64
-	cacheSaved             map[string]int64
-	rejected               map[string]int64
+	mu                      sync.Mutex
+	flushMu                 sync.Mutex // Serializes full-batch flush passes
+	keyLocksMu              sync.Mutex
+	keyLocks                map[string]*keyLockEntry // Refcounted per-key mutexes coordinating strict admissions and in-flight settlement writes
+	closeOnce               sync.Once
+	nowFn                   func() time.Time
+	limitsEpoch             uint64
+	scopeLimits             map[string]Limits
+	knownScopes             map[string]Limits        // Append-only historical scope registry for structural WAL/quarantine key parsing
+	keyWindows              map[string]bucketKeyMeta // Explicit per-key window classification so opaque session IDs with '|' are never misparsed
+	activeTickets           map[string]int           // In-flight unsettled Ticket refcount per bucket key
+	keyLastActive           map[string]time.Time     // Last Reserve/settle timestamp per bucket key for bounded idle session eviction
+	pruneNextKeyCount       int                      // High-water mark amortizing reservation-path pruning to O(1)
+	lastPruneAt             time.Time                // Timestamp of last opportunistic prune pass
+	pruneSweepCount         uint64                   // Total pruneQuiescentKeysLocked sweeps executed (for O(1) amortization verification)
+	cappedCapacityFullUntil time.Time                // Earliest 24h expiry horizon when in-memory capped session table is at capacity
+	cappedCapacityCheckedAt time.Time                // Clock timestamp at which cappedCapacityFullUntil was computed
+	hourly                  map[string]int64         // Pure-memory or strict-mode mirror: key = scope + "|h|" + YYYY-MM-DDTHH
+	daily                   map[string]int64         // Pure-memory or strict-mode mirror: key = scope + "|d|" + YYYY-MM-DD
+	sessions                map[string]*sessionEntry
+	inFlight                map[string]int64
+	totalSpent              map[string]int64
+	cacheSaved              map[string]int64
+	rejected                map[string]int64
 	pendingDelta           map[string]int64           // Unsealed new local delta in async DynamoDB mode
 	asyncBatches           []*strictAdjustment        // Sealed immutable async batches with stable op#<id> across SDK and app retries
 	remoteSynced           map[string]int64           // Latest authoritative (or conservatively advanced) DynamoDB balance in async mode
@@ -238,6 +249,7 @@ func NewMemory(cfg config.Config, nowFn func() time.Time) *MemoryLedger {
 		keyWindows:             make(map[string]bucketKeyMeta),
 		activeTickets:          make(map[string]int),
 		keyLastActive:          make(map[string]time.Time),
+		pruneNextKeyCount:      2048,
 		hourly:                 make(map[string]int64),
 		daily:                  make(map[string]int64),
 		sessions:               make(map[string]*sessionEntry),
@@ -335,17 +347,28 @@ func (m *MemoryLedger) ReloadScopesWithEpoch(epoch uint64, scopes map[string]con
 		}
 	}
 	m.scopeLimits = next
+	m.cappedCapacityFullUntil = time.Time{}
+	m.cappedCapacityCheckedAt = time.Time{}
 }
 
 func (m *MemoryLedger) syncReserveLimitsLocked(req ReserveRequest) {
 	m.knownScopes[req.Scope] = req.Limits
+	prev := m.scopeLimits[req.Scope]
 	if m.limitsEpoch > 0 {
 		if req.ConfigEpoch > m.limitsEpoch {
 			m.scopeLimits[req.Scope] = req.Limits
+			if (prev.SessionMicros > 0) != (req.Limits.SessionMicros > 0) {
+				m.cappedCapacityFullUntil = time.Time{}
+				m.cappedCapacityCheckedAt = time.Time{}
+			}
 		}
 		return
 	}
 	m.scopeLimits[req.Scope] = req.Limits
+	if (prev.SessionMicros > 0) != (req.Limits.SessionMicros > 0) {
+		m.cappedCapacityFullUntil = time.Time{}
+		m.cappedCapacityCheckedAt = time.Time{}
+	}
 }
 
 // MixedVersionConflicts returns the cumulative number of distinct observed DynamoDB bucket spend changes
@@ -993,7 +1016,7 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	if m.ddbClient != nil && m.ddbStrict {
 		m.mu.Lock()
 		m.syncReserveLimitsLocked(req)
-		if len(m.keyWindows) > 2048 {
+		if m.shouldOpportunisticPruneLocked(now) {
 			m.pruneQuiescentKeysLocked(now, hourBucket, dayBucket)
 		}
 		m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
@@ -1041,10 +1064,9 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 	// 3. Pure In-Memory mode (checked against signed int64 overflow).
 	m.mu.Lock()
 	m.syncReserveLimitsLocked(req)
-	if len(m.keyWindows) > 2048 {
+	if m.shouldOpportunisticPruneLocked(now) {
 		m.pruneQuiescentKeysLocked(now, hourBucket, dayBucket)
 	}
-	m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 
 	if req.Limits.HourlyMicros > 0 {
 		cur := m.hourly[hKey]
@@ -1077,8 +1099,38 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 		}
 	}
 	if sKey != "" && req.Limits.SessionMicros > 0 {
+		se, exists := m.sessions[sKey]
+		if exists {
+			lastActive := m.sessionLastActiveLocked(sKey, se)
+			if !lastActive.IsZero() && lastActive.Before(now.Add(-24*time.Hour)) && m.activeTickets[sKey] == 0 {
+				m.deleteQuiescentKeyLocked(sKey)
+				m.cappedCapacityFullUntil = time.Time{}
+				se = nil
+				exists = false
+			}
+		}
+		if !exists && len(m.sessions) >= maxMemoryCappedSessions {
+			if m.isCappedMemorySessionTableAtCapacityLocked(now, hourBucket, dayBucket) {
+				retrySec := 60
+				if rem := int(m.cappedCapacityFullUntil.Sub(now).Seconds()); rem > 0 && rem < 3600 {
+					retrySec = rem
+				}
+				m.rejected[req.Scope]++
+				m.mu.Unlock()
+				return nil, &Rejection{
+					Scope:          req.Scope,
+					Window:         "session",
+					LimitMicros:    req.Limits.SessionMicros,
+					CurrentMicros:  0,
+					ReservedMicros: reserve,
+					RetryAfterSec:  retrySec,
+					Uncertain:      true,
+					Cause:          ErrSessionTableAtCapacity,
+				}
+			}
+		}
 		var cur int64
-		if se, ok := m.sessions[sKey]; ok {
+		if exists {
 			cur = se.micros
 		}
 		if exceedsLimit(cur, reserve, req.Limits.SessionMicros) {
@@ -1095,11 +1147,12 @@ func (m *MemoryLedger) Reserve(ctx context.Context, req ReserveRequest) (*Ticket
 		}
 	}
 
+	m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
 	m.hourly[hKey] = satAdd(m.hourly[hKey], reserve)
 	m.daily[dKey] = satAdd(m.daily[dKey], reserve)
 	m.inFlight[req.Scope] = satAdd(m.inFlight[req.Scope], reserve)
 	if sKey != "" {
-		m.addLocalSessionLocked(sKey, reserve, now)
+		m.addLocalSessionLocked(sKey, reserve, req.Limits.SessionMicros > 0, now)
 	}
 	m.markTicketIssuedLocked(hKey, dKey, sKey, now)
 	m.mu.Unlock()
@@ -1122,7 +1175,7 @@ func (m *MemoryLedger) reserveAsyncDynamo(ctx context.Context, req ReserveReques
 	for {
 		m.mu.Lock()
 		m.syncReserveLimitsLocked(req)
-		if len(m.keyWindows) > 2048 {
+		if m.shouldOpportunisticPruneLocked(now) {
 			m.pruneQuiescentKeysLocked(now, hourBucket, dayBucket)
 		}
 		m.recordTicketWindowsLocked(req.Scope, hKey, hourBucket, dKey, dayBucket, sKey, req.SessionID)
@@ -1351,14 +1404,14 @@ func (m *MemoryLedger) effectiveAsyncAdmissionLocked(pk string) int64 {
 	return maxZero(satAdd(satAdd(base, m.sumAsyncBatchesLocked(pk)), m.pendingDelta[pk]))
 }
 
-func (m *MemoryLedger) addLocalSessionLocked(sKey string, reserve int64, now time.Time) {
+func (m *MemoryLedger) addLocalSessionLocked(sKey string, reserve int64, capped bool, now time.Time) {
 	se, ok := m.sessions[sKey]
 	if !ok {
-		if len(m.sessions) > 10000 {
-			m.evictOldSessionsLocked(now)
-		}
 		se = &sessionEntry{}
 		m.sessions[sKey] = se
+	}
+	if capped {
+		se.capped = true
 	}
 	se.micros = satAdd(se.micros, reserve)
 	se.updatedAt = now
@@ -1990,7 +2043,45 @@ func (m *MemoryLedger) evictOldestKeyEntriesLocked(entries []keyActivityEntry, c
 	}
 }
 
+func (m *MemoryLedger) sessionLastActiveLocked(pk string, se *sessionEntry) time.Time {
+	lastActive := m.keyLastActive[pk]
+	if lastActive.IsZero() && se != nil {
+		lastActive = se.updatedAt
+	}
+	return lastActive
+}
+
+func (m *MemoryLedger) shouldOpportunisticPruneLocked(now time.Time) bool {
+	cur := len(m.keyWindows)
+	if len(m.sessions) > cur {
+		cur = len(m.sessions)
+	}
+	threshold := m.pruneNextKeyCount
+	if threshold < 2048 {
+		threshold = 2048
+	}
+	if cur >= threshold {
+		return true
+	}
+	if cur > 2048 && (m.lastPruneAt.IsZero() || now.Before(m.lastPruneAt) || now.Sub(m.lastPruneAt) >= 30*time.Second) {
+		return true
+	}
+	return false
+}
+
+func (m *MemoryLedger) isCappedMemorySessionTableAtCapacityLocked(now time.Time, curHourBucket, curDayBucket string) bool {
+	if len(m.sessions) < maxMemoryCappedSessions {
+		return false
+	}
+	if !m.cappedCapacityFullUntil.IsZero() && !now.Before(m.cappedCapacityCheckedAt) && !now.After(m.cappedCapacityFullUntil) {
+		return true
+	}
+	m.pruneQuiescentKeysLocked(now, curHourBucket, curDayBucket)
+	return !m.cappedCapacityFullUntil.IsZero() && !now.After(m.cappedCapacityFullUntil)
+}
+
 func (m *MemoryLedger) pruneQuiescentKeysLocked(now time.Time, curHourBucket, curDayBucket string) {
+	m.pruneSweepCount++
 	m.retireExpiredWindowConflictsLocked(now)
 
 	busyPKs := make(map[string]bool, len(m.asyncBatches)+len(m.strictPending)+len(m.quarantined))
@@ -2020,12 +2111,33 @@ func (m *MemoryLedger) pruneQuiescentKeysLocked(now time.Time, curHourBucket, cu
 	var ddbCappedEvictable []keyActivityEntry
 	ddbCappedTotal := 0
 	var memUncapped []keyActivityEntry
-	var memCapped []keyActivityEntry
+	memCappedNonExpiredCount := 0
+	var earliestCappedActive time.Time
+
+	recordNonExpiredMemCapped := func(lastActive time.Time) {
+		memCappedNonExpiredCount++
+		eff := lastActive
+		if eff.IsZero() {
+			eff = now
+		}
+		if earliestCappedActive.IsZero() || eff.Before(earliestCappedActive) {
+			earliestCappedActive = eff
+		}
+	}
 
 	for pk := range candidateSet {
 		if !m.isQuiescentPrunableKeyLocked(pk, busyPKs) {
-			if wm, ok := m.lookupKeyWindowLocked(pk); ok && wm.kind == 's' && m.ddbClient != nil && (m.scopeLimits[wm.scope].SessionMicros > 0 || m.trackedKeys[pk]) {
-				ddbCappedTotal++
+			if wm, ok := m.lookupKeyWindowLocked(pk); ok && wm.kind == 's' {
+				if m.ddbClient != nil {
+					if m.scopeLimits[wm.scope].SessionMicros > 0 || m.trackedKeys[pk] {
+						ddbCappedTotal++
+					}
+				} else {
+					se := m.sessions[pk]
+					if se != nil && (m.scopeLimits[wm.scope].SessionMicros > 0 || se.capped) {
+						recordNonExpiredMemCapped(m.sessionLastActiveLocked(pk, se))
+					}
+				}
 			}
 			continue
 		}
@@ -2039,13 +2151,9 @@ func (m *MemoryLedger) pruneQuiescentKeysLocked(now time.Time, curHourBucket, cu
 				m.deleteQuiescentKeyLocked(pk)
 			}
 		case 's':
-			capped := m.scopeLimits[wm.scope].SessionMicros > 0
-			lastActive := m.keyLastActive[pk]
-			if lastActive.IsZero() {
-				if se, hasSE := m.sessions[pk]; hasSE {
-					lastActive = se.updatedAt
-				}
-			}
+			se, hasSE := m.sessions[pk]
+			capped := m.scopeLimits[wm.scope].SessionMicros > 0 || (hasSE && se.capped)
+			lastActive := m.sessionLastActiveLocked(pk, se)
 			if m.ddbClient != nil {
 				if !capped && !m.trackedKeys[pk] {
 					m.deleteQuiescentKeyLocked(pk)
@@ -2062,7 +2170,11 @@ func (m *MemoryLedger) pruneQuiescentKeysLocked(now time.Time, curHourBucket, cu
 				continue
 			}
 			if capped {
-				memCapped = append(memCapped, keyActivityEntry{pk: pk, lastActive: lastActive})
+				// Never count-evict nonexpired in-memory capped sessions: unlike DynamoDB, pure memory
+				// has no external store from which to reload a still-active 24h session's settled spend.
+				if hasSE {
+					recordNonExpiredMemCapped(lastActive)
+				}
 			} else {
 				memUncapped = append(memUncapped, keyActivityEntry{pk: pk, lastActive: lastActive})
 			}
@@ -2078,8 +2190,29 @@ func (m *MemoryLedger) pruneQuiescentKeysLocked(now time.Time, curHourBucket, cu
 	}
 	if m.ddbClient == nil {
 		m.evictOldestKeyEntriesLocked(memUncapped, maxMemoryUncappedSessions)
-		m.evictOldestKeyEntriesLocked(memCapped, maxMemoryCappedSessions)
+		if memCappedNonExpiredCount >= maxMemoryCappedSessions && !earliestCappedActive.IsZero() {
+			m.cappedCapacityFullUntil = earliestCappedActive.Add(24 * time.Hour)
+			m.cappedCapacityCheckedAt = now
+		} else {
+			m.cappedCapacityFullUntil = time.Time{}
+			m.cappedCapacityCheckedAt = time.Time{}
+		}
 	}
+
+	afterCur := len(m.keyWindows)
+	if len(m.sessions) > afterCur {
+		afterCur = len(m.sessions)
+	}
+	step := afterCur / 4
+	if step < 512 {
+		step = 512
+	}
+	nextThreshold := afterCur + step
+	if nextThreshold < 2048 {
+		nextThreshold = 2048
+	}
+	m.pruneNextKeyCount = nextThreshold
+	m.lastPruneAt = now
 }
 
 func (m *MemoryLedger) evictOldSessionsLocked(now time.Time) {

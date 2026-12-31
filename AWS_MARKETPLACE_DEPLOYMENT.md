@@ -27,7 +27,7 @@ This runbook contains the complete, deterministic procedure and pre-validated fo
 
 Before opening AWS Partner Central, verify on the build machine:
 - `aws sts get-caller-identity` succeeds against the **Seller AWS Account** (with IAM permissions for AWS Marketplace Management Portal / `aws-marketplace` and `ecr:GetAuthorizationToken`).
-- `docker buildx version` and `helm version` (Helm v3.8+) are installed.
+- `docker buildx version`, `helm version` (Helm v3.8+), and `crane version` (`go install github.com/google/go-containerregistry/cmd/crane@v0.22.1`) are installed.
 - Local verification passes:
   ```bash
   go vet ./...
@@ -62,7 +62,7 @@ Under **Step 2: Delivery configuration**, click **Start** on **Add repositories*
    ```
 
 ### Step 4 — Update Repo Templates, Verify Prepared Tree, Build Multi-Arch Image, & Push to Marketplace ECR
-Run the repository's automated release-prep script using `<SELLER_ALIAS>` (or the full ECR URI) from Step 3 and your target SemVer `<VERSION>` (for example `1.0.1`):
+Run the repository's automated release-prep script using `<SELLER_ALIAS>` (or the full ECR URI) from Step 3 and your target SemVer `<VERSION>` (for example `1.0.3`):
 
 ```bash
 chmod +x ./scripts/prepare-marketplace-release.sh ./scripts/publish-marketplace-release.sh
@@ -71,7 +71,7 @@ chmod +x ./scripts/prepare-marketplace-release.sh ./scripts/publish-marketplace-
 
 This atomically updates `VERSION`, `cmd/bedrock-guard/main.go`, `deploy/cloudformation/fargate.yaml`, `deploy/helm/bedrock-guard/Chart.yaml`, `deploy/helm/bedrock-guard/values.yaml`, and `deploy/terraform/main.tf` so the compiled binary (`bedrock-guard v<VERSION>`) and all four deployment templates reference `709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>`.
 
-Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` (or execute the identical single fail-fast `set -euo pipefail` subshell printed by `prepare-marketplace-release.sh`; pass `--no-git-push` to `publish-marketplace-release.sh` only when intentionally skipping the `main` branch Git commit/push) so any Git branch/index mismatch, test failure, staging qualification error, unused-tag precheck error, or delivered-tag mismatch immediately aborts without altering your work or running downstream steps:
+Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` (or execute the identical single fail-fast `set -euo pipefail` subshell printed by `prepare-marketplace-release.sh`; pass `--no-git-push` to `publish-marketplace-release.sh` only when intentionally skipping the `main` branch Git commit/push) so any Git branch/index mismatch, missing `crane` binary, test failure, staging qualification error, unused-tag precheck error, or delivered-tag mismatch immediately aborts without altering your work or running downstream steps:
 
 ```bash
 (
@@ -87,7 +87,8 @@ Now run `./scripts/publish-marketplace-release.sh "<SELLER_ALIAS>" "<VERSION>"` 
     --expected-image-uri "709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:<VERSION>" \
     --expected-chart-oci-prefix "oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/charts"
 
-  # 0b. Pin GOTOOLCHAIN to go.mod toolchain and verify binary version + full race-detector test suite
+  # 0b. Preflight crane CLI before staging, pin GOTOOLCHAIN to go.mod toolchain, and verify binary version + full race-detector test suite
+  command -v crane >/dev/null 2>&1 || { echo "ERROR: crane is required on PATH before staging (go install github.com/google/go-containerregistry/cmd/crane@v0.22.1)" >&2; exit 1; }
   GO_MOD_VER="$(awk '$1=="go"{print $2; exit}' go.mod)"
   export GOTOOLCHAIN="go${GO_MOD_VER}"
   test "$(go run ./cmd/bedrock-guard -version)" = "bedrock-guard v<VERSION>"
@@ -171,10 +172,10 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 
 ### Step 5 — Configure Version & Delivery Options, Then Transition to `Limited`
 1. Under **Step 2: Delivery configuration**, click **Start** on **Configure version and delivery options**.
-2. Fill in **Version information** from [Section 3.2](#32-version-information-v101) (`Version title: 1.0.1`) and click **Next**.
+2. Fill in **Version information** from [Section 3.2](#32-version-information-v103) (`Version title: 1.0.3`) and click **Next**.
 3. Configure **Delivery option 1 (`Container image`)** using [Section 3.3](#33-delivery-option-1--container-image-ecs--eks--docker).
 4. Click **Add delivery option** and configure **Delivery option 2 (`Helm chart`)** using [Section 3.4](#34-delivery-option-2--helm-chart-amazon-eks).
-5. Click **Next** → **Submit**. *(Note: When publishing `1.0.1` via Seller Portal or `scripts/verify-marketplace-listing.py --audit-live --emit-changeset-json`, restrict any draft placeholder delivery option in the same pre-publication ChangeSet, and defer `RestrictDeliveryOptions` on `1.0.0` until `1.0.1` is `Public` and verified via post-publication buyer check.)*
+5. Click **Next** → **Submit**. *(Note: When publishing `1.0.3` via Seller Portal or `scripts/verify-marketplace-listing.py --audit-live --emit-changeset-json`, restrict any draft placeholder delivery option in the same pre-publication ChangeSet, and defer `RestrictDeliveryOptions` on `1.0.0` until `1.0.3` is `Public` and verified via post-publication buyer check.)*
 6. Wait on the **Delivery** tab (**Versions** table) until:
    - Change request status is **`Succeeded`**
    - **Scan result** shows **`Passed`** (automated AWS Marketplace CVE & container policy scan)

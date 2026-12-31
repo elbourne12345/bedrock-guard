@@ -1641,8 +1641,39 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			}
 			env = append(env, kv)
 		}
+		pathVal := shimDir + string(os.PathListSeparator) + os.Getenv("PATH")
+		if faultEnv["INJECT_MISSING_CRANE"] == "1" {
+			noCraneShim := filepath.Join(stateDir, "no-crane-shims")
+			if err := os.MkdirAll(noCraneShim, 0o755); err != nil {
+				t.Fatalf("mkdir no-crane-shims: %v", err)
+			}
+			ents, err := os.ReadDir(shimDir)
+			if err != nil {
+				t.Fatalf("readdir shimDir: %v", err)
+			}
+			for _, ent := range ents {
+				if ent.Name() == "crane" {
+					continue
+				}
+				if err := os.Symlink(filepath.Join(shimDir, ent.Name()), filepath.Join(noCraneShim, ent.Name())); err != nil {
+					t.Fatalf("symlink shim %s: %v", ent.Name(), err)
+				}
+			}
+			var cleanDirs []string
+			cleanDirs = append(cleanDirs, noCraneShim)
+			for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+				if dir == "" {
+					continue
+				}
+				if _, stErr := os.Stat(filepath.Join(dir, "crane")); stErr == nil {
+					continue
+				}
+				cleanDirs = append(cleanDirs, dir)
+			}
+			pathVal = strings.Join(cleanDirs, string(os.PathListSeparator))
+		}
 		env = append(env,
-			"PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"PATH="+pathVal,
 			"MOCK_ACTION_LOG="+actionLog,
 			"MOCK_STATE_DIR="+stateDir,
 			"BG_CANDIDATE_DIR="+candDir,
@@ -1846,6 +1877,19 @@ func TestVerifyReleaseProcedureFailFastUnderPlainBashAndDocAlignment(t *testing.
 			}
 			if localAheadRes.remoteChanged {
 				t.Fatalf("[%s] unpushed local commit leaked to origin/main", ep)
+			}
+
+			// Missing crane binary on PATH -> must abort preflight BEFORE tests, staging build, promotion, or Git actions!
+			noCraneRes := runEntrypointUnderPlainBash(
+				t, ep, nil,
+				map[string]string{"INJECT_MISSING_CRANE": "1"},
+				nil,
+			)
+			if noCraneRes.runErr == nil || !strings.Contains(noCraneRes.out, "crane is required on PATH before staging") || len(noCraneRes.actions) != 0 {
+				t.Fatalf("[%s] expected missing crane preflight abort with 0 actions, got err=%v actions=%v:\n%s", ep, noCraneRes.runErr, noCraneRes.actions, noCraneRes.out)
+			}
+			if noCraneRes.headChanged || noCraneRes.remoteChanged {
+				t.Fatalf("[%s] git mutated repo when crane was missing", ep)
 			}
 
 			// A. Injected failed qualification (Stage 2) -> must exit non-zero under plain bash; ZERO promotion or Git actions!

@@ -125,7 +125,8 @@ if [[ "$NO_GIT_PUSH" == "true" ]]; then
 fi
 python3 ./scripts/release-state-guard.py "${RECORD_ARGS[@]}"
 
-# 0b. Pin GOTOOLCHAIN to go.mod toolchain and verify binary version + full race-detector test suite
+# 0b. Preflight crane CLI before staging, pin GOTOOLCHAIN to go.mod toolchain, and verify binary version + full race-detector test suite
+command -v crane >/dev/null 2>&1 || { echo "ERROR: crane is required on PATH before staging (go install github.com/google/go-containerregistry/cmd/crane@v0.22.1)" >&2; exit 1; }
 GO_MOD_VER="$(awk '$1=="go"{print $2; exit}' go.mod)"
 test -n "${GO_MOD_VER}"
 export GOTOOLCHAIN="go${GO_MOD_VER}"
