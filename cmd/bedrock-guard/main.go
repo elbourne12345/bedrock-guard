@@ -26,8 +26,8 @@ import (
 )
 
 var (
-	version       = "1.0.0"
-	releaseBanner = "bedrock-guard v1.0.0"
+	version       = "1.0.3"
+	releaseBanner = "bedrock-guard v1.0.3"
 )
 
 func versionString() string {

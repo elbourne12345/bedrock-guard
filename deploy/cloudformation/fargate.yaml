@@ -22,7 +22,7 @@ Parameters:
     Description: Internal ALB connection idle timeout in seconds (default 300s prevents silent 60s cut-offs on long Bedrock streams).
   ContainerImageUri:
     Type: String
-    Default: "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.0"
+    Default: "709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.3"
     Description: AWS Marketplace ECR image URI (or GHCR mirror).
   PrimaryRegion:
     Type: String
