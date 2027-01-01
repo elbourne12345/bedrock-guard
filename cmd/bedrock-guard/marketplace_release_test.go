@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1064,4 +1065,207 @@ func TestDockerfileMultiArchTargetArchGuard(t *testing.T) {
 		t.Fatalf("Dockerfile must declare bare ARG TARGETOS and ARG TARGETARCH for BuildKit multi-platform builds")
 	}
 }
+
+func TestVerifyMarketplaceListingGeneratedPayloadAndDraftCleanup(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	root := repoRootDir(t)
+	scriptPath := filepath.Join(root, "scripts", "verify-marketplace-listing.py")
+
+	t.Run("default_payload_targets_1_0_4_and_separates_docker_from_in_vpc_fargate", func(t *testing.T) {
+		outJSON := filepath.Join(t.TempDir(), "changeset-1.0.4.json")
+		cmd := exec.Command(
+			"python3",
+			"-B",
+			scriptPath,
+			"--skip-url-check",
+			"--placeholder-delivery-option-id", "42f302ad-bc88-475e-b497-2688fce9eeba",
+			"--emit-changeset-json", outJSON,
+		)
+		cmd.Dir = root
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("verify-marketplace-listing.py failed: %v\n%s", err, string(outBytes))
+		}
+
+		var report struct {
+			RunbookPass                   bool     `json:"runbookPass"`
+			RunbookErrors                 []string `json:"runbookErrors"`
+			GeneratedPayloadPass          bool     `json:"generatedPayloadPass"`
+			GeneratedPayloadErrors        []string `json:"generatedPayloadErrors"`
+			GeneratedPayloadTargetVersion string   `json:"generatedPayloadTargetVersion"`
+		}
+		if err := json.Unmarshal(outBytes, &report); err != nil {
+			t.Fatalf("unmarshal verifier report: %v\n%s", err, string(outBytes))
+		}
+		if !report.RunbookPass || !report.GeneratedPayloadPass {
+			t.Fatalf("verifier reported failure: runbookErrors=%v payloadErrors=%v", report.RunbookErrors, report.GeneratedPayloadErrors)
+		}
+		if report.GeneratedPayloadTargetVersion != "1.0.4" {
+			t.Fatalf("default generatedPayloadTargetVersion = %q, want 1.0.4 (must not re-add public 1.0.3)", report.GeneratedPayloadTargetVersion)
+		}
+
+		csBytes, err := os.ReadFile(outJSON)
+		if err != nil {
+			t.Fatalf("read emitted changeset json: %v", err)
+		}
+		var cs struct {
+			Mode                                   string           `json:"mode"`
+			TargetVersion                          string           `json:"targetVersion"`
+			RestrictDraftPlaceholderOnlyChangeSet  []map[string]any `json:"restrictDraftPlaceholderOnlyChangeSet"`
+			PublishVersionAndRestrictDraft         []map[string]any `json:"publishVersionAndRestrictDraftChangeSet"`
+			PostPublishRetirePriorVersionChangeSet []map[string]any `json:"postPublishRetirePriorVersionChangeSet"`
+		}
+		if err := json.Unmarshal(csBytes, &cs); err != nil {
+			t.Fatalf("unmarshal emitted changeset: %v", err)
+		}
+		if len(cs.RestrictDraftPlaceholderOnlyChangeSet) != 1 || cs.RestrictDraftPlaceholderOnlyChangeSet[0]["ChangeType"] != "RestrictDeliveryOptions" {
+			t.Fatalf("unexpected restrictDraftPlaceholderOnlyChangeSet: %+v", cs.RestrictDraftPlaceholderOnlyChangeSet)
+		}
+
+		var addChange map[string]any
+		for _, ch := range cs.PublishVersionAndRestrictDraft {
+			if ch["ChangeType"] == "AddDeliveryOptions" {
+				addChange = ch
+			}
+		}
+		if addChange == nil {
+			t.Fatalf("missing AddDeliveryOptions in publishVersionAndRestrictDraftChangeSet")
+		}
+		detailsDoc := addChange["DetailsDocument"].(map[string]any)
+		verMap := detailsDoc["Version"].(map[string]any)
+		if verMap["VersionTitle"] != "1.0.4" {
+			t.Fatalf("VersionTitle = %v, want 1.0.4", verMap["VersionTitle"])
+		}
+
+		dos := detailsDoc["DeliveryOptions"].([]any)
+		if len(dos) != 2 {
+			t.Fatalf("DeliveryOptions len = %d, want 2", len(dos))
+		}
+		containerUsage := dos[0].(map[string]any)["Details"].(map[string]any)["ContainerImageDeliveryOptionDetails"].(map[string]any)["UsageInstructions"].(string)
+		helmUsage := dos[1].(map[string]any)["Details"].(map[string]any)["HelmDeliveryOptionDetails"].(map[string]any)["UsageInstructions"].(string)
+
+		if len(containerUsage) > 4000 {
+			t.Fatalf("Container UsageInstructions length %d exceeds 4000-char AWS Marketplace limit", len(containerUsage))
+		}
+		if len(helmUsage) > 4000 {
+			t.Fatalf("Helm UsageInstructions length %d exceeds 4000-char AWS Marketplace limit", len(helmUsage))
+		}
+
+		idx2A := strings.Index(containerUsage, "2A.")
+		idx2B := strings.Index(containerUsage, "2B.")
+		idx3 := strings.Index(containerUsage, "\n3.")
+		if idx2A < 0 || idx2B <= idx2A || idx3 <= idx2B {
+			t.Fatalf("Container UsageInstructions missing ordered 2A / 2B / 3 sections:\n%s", containerUsage)
+		}
+		dockerSec := containerUsage[idx2A:idx2B]
+		fargateSec := containerUsage[idx2B:idx3]
+
+		if !strings.Contains(dockerSec, "http://127.0.0.1:8080/healthz") ||
+			!strings.Contains(dockerSec, "AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://127.0.0.1:8080") {
+			t.Fatalf("Docker section (2A) missing explicit localhost verification:\n%s", dockerSec)
+		}
+		for _, want := range []string{
+			"aws cloudformation deploy",
+			"aws cloudformation describe-stacks",
+			"cloudformation:DescribeStacks",
+			"BedrockRuntimeEndpointUrl",
+			"internal ALB",
+			"VPC",
+			`test -n "${FARGATE_ENDPOINT}"`,
+			`: "${FARGATE_ENDPOINT:?`,
+			`"${FARGATE_ENDPOINT}/healthz"`,
+			`AWS_ENDPOINT_URL_BEDROCK_RUNTIME="${FARGATE_ENDPOINT}"`,
+		} {
+			if !strings.Contains(fargateSec, want) {
+				t.Fatalf("Fargate section (2B) missing %q:\n%s", want, fargateSec)
+			}
+		}
+		for _, forbidden := range []string{"http://127.0.0.1", "http://localhost", ":-http://"} {
+			if strings.Contains(fargateSec, forbidden) {
+				t.Fatalf("Fargate section (2B) must not reference or fall back to localhost (%q):\n%s", forbidden, fargateSec)
+			}
+		}
+		if !strings.Contains(helmUsage, "http://bedrock-guard-bedrock-guard.bedrock-guard.svc.cluster.local:8080") ||
+			!strings.Contains(helmUsage, "--version 1.0.4") {
+			t.Fatalf("Helm UsageInstructions missing expected Service DNS or version 1.0.4:\n%s", helmUsage)
+		}
+	})
+
+	t.Run("draft_cleanup_only_emits_zero_add_delivery_options", func(t *testing.T) {
+		outJSON := filepath.Join(t.TempDir(), "draft-cleanup.json")
+		cmd := exec.Command(
+			"python3",
+			"-B",
+			scriptPath,
+			"--skip-url-check",
+			"--draft-cleanup-only",
+			"--emit-changeset-json", outJSON,
+		)
+		cmd.Dir = root
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("--draft-cleanup-only failed: %v\n%s", err, string(outBytes))
+		}
+		rawBytes, err := os.ReadFile(outJSON)
+		if err != nil {
+			t.Fatalf("read draft cleanup json: %v", err)
+		}
+		if strings.Contains(string(rawBytes), "AddDeliveryOptions") {
+			t.Fatalf("--draft-cleanup-only must not emit AddDeliveryOptions:\n%s", string(rawBytes))
+		}
+		if !strings.Contains(string(rawBytes), "42f302ad-bc88-475e-b497-2688fce9eeba") {
+			t.Fatalf("--draft-cleanup-only missing draft placeholder DeliveryOptionId:\n%s", string(rawBytes))
+		}
+	})
+
+	t.Run("rejects_resubmitting_already_published_or_burned_versions", func(t *testing.T) {
+		for _, usedVer := range []string{"1.0.0", "1.0.1", "1.0.2", "1.0.3"} {
+			cmd := exec.Command(
+				"python3",
+				"-B",
+				scriptPath,
+				"--skip-url-check",
+				"--target-version", usedVer,
+			)
+			cmd.Dir = root
+			if outBytes, err := cmd.CombinedOutput(); err == nil {
+				t.Fatalf("expected --target-version %s to fail against used/published guard, but exited 0:\n%s", usedVer, string(outBytes))
+			}
+		}
+	})
+
+	t.Run("payload_auditor_rejects_fargate_localhost_or_missing_nonempty_guard", func(t *testing.T) {
+		pyCheck := `
+import importlib.util, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("vml", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+good = mod.render_container_usage_instructions("709825985650.dkr.ecr.us-east-1.amazonaws.com/beaconmind/bedrock-guard:1.0.4")
+assert mod.audit_container_usage_separation("good", good) == [], mod.audit_container_usage_separation("good", good)
+
+bad_cases = {
+    "hardcoded_localhost_after_cfn": good.replace('AWS_ENDPOINT_URL_BEDROCK_RUNTIME="${FARGATE_ENDPOINT}"', "AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://127.0.0.1:8080"),
+    "shared_localhost_fallback": good.replace('"${FARGATE_ENDPOINT}/healthz"', '"${FARGATE_ENDPOINT:-http://127.0.0.1:8080}/healthz"'),
+    "missing_describe_stacks": good.replace("aws cloudformation describe-stacks", "echo"),
+    "missing_nonempty_guard": good.replace(': "${FARGATE_ENDPOINT:?', '# removed ').replace('test -n "${FARGATE_ENDPOINT}"', 'true'),
+    "missing_internal_alb_note": good.replace("internal ALB", "endpoint"),
+}
+for name, text in bad_cases.items():
+    errs = mod.audit_container_usage_separation(name, text)
+    if not errs:
+        raise SystemExit(f"expected {name} to fail audit_container_usage_separation")
+print("OK")
+`
+		cmd := exec.Command("python3", "-B", "-c", pyCheck, scriptPath)
+		cmd.Dir = root
+		if outBytes, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("negative payload auditor check failed: %v\n%s", err, string(outBytes))
+		}
+	})
+}
+
 

@@ -175,7 +175,7 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
 2. Fill in **Version information** from [Section 3.2](#32-version-information-v103) (`Version title: 1.0.3`) and click **Next**.
 3. Configure **Delivery option 1 (`Container image`)** using [Section 3.3](#33-delivery-option-1--container-image-ecs--eks--docker).
 4. Click **Add delivery option** and configure **Delivery option 2 (`Helm chart`)** using [Section 3.4](#34-delivery-option-2--helm-chart-amazon-eks).
-5. Click **Next** → **Submit**. *(Note: When publishing `1.0.3` via Seller Portal or `scripts/verify-marketplace-listing.py --audit-live --emit-changeset-json`, restrict any draft placeholder delivery option in the same pre-publication ChangeSet, and defer `RestrictDeliveryOptions` on `1.0.0` until `1.0.3` is `Public` and verified via post-publication buyer check.)*
+5. Click **Next** → **Submit**. *(Note: For a standalone draft-only cleanup of a hidden placeholder delivery option without re-adding an already-public version such as `1.0.3`, run `python3 scripts/verify-marketplace-listing.py --draft-cleanup-only --emit-changeset-json /tmp/draft-cleanup.json` and submit `restrictDraftPlaceholderOnlyChangeSet`. When publishing a new immutable version such as `1.0.4` via `scripts/verify-marketplace-listing.py --target-version 1.0.4 --audit-live --emit-changeset-json`, restrict any remaining draft placeholder delivery option in `publishVersionAndRestrictDraftChangeSet`, and defer `RestrictDeliveryOptions` on the prior public version until the new version is `Public` and verified via the fresh unallowlisted buyer check in Stage 6B.)*
 6. Wait on the **Delivery** tab (**Versions** table) until:
    - Change request status is **`Succeeded`**
    - **Scan result** shows **`Passed`** (automated AWS Marketplace CVE & container policy scan)
@@ -297,9 +297,9 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
   ```text
   1. Authenticate and pull the subscribed multi-arch image (linux/amd64 & linux/arm64) from AWS Marketplace ECR:
      aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 709825985650.dkr.ecr.us-east-1.amazonaws.com
-     docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.3
+     docker pull 709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.4
 
-  2A. Path A - Standalone Docker (requires IAM credentials with bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream):
+  2A. Path A - Standalone Docker & Local Verification (requires IAM credentials with bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream):
      - On EC2 with an instance role on default bridge networking, raise IMDSv2 hop limit to 2 so the container can reach IMDS:
        aws ec2 modify-instance-metadata-options --instance-id <INSTANCE_ID> --http-put-response-hop-limit 2
      - Alternatively use --network host, pass -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN, or run on ECS Fargate where task IAM roles work automatically.
@@ -310,26 +310,36 @@ Return to **Upload container images to repository** under **Step 2: Delivery con
        -e BG_FAILOVER_TARGETS="eu-west-2,eu:eu-central-1,eu:eu-west-1" \
        -e BG_BUDGET_HOURLY_USD=25.00 \
        -e BG_BUDGET_DAILY_USD=200.00 \
-       709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.3
+       709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.4
+     # Verify Standalone Docker on localhost:
+     curl -fsS http://127.0.0.1:8080/healthz
+     AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://127.0.0.1:8080 AWS_MAX_ATTEMPTS=1 \
+       aws bedrock-runtime converse --region eu-west-2 --model-id amazon.nova-micro-v1:0 \
+       --messages '[{"role":"user","content":[{"text":"Reply OK"}]}]'
 
-  2B. Path B - 2-Replica ECS Fargate + Internal ALB + DynamoDB via CloudFormation (requires VpcId and two PRIVATE subnets with NAT Gateway egress; AssignPublicIp is DISABLED):
+  2B. Path B - 2-Replica ECS Fargate + Internal ALB + DynamoDB via CloudFormation & In-VPC Verification (requires VpcId and two PRIVATE subnets with NAT Gateway egress; AssignPublicIp is DISABLED):
      curl -fsSLO https://raw.githubusercontent.com/elbourne12345/bedrock-guard/main/deploy/cloudformation/fargate.yaml
      aws cloudformation deploy --stack-name bedrock-guard --template-file fargate.yaml \
        --capabilities CAPABILITY_IAM \
        --parameter-overrides VpcId=<VPC_ID> PrivateSubnets=<PRIVATE_SUBNET_1>,<PRIVATE_SUBNET_2> \
-         ContainerImageUri=709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.3
-     ENDPOINT=$(aws cloudformation describe-stacks --stack-name bedrock-guard \
+         ContainerImageUri=709825985650.dkr.ecr.us-east-1.amazonaws.com/<SELLER_ALIAS>/bedrock-guard:1.0.4
+     # On the deployer (requires cloudformation:DescribeStacks), retrieve the internal ALB BedrockRuntimeEndpointUrl stack output:
+     FARGATE_ENDPOINT=$(aws cloudformation describe-stacks --stack-name bedrock-guard \
        --query "Stacks[0].Outputs[?OutputKey=='BedrockRuntimeEndpointUrl'].OutputValue" --output text)
-
-  3. Verify health and run a real Amazon Bedrock call with zero SDK changes (use ENDPOINT=http://127.0.0.1:8080 for Docker or the CloudFormation ENDPOINT inside your VPC):
-     curl -fsS "${ENDPOINT:-http://127.0.0.1:8080}/healthz"
-     AWS_ENDPOINT_URL_BEDROCK_RUNTIME="${ENDPOINT:-http://127.0.0.1:8080}" AWS_MAX_ATTEMPTS=1 \
+     test -n "${FARGATE_ENDPOINT}" && test "${FARGATE_ENDPOINT}" != "None"
+     printf 'Pass FARGATE_ENDPOINT=%s to a client with network access to the internal ALB\n' "${FARGATE_ENDPOINT}"
+     # On a client inside the VPC (or connected to the VPC via VPN/Transit Gateway/Direct Connect with network access to the internal ALB; not reachable from localhost or the public internet):
+     : "${FARGATE_ENDPOINT:?Set FARGATE_ENDPOINT to BedrockRuntimeEndpointUrl from DescribeStacks}"
+     curl -fsS "${FARGATE_ENDPOINT}/healthz"
+     AWS_ENDPOINT_URL_BEDROCK_RUNTIME="${FARGATE_ENDPOINT}" AWS_MAX_ATTEMPTS=1 \
        aws bedrock-runtime converse --region eu-west-2 --model-id amazon.nova-micro-v1:0 \
        --messages '[{"role":"user","content":[{"text":"Reply OK"}]}]'
-     # Note: amazon.nova-micro-v1:0 works directly in eu-west-2; newer models (e.g. Claude Haiku 4.5 or Nova 2 Lite) require an inference profile ID such as eu.anthropic.claude-haiku-4-5-20251001-v1:0 or eu.amazon.nova-2-lite-v1:0.
-     # For Anthropic SDK / Claude Code set ANTHROPIC_BASE_URL=${ENDPOINT}; for OpenAI SDK set OPENAI_BASE_URL=${ENDPOINT}/v1.
+
+  3. Model ID & SDK Notes:
+     - amazon.nova-micro-v1:0 works directly in eu-west-2; newer models (e.g. Claude Haiku 4.5 or Nova 2 Lite) require an inference profile ID such as eu.anthropic.claude-haiku-4-5-20251001-v1:0 or eu.amazon.nova-2-lite-v1:0.
+     - For Anthropic SDK / Claude Code set ANTHROPIC_BASE_URL=<endpoint>; for OpenAI SDK set OPENAI_BASE_URL=<endpoint>/v1.
   ```
-  *(Remember to replace `<SELLER_ALIAS>` with your actual AWS Marketplace seller alias before submitting!)*
+  *(Remember to replace `<SELLER_ALIAS>` and the immutable version tag with your target release before submitting!)*
 
 ---
 
